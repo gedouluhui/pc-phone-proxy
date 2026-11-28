@@ -26,6 +26,7 @@ import time
 import app_paths as A
 import config_transaction
 import control_secret
+import site_routing
 import process_identity as I
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -359,6 +360,7 @@ def build_config():
             o["outbounds"] = members or sorted(o.get("outbounds") or [])
     log_deep = {t: round(_speed(by_tag.get(t) or {}), 0) for t in fast_tags}
     print("[rank] 深测样本 %d 条，入选 %s" % (len(deep), log_deep))
+    site_node_tags = [o.get("tag") for o in ranked if o.get("tag")]
 
     # DoH 的出口：优先能自动故障转移的 grp-dns；没有成员时才退回 direct。
     # 默认用 grp-dns（多节点故障转移）。但免费节点常见"还在组里、其实连不上
@@ -423,7 +425,7 @@ def build_config():
             # system 走内核 TCP，吞吐接近直连；回滚只需改回 gvisor。
             "stack": "system",
         }],
-        "outbounds": outbounds,
+        "outbounds": outbounds + site_routing.selector_outbounds(site_node_tags, {}),
         "route": {
             "auto_detect_interface": True,
             # sing-box 1.14 起必须显式给出域名解析器；节点服务器多数是 IP，
@@ -474,10 +476,9 @@ def build_config():
                  "outbound": "grp-google" if gmembers else "grp-any"},
                 # Amazon 系下载走同源探针的 Amazon 组；没有成员时退回合并组。
                 {"domain_suffix": AMAZON_DL, "outbound": am_out},
-                # X is already in the split-mode FAST list; TUN needs an explicit
-                # proxy rule so polluted DNS cannot send it through geoip-cn direct.
-                {"domain_suffix": ["x.com", "twitter.com", "t.co", "twimg.com"],
-                 "outbound": "grp-any"},
+                # Required sites use dedicated selectors; these rules must precede
+                # generic AI/GENERAL and geoip-cn fallback decisions.
+                *site_routing.domain_rules(),
                 {"domain_suffix": pacroute.GENERAL, "outbound": "grp-general"},
                 # 目标 IP 在中国境内 -> 直连。放在最后，前面显式规则优先。
                 *([{"rule_set": "geoip-cn", "outbound": "direct"}]

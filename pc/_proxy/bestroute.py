@@ -28,6 +28,7 @@ import process_identity as I
 import nodes as N
 import pacroute
 import proxyctl as P
+import site_routing
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEEP = A.data("node_deep.json")
@@ -291,6 +292,7 @@ def build_config(gen, fast):
                        # 命令行/快速门仍能挑到两组里当前可用的最快成员（避免整路超时）。
                        {"type": "urltest", "tag": "grp-any", "outbounds": anytags,
                         "url": HEALTH_URL, "interval": "60s", "tolerance": 400}]
+                      + site_routing.selector_outbounds(anytags, {})
                       + outbounds + [{"type": "direct", "tag": "direct"}]),
         "route": {
             # 直连优先（同 TUN）：国内 IP 段一律 direct，域名列表只负责那些
@@ -310,6 +312,8 @@ def build_config(gen, fast):
             {"port": 53, "outbound": "direct"},
             # UDP(QUIC/WebRTC) 经代理会被节点看到且绕过 TLS 保护 => 拒绝；浏览器自动回落 TCP。
             {"network": "udp", "action": "reject"},
+            # Required sites use dedicated selectors before generic inbound roles.
+            *site_routing.domain_rules(),
             {"inbound": ["in-h-g", "in-s-g"], "outbound": "grp-general"},
             {"inbound": ["in-h-f", "in-s-f"], "outbound": "grp-any"},
             {"inbound": ["in-cli"], "domain_suffix": [

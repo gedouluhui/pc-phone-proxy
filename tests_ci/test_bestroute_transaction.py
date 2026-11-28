@@ -68,6 +68,21 @@ class BestrouteTransactionTests(unittest.TestCase):
             self.assertEqual(json.loads(Path(final).read_text(encoding="utf-8")), {"new": True})
             self.assertEqual(len([call for call in calls if call[0] == "launch"]), 1)
 
+    def test_build_config_has_site_selectors_and_rules(self):
+        uri = "trojan://synthetic@example.invalid:443?security=tls#fixture"
+        row = {"uri": uri, "dl_kbps": 500, "ul_kbps": 100,
+               "github_ok": True, "chatgpt_ok": True}
+        with mock.patch.object(bestroute, "lok", return_value=False), \
+                mock.patch.object(bestroute.control_secret, "get_or_create",
+                                  return_value="synthetic-secret"):
+            config, _, _, _ = bestroute.build_config([row], [row])
+        tags = {item["tag"] for item in config["outbounds"]}
+        self.assertIn("site-grok", tags)
+        self.assertIn("site-x", tags)
+        grok_rule = next(rule for rule in config["route"]["rules"]
+                         if "grok.com" in rule.get("domain_suffix", []))
+        self.assertEqual(grok_rule["outbound"], "site-grok")
+
     def test_static_check_failure_never_stops_current(self):
         with tempfile.TemporaryDirectory() as directory:
             final, calls, _ = self.sandbox(directory)

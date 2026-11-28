@@ -163,6 +163,13 @@ class RealSingBoxCheck(unittest.TestCase):
             tun_mode.PINNED = old
             os.remove(path)
         rules = cfg["route"]["rules"]
+        tags = {item["tag"] for item in cfg["outbounds"]}
+        self.assertIn("site-grok", tags)
+        self.assertIn("site-x", tags)
+        grok_rule = next(rule for rule in rules
+                         if rule.get("outbound") == "site-grok"
+                         and "grok.com" in rule.get("domain_suffix", []))
+        self.assertEqual(grok_rule["outbound"], "site-grok")
         # process_name 规则在 stack=system 下等于全局直连（2026-11-23 两次断网），绝不能出现
         self.assertFalse(any("process_name" in r for r in rules))
         i80 = next(i for i, r in enumerate(rules) if r.get("port") == 80 and r.get("outbound") == "direct")
