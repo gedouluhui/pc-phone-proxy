@@ -1,4 +1,5 @@
 """Continuous maintenance orchestration and failover state."""
+import contextlib
 import json
 import sys
 import tempfile
@@ -10,8 +11,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
 
 from maintenance import MaintenanceRunner
+from browser_canary import BrowserResult
 from pool_manager import Candidate
-from site_health import ProbeResult
+from site_health import SITE_SPECS, ProbeResult
 
 
 class MaintenanceTests(unittest.TestCase):
@@ -53,6 +55,33 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(first.changed)
             self.assertTrue(second.changed)
             failover.assert_called_once()
+
+    def test_candidate_probe_upgrades_reachable_with_browser(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = MaintenanceRunner(root, self.config())
+            candidate = Candidate("g0", {"tag": "g0", "type": "vless"},
+                                  "example/24", {"claude": "reachable"},
+                                  100.0, 20.0, 0.0)
+            results = []
+            for spec in SITE_SPECS:
+                if spec.key == "claude":
+                    results.append(ProbeResult(spec.key, "g0", True, 403,
+                                               spec.probe_url, b"Just a moment", 100))
+                else:
+                    results.append(ProbeResult(spec.key, "g0", True, 200,
+                                               spec.probe_url, b"site marker", 100))
+            with mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)), \
+                    mock.patch("maintenance.probe_node", return_value=results), \
+                    mock.patch("maintenance.find_browser", return_value=Path("msedge.exe")), \
+                    mock.patch.object(runner, "_shadow_for",
+                                      side_effect=lambda outbound: contextlib.nullcontext(29001)), \
+                    mock.patch("maintenance.run_canary",
+                               return_value=BrowserResult("claude", "g0", True, "Claude", "claude")):
+                runner.candidate_probe()
+            updated = runner.pool.load_snapshot()[0]
+            self.assertEqual(updated.site_verdicts["claude"], "usable")
+            self.assertTrue(updated.browser_verified)
 
     def test_pool_refresh_uses_single_manager(self):
         with tempfile.TemporaryDirectory() as directory:

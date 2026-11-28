@@ -147,6 +147,21 @@ class MaintenanceRunner:
         _atomic_json(self.route_state_path, route_state)
         return {"verdicts": verdicts, "changed": changed, "failovers": failovers}
 
+    def _browser_verify_candidate(self, candidate, ambiguous, browser):
+        if browser is None or not ambiguous:
+            return {}
+        verified = {}
+        try:
+            with self._shadow_for(candidate.outbound) as port:
+                for spec in ambiguous:
+                    result = run_canary(spec, candidate.node_id, port, browser,
+                                        timeout=float(self.config.get("limits", {}).get(
+                                            "long_operation_notice", 15)) + 15)
+                    verified[spec.key] = result.ok
+        except Exception:
+            return {}
+        return verified
+
     def candidate_probe(self):
         candidates = self.pool.load_snapshot()
         if not candidates:
@@ -154,15 +169,24 @@ class MaintenanceRunner:
         sing_box = self.root / "bin" / "sing-box.exe"
         timeout = float(self.config.get("limits", {}).get("site_timeout", 8))
         workers = int(self.config.get("limits", {}).get("probe_workers", 4))
+        browser = find_browser()
 
         def probe(candidate):
             results = probe_node(candidate.outbound, list(SITE_SPECS),
                                  sing_box=sing_box, timeout=timeout)
             verdicts = {spec.key: classify(spec, result)
                         for spec, result in zip(SITE_SPECS, results)}
+            ambiguous = [spec for spec in SITE_SPECS
+                         if verdicts.get(spec.key) == "reachable"]
+            browser_verified = self._browser_verify_candidate(
+                candidate, ambiguous, browser)
+            for site, ok in browser_verified.items():
+                if ok:
+                    verdicts[site] = "usable"
             latency = sum(result.latency_ms for result in results) / len(results) if results else 0.0
             return dataclasses.replace(candidate, site_verdicts=verdicts,
-                                       latency_ms=latency, measured_at=time.time())
+                                       latency_ms=latency, measured_at=time.time(),
+                                       browser_verified=bool(browser_verified))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             updated = tuple(pool.map(probe, candidates))
