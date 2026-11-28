@@ -1,0 +1,102 @@
+"""Continuous maintenance orchestration and failover state."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
+
+from maintenance import MaintenanceRunner
+from pool_manager import Candidate
+from site_health import ProbeResult
+
+
+class MaintenanceTests(unittest.TestCase):
+    def config(self):
+        return {
+            "schema": 1,
+            "intervals_seconds": {"live_probe": 60, "candidate_probe": 900,
+                                  "harvest": 21600, "deep_test": 43200,
+                                  "browser_canary": 21600},
+            "limits": {"min_candidates_per_site": 2, "probe_workers": 4,
+                       "site_timeout": 8, "deep_node_timeout": 65,
+                       "failure_strikes": 2, "lock_wait": 1,
+                       "hot_switch_target": 2, "long_operation_notice": 15},
+            "backoff_seconds": [1, 2, 3],
+        }
+
+    def candidate(self):
+        return Candidate("g1", {"tag": "g1", "type": "vless"}, "example/24",
+                         {"grok": "usable"}, 300.0, 50.0, 0.0)
+
+    def test_two_live_failures_trigger_failover(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = MaintenanceRunner(Path(directory), self.config())
+            failed = ProbeResult("grok", "g0", False, 0, "https://grok.com/",
+                                 b"", 0.0, error="fixture failure")
+            def probe(spec):
+                if spec.key == "grok":
+                    return failed
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"ok", 10.0)
+
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current", return_value="g0"), \
+                    mock.patch.object(runner.pool, "load_snapshot",
+                                      return_value=(self.candidate(),)), \
+                    mock.patch.object(runner.route, "failover", return_value="g1") as failover:
+                first = runner.run_once("live")
+                second = runner.run_once("live")
+            self.assertFalse(first.changed)
+            self.assertTrue(second.changed)
+            failover.assert_called_once()
+
+    def test_pool_refresh_uses_single_manager(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
+            runner = MaintenanceRunner(root, self.config())
+            with mock.patch.object(runner.pool, "refresh",
+                                   return_value=mock.Mock(generation=2, candidates=())) as refresh:
+                result = runner.run_once("pool")
+            self.assertTrue(result.changed)
+            refresh.assert_called_once()
+
+    def test_auto_runs_due_live_probe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
+            runner = MaintenanceRunner(root, self.config())
+            (root / "site-health.json").write_text(json.dumps({
+                "schema": 1, "checked_at": 0, "sites": {}}), encoding="utf-8")
+            with mock.patch.object(runner, "live_probe",
+                                   return_value={"verdicts": {}, "changed": False}) as live, \
+                    mock.patch.object(runner.pool, "due", return_value=None):
+                runner.run_once("auto")
+            live.assert_called_once()
+
+    def test_supervisor_wires_auto_maintenance(self):
+        source = (ROOT / "pc/_proxy/tun_supervisor.py").read_text(encoding="utf-8")
+        self.assertIn("def spawn_maintenance", source)
+        self.assertIn('"maintenance.py"', source)
+        self.assertIn('"--once", "auto"', source)
+        self.assertIn("spawn_maintenance()", source)
+
+    def test_watchdog_delegates_pool_refresh(self):
+        source = (ROOT / "pc/_proxy/watchdog.py").read_text(encoding="utf-8")
+        self.assertIn('spawn_script("maintenance.py", "--once", "pool"', source)
+
+    def test_missing_browser_is_reported_not_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = MaintenanceRunner(Path(directory), self.config())
+            with mock.patch("maintenance.find_browser", return_value=None):
+                result = runner.run_once("browser")
+            self.assertFalse(result.changed)
+            self.assertIn("browser_unavailable", result.message)
+
+
+if __name__ == "__main__":
+    unittest.main()

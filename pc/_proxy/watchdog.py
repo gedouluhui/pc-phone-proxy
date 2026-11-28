@@ -225,11 +225,11 @@ def run_script(script, *args, **kw):
         return -1
 
 
-def spawn_script(script, logfile):
+def spawn_script(script, *args, logfile):
     path = A.data("logs", logfile)
     try:
         with open(path, "ab") as lf:
-            subprocess.Popen([PY, os.path.join(HERE, script)], cwd=HERE,
+            subprocess.Popen([PY, os.path.join(HERE, script)] + list(args), cwd=HERE,
                              stdout=lf, stderr=subprocess.STDOUT,
                              stdin=subprocess.DEVNULL,
                              creationflags=0x00000008 | 0x08000000)
@@ -434,7 +434,7 @@ def rebuild(reason, st):
     if st["rebuild_fail"] >= 3 and now - st["last_rescan"] > st["rescan_cooldown"]:
         st["last_rescan"] = now
         st["rebuild_fail"] = 0
-        if spawn_script("rescan.py", "rescan.log"):
+        if spawn_script("rescan.py", logfile="rescan.log"):
             log("all rebuilds failed -> rescan public sources (10-40 min, logs/rescan.log)")
     return False
 
@@ -763,8 +763,15 @@ def main():
             # of "坏的踢掉" never actually ran (the file sat 10 days old).
             if now - last.get("health", 0) >= 2700:
                 last["health"] = now
-                if spawn_script("pinned_health.py", "pinned_health.log"):
+                if spawn_script("pinned_health.py", logfile="pinned_health.log"):
                     log("member health re-probe started (every 45min)")
+
+            # ---- site-aware maintenance (split mode) --------------------
+            if now - last.get("maintenance", 0) >= 300:
+                last["maintenance"] = now
+                if spawn_script("maintenance.py", "--once", "auto",
+                                logfile="maintenance.log"):
+                    log("site-aware maintenance started")
 
             # ---- periodic pool refresh (re-harvest + deep test + rebuild) ----
             if REFRESH_HOURS > 0:
@@ -775,8 +782,9 @@ def main():
                             and st.get("rebuild_fail", 0) < 3):
                         st["last_refresh"] = now
                         st["last_rescan"] = now
-                        if spawn_script("rescan.py", "rescan.log"):
-                            log("periodic refresh: re-harvest + deep test + rebuild"
+                        if spawn_script("maintenance.py", "--once", "pool",
+                                        logfile="rescan.log"):
+                            log("periodic refresh: PoolManager re-harvest + deep test"
                                 " (every %gh)" % REFRESH_HOURS)
                             write_status(st)
 

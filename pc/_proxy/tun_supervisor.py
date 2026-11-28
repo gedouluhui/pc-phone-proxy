@@ -651,6 +651,31 @@ def once():
         rotate_dns_detour()
 
 
+MAINT_PID = A.data("maintenance.pid")
+MAINT_LOG = A.data("logs", "maintenance_auto.log")
+
+
+def spawn_maintenance():
+    """Run heavy site/pool maintenance outside the supervisor's watchdog loop."""
+    record = I.load_record(MAINT_PID + ".identity.json")
+    if record and I.matches(record):
+        return False
+    os.makedirs(os.path.dirname(MAINT_LOG), exist_ok=True)
+    logf = io.open(MAINT_LOG, "ab")
+    try:
+        process = subprocess.Popen(
+            [sys.executable, os.path.join(HERE, "maintenance.py"), "--once", "auto"],
+            cwd=HERE, stdout=logf, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+            creationflags=(0x00000008 | 0x00000200 | 0x08000000))
+    finally:
+        logf.close()
+    I.record(process.pid, None, MAINT_PID + ".identity.json")
+    with io.open(MAINT_PID, "w", encoding="utf-8", newline="\n") as stream:
+        stream.write(str(process.pid))
+    log("站点维护进程已启动 pid=%d" % process.pid)
+    return True
+
+
 def main():
     if "--once" in sys.argv:
         once()
@@ -687,6 +712,16 @@ def main():
                     if len(recent) < 5 and rotate_dns_detour():
                         restarts.append(now)
                         dns_fails = 0
+            # Consume rebuild/rescan requests and run the site-aware maintenance
+            # loop even while the tunnel process itself is healthy.
+            try:
+                maintain(time.time())
+            except Exception as error:
+                log("维护循环出错（隧道未受影响）: %r" % error)
+            try:
+                spawn_maintenance()
+            except Exception as error:
+                log("站点维护进程启动失败（隧道未受影响）: %r" % error)
         continue
     try:
         os.remove(SUP_PID)

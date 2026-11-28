@@ -1,0 +1,332 @@
+# -*- coding: utf-8 -*-
+"""Periodic seven-site maintenance, candidate refresh and supervised failover."""
+import argparse
+import concurrent.futures
+import contextlib
+import dataclasses
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+from browser_canary import find_browser, run_canary
+from config_transaction import TransactionError, write_lock
+from pool_manager import PoolManager, _atomic_json
+from route_controller import RouteController
+from shadow_probe import _free_port, _USER_AGENT, probe_node, wait_port, write_temp_config
+from site_health import SITE_SPECS, ProbeResult, classify, load_config, site_spec
+
+
+@dataclasses.dataclass(frozen=True)
+class MaintenanceResult:
+    mode: str
+    changed: bool
+    message: str
+    details: dict
+
+
+def _read_json(path, default):
+    try:
+        return json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return dict(default)
+
+
+def _api_base(root):
+    config_name = "singbox_tun.json" if (root / "TUN_ACTIVE").is_file() else "singbox_pinned.json"
+    data = _read_json(root / config_name, {})
+    controller = data.get("experimental", {}).get("clash_api", {}).get("external_controller")
+    return controller or "http://127.0.0.1:19091"
+
+
+def _curl_live(spec, proxy_port, body_path, timeout):
+    command = ["curl", "-sS", "-L", "--connect-timeout", str(max(1, int(timeout))),
+               "--max-time", str(max(2, int(timeout) + 4)), "--max-filesize", "2097152",
+               "-A", _USER_AGENT]
+    env = dict(os.environ)
+    if proxy_port:
+        command += ["--proxy", "http://127.0.0.1:%d" % proxy_port, "--noproxy", ""]
+    else:
+        command += ["--noproxy", "*"]
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy",
+                    "https_proxy", "all_proxy"):
+            env.pop(key, None)
+    command += ["-o", str(body_path), "-w",
+                "%{http_code}|%{url_effective}|%{time_total}", spec.probe_url]
+    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                            errors="replace", env=env, timeout=timeout + 6)
+    parts = (result.stdout or "").strip().split("|")
+    status = int(parts[0]) if len(parts) >= 3 and parts[0].isdigit() else 0
+    final_url = parts[1] if len(parts) >= 3 else spec.probe_url
+    try:
+        latency = float(parts[2]) * 1000.0 if len(parts) >= 3 else 0.0
+    except ValueError:
+        latency = 0.0
+    try:
+        body = body_path.read_bytes()[:2 * 1024 * 1024]
+    except OSError:
+        body = b""
+    stderr = (result.stderr or "").strip()
+    tls_ok = not any(word in stderr.lower() for word in ("schannel", "ssl", "tls"))
+    error = "" if result.returncode == 0 else stderr[-200:] or "curl_rc_%d" % result.returncode
+    return status, final_url, latency, body, tls_ok, error
+
+
+class MaintenanceRunner:
+    def __init__(self, root, config):
+        self.root = Path(root)
+        self.config = config
+        self.pool = PoolManager(self.root, config)
+        self.route = RouteController(_api_base(self.root), config)
+        self.site_health_path = self.root / "site-health.json"
+        self.route_state_path = self.root / "route-state.json"
+
+    def _site_health(self):
+        return _read_json(self.site_health_path,
+                          {"schema": 1, "checked_at": 0, "sites": {}})
+
+    def _route_state(self):
+        return _read_json(self.route_state_path,
+                          {"schema": 1, "last_candidate_at": 0,
+                           "last_browser_at": 0, "sites": {}})
+
+    def _proxy_port(self):
+        return None if (self.root / "TUN_ACTIVE").is_file() else 2090
+
+    def _probe_live_site(self, spec):
+        node = self.route.current(spec.key) or "live"
+        with tempfile.TemporaryDirectory(prefix="phoneproxy-live-") as directory:
+            body = Path(directory) / "body.bin"
+            status, final_url, latency, content, tls_ok, error = _curl_live(
+                spec, self._proxy_port(), body,
+                float(self.config.get("limits", {}).get("site_timeout", 8)))
+        return ProbeResult(spec.key, node, tls_ok, status, final_url,
+                           content, latency, error=error)
+
+    def live_probe(self):
+        now = time.time()
+        health = self._site_health()
+        route_state = self._route_state()
+        sites = health.setdefault("sites", {})
+        verdicts = {}
+        changed = False
+        failovers = {}
+        threshold = int(self.config.get("limits", {}).get("failure_strikes", 2))
+        for spec in SITE_SPECS:
+            result = self._probe_live_site(spec)
+            verdict = classify(spec, result)
+            verdicts[spec.key] = verdict
+            previous = sites.get(spec.key, {})
+            failures = int(previous.get("failures", 0) or 0)
+            if verdict in ("failed", "blocked"):
+                failures += 1
+            else:
+                failures = 0
+            record = {"verdict": verdict, "status": result.status,
+                      "latency_ms": round(result.latency_ms, 1),
+                      "node": result.node, "failures": failures,
+                      "checked_at": now, "error": result.error}
+            if failures >= threshold:
+                candidates = self.pool.load_snapshot()
+                replacement = self.route.failover(spec.key, result.node, candidates)
+                if replacement:
+                    changed = True
+                    failures = 0
+                    failovers[spec.key] = replacement
+                    record["node"] = replacement
+                    route_state.setdefault("sites", {})[spec.key] = {
+                        "node": replacement, "changed_at": now,
+                        "reason": "live_probe_failure"}
+            sites[spec.key] = record
+        health["checked_at"] = now
+        _atomic_json(self.site_health_path, health)
+        _atomic_json(self.route_state_path, route_state)
+        return {"verdicts": verdicts, "changed": changed, "failovers": failovers}
+
+    def candidate_probe(self):
+        candidates = self.pool.load_snapshot()
+        if not candidates:
+            return MaintenanceResult("candidate", False, "no candidate snapshot", {})
+        sing_box = self.root / "bin" / "sing-box.exe"
+        timeout = float(self.config.get("limits", {}).get("site_timeout", 8))
+        workers = int(self.config.get("limits", {}).get("probe_workers", 4))
+
+        def probe(candidate):
+            results = probe_node(candidate.outbound, list(SITE_SPECS),
+                                 sing_box=sing_box, timeout=timeout)
+            verdicts = {spec.key: classify(spec, result)
+                        for spec, result in zip(SITE_SPECS, results)}
+            latency = sum(result.latency_ms for result in results) / len(results) if results else 0.0
+            return dataclasses.replace(candidate, site_verdicts=verdicts,
+                                       latency_ms=latency, measured_at=time.time())
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            updated = tuple(pool.map(probe, candidates))
+        with self.pool.lock():
+            state = self.pool.state()
+            generation = int(state.get("generation", 0) or 0) + 1
+            _atomic_json(self.pool.candidate_path,
+                         {"schema": 1, "generation": generation,
+                          "created_at": time.time(),
+                          "candidates": [dataclasses.asdict(item) for item in updated]})
+            state.update(generation=generation, last_success_at=time.time())
+            self.pool._save_state(state)
+        route_state = self._route_state()
+        route_state["last_candidate_at"] = time.time()
+        _atomic_json(self.route_state_path, route_state)
+        return MaintenanceResult("candidate", True,
+                                 "candidate snapshot refreshed",
+                                 {"generation": generation, "candidates": len(updated)})
+
+    def _after_pool_refresh(self):
+        if (self.root / "TUN_ACTIVE").is_file():
+            request = self.root / "REBUILD_REQUEST"
+            temporary = request.with_suffix(".tmp")
+            temporary.write_text("maintenance\n", encoding="utf-8")
+            temporary.replace(request)
+        else:
+            self.pool._run_script("bestroute.py", ["--apply"], 600)
+
+    def pool_refresh(self, reason="scheduled"):
+        report = self.pool.refresh(reason)
+        self._after_pool_refresh()
+        return MaintenanceResult("pool", True, "node pool refreshed",
+                                 {"generation": report.generation,
+                                  "candidates": len(report.candidates)})
+
+    def _live_outbound(self, node_tag):
+        name = "singbox_tun.json" if (self.root / "TUN_ACTIVE").is_file() else "singbox_pinned.json"
+        data = _read_json(self.root / name, {})
+        for outbound in data.get("outbounds", []):
+            if outbound.get("tag") == node_tag and outbound.get("type") not in (
+                    "selector", "urltest", "fallback", "direct"):
+                return outbound
+        return None
+
+    @contextlib.contextmanager
+    def _shadow_for(self, outbound):
+        with tempfile.TemporaryDirectory(prefix="phoneproxy-canary-") as directory:
+            root = Path(directory)
+            port = _free_port()
+            config = root / "config.json"
+            write_temp_config(outbound, port, config)
+            flags = 0x08000000 if os.name == "nt" else 0
+            process = subprocess.Popen([str(self.root / "bin" / "sing-box.exe"),
+                                        "run", "-c", str(config)], cwd=str(root),
+                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.DEVNULL, creationflags=flags)
+            try:
+                if not wait_port(port, process, timeout=5.0):
+                    raise RuntimeError("shadow proxy not ready")
+                yield port
+            finally:
+                if process.poll() is None:
+                    process.terminate()
+                try:
+                    process.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=5)
+
+    def browser_canary(self):
+        browser = find_browser()
+        if browser is None:
+            return MaintenanceResult("browser", False, "browser_unavailable", {})
+        route_state = self._route_state()
+        results = {}
+        for spec in SITE_SPECS:
+            node = self.route.current(spec.key)
+            outbound = self._live_outbound(node)
+            if not outbound:
+                results[spec.key] = {"ok": False, "error": "current_outbound_missing"}
+                continue
+            try:
+                with self._shadow_for(outbound) as port:
+                    result = run_canary(spec, node, port, browser,
+                                        timeout=float(self.config.get("limits", {}).get(
+                                            "long_operation_notice", 15)) + 15)
+                results[spec.key] = {"ok": result.ok, "title": result.title,
+                                     "marker": result.marker, "error": result.error,
+                                     "node": node, "checked_at": time.time()}
+            except Exception as error:
+                results[spec.key] = {"ok": False, "error": str(error)[:200],
+                                     "node": node, "checked_at": time.time()}
+        route_state["last_browser_at"] = time.time()
+        route_state.setdefault("sites", {}).update(results)
+        _atomic_json(self.route_state_path, route_state)
+        ok = sum(1 for value in results.values() if value.get("ok"))
+        return MaintenanceResult("browser", ok > 0,
+                                 "browser canary %d/%d" % (ok, len(results)), results)
+
+    def run_once(self, mode="auto"):
+        if mode == "live":
+            details = self.live_probe()
+            return MaintenanceResult("live", details["changed"],
+                                     "live probe complete", details)
+        if mode == "candidate":
+            return self.candidate_probe()
+        if mode == "pool":
+            return self.pool_refresh("manual")
+        if mode == "browser":
+            return self.browser_canary()
+        if mode != "auto":
+            raise ValueError("unsupported maintenance mode")
+        now = time.time()
+        results = []
+        health = self._site_health()
+        intervals = self.config.get("intervals_seconds", {})
+        if now - float(health.get("checked_at", 0) or 0) >= int(intervals["live_probe"]):
+            results.append(self.run_once("live"))
+        route_state = self._route_state()
+        if self.pool.candidate_path.is_file():
+            if now - float(route_state.get("last_candidate_at", 0) or 0) >= int(intervals["candidate_probe"]):
+                results.append(self.run_once("candidate"))
+            if now - float(route_state.get("last_browser_at", 0) or 0) >= int(intervals["browser_canary"]):
+                results.append(self.run_once("browser"))
+        pool_reason = self.pool.due(now)
+        if pool_reason:
+            results.append(self.run_once("pool"))
+        if not results:
+            return MaintenanceResult("auto", False, "no maintenance due", {})
+        return MaintenanceResult("auto", any(item.changed for item in results),
+                                 "; ".join(item.message for item in results),
+                                 {item.mode: item.details for item in results})
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--root", default=str(Path(__file__).resolve().parent))
+    parser.add_argument("--config")
+    parser.add_argument("--once", choices=("auto", "live", "candidate", "pool", "browser"))
+    args = parser.parse_args(argv)
+    root = Path(args.root)
+    config = load_config(Path(args.config) if args.config else root / "maintenance.json")
+    runner = MaintenanceRunner(root, config)
+    if args.once:
+        try:
+            with write_lock(str(root / "maintenance-run.lock")):
+                result = runner.run_once(args.once)
+        except TransactionError:
+            print(json.dumps({"mode": args.once, "changed": False,
+                              "message": "another maintenance run is active"},
+                             ensure_ascii=False))
+            return 0
+        print(json.dumps({"mode": result.mode, "changed": result.changed,
+                          "message": result.message}, ensure_ascii=False))
+        return 0
+    while True:
+        try:
+            result = runner.run_once("auto")
+            print(json.dumps({"mode": result.mode, "changed": result.changed,
+                              "message": result.message}, ensure_ascii=False), flush=True)
+        except Exception as error:
+            print("maintenance error: %s" % type(error).__name__, flush=True)
+        time.sleep(int(config["intervals_seconds"]["live_probe"]))
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
