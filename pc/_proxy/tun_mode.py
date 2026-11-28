@@ -380,7 +380,7 @@ def build_config():
     cfg = {
         "log": {"level": "warn", "timestamp": True},
         "experimental": {"clash_api": {
-            "external_controller": "127.0.0.1:19091",
+            "external_controller": "127.0.0.1:%d" % CLASH_PORT,
             "secret": control_secret.get_or_create()}},
         # 本机 DNS 对 Google 域名是被污染的：gemini.google.com 会解析成
         # Facebook 的 31.13.x / 2a03:2880::，浏览器拿着假 IP 连过去，TLS 必然

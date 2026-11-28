@@ -150,17 +150,22 @@ class RealSingBoxCheck(unittest.TestCase):
         fd, path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
         old = tun_mode.PINNED
+        old_port = tun_mode.CLASH_PORT
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(pinned, f)
             tun_mode.PINNED = path
+            tun_mode.CLASH_PORT = 19092
             # build_config 会打印中文日志；CI 的 Windows 控制台是 cp1252，直接 print 会报错
             import contextlib
             import io as _io
             with contextlib.redirect_stdout(_io.StringIO()):
                 cfg = tun_mode.build_config()
+            self.assertEqual(cfg["experimental"]["clash_api"]["external_controller"],
+                             "127.0.0.1:19092")
         finally:
             tun_mode.PINNED = old
+            tun_mode.CLASH_PORT = old_port
             os.remove(path)
         rules = cfg["route"]["rules"]
         tags = {item["tag"] for item in cfg["outbounds"]}
