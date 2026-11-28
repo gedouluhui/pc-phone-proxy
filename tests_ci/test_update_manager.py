@@ -4,6 +4,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
@@ -57,6 +58,62 @@ class UpdateManagerTests(unittest.TestCase):
                                              requires_tun_restart=False))
             self.assertEqual((root / "CURRENT").read_text().strip(), "2")
             self.assertEqual((root / "_proxy/start_proxy.py").read_text(), "# new\n")
+
+    def test_payload_without_code_never_changes_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CURRENT").write_text("1\n", encoding="utf-8")
+            candidate = root / "candidate"
+            candidate.mkdir()
+            (candidate / "phoneproxy-selftest.json").write_text(
+                '{"ok": true}', encoding="utf-8")
+            staged = StagedUpdate(2, candidate, {"version": 2, "artifacts": []})
+            manager = UpdateManager(root, 1)
+            self.assertFalse(manager.activate(staged, requires_tun_restart=False))
+            self.assertEqual((root / "CURRENT").read_text(), "1\n")
+
+    def test_rollback_removes_added_files_and_restores_pointer(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CURRENT").write_text("1\n", encoding="utf-8")
+            (root / "_proxy").mkdir()
+            (root / "_proxy/start_proxy.py").write_text("# old\n", encoding="utf-8")
+            staged = staged_update(root)
+            (staged.directory / "_proxy/new_module.py").write_text("# new\n", encoding="utf-8")
+            manager = UpdateManager(root, 1)
+            self.assertTrue(manager.activate(staged, requires_tun_restart=False))
+            self.assertTrue(manager.rollback())
+            self.assertEqual((root / "CURRENT").read_text().strip(), "1")
+            self.assertEqual((root / "_proxy/start_proxy.py").read_text(), "# old\n")
+            self.assertFalse((root / "_proxy/new_module.py").exists())
+
+    def test_activation_uses_cross_process_lock(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CURRENT").write_text("1\n", encoding="utf-8")
+            manager = UpdateManager(root, 1)
+            with mock.patch("update_manager.write_lock") as lock:
+                self.assertTrue(manager.activate(staged_update(root),
+                                                 requires_tun_restart=False))
+            lock.assert_called_once()
+
+    def test_incomplete_transaction_is_recovered_on_next_start(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "CURRENT").write_text("1\n", encoding="utf-8")
+            (root / "_proxy").mkdir()
+            (root / "_proxy/start_proxy.py").write_text("# old\n", encoding="utf-8")
+            manager = UpdateManager(root, 1)
+            staged = staged_update(root)
+            self.assertTrue(manager.activate(staged, requires_tun_restart=False))
+            transaction = manager.backup_path / "transaction.json"
+            data = json.loads(transaction.read_text(encoding="utf-8"))
+            data["state"] = "applying"
+            transaction.write_text(json.dumps(data), encoding="utf-8")
+            recovered = UpdateManager(root, 2)
+            self.assertEqual(recovered.current_version, 1)
+            self.assertEqual((root / "CURRENT").read_text().strip(), "1")
+            self.assertEqual((root / "_proxy/start_proxy.py").read_text(), "# old\n")
 
     def test_binary_update_refuses_while_tun_is_active(self):
         with tempfile.TemporaryDirectory() as directory:

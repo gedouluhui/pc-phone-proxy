@@ -260,6 +260,14 @@ def build_config(gen, fast):
         ftags = ftags + ["geph"]
     # 合并组成员去重（同一节点可能同时进 general/fast 两组，重复 tag 会让 sing-box 校验失败）
     anytags = list(dict.fromkeys(gtags + ftags))
+    pool_outbounds = site_routing.load_candidate_outbounds(A.data("pool-candidate.json"))
+    existing_tags = {item.get("tag") for item in outbounds}
+    for outbound in pool_outbounds:
+        tag = outbound.get("tag")
+        if tag not in existing_tags:
+            outbounds.append(outbound)
+            anytags.append(tag)
+            existing_tags.add(tag)
     cfg = {
         "log": {"level": "error"},
         # 注意：不要在这里加 dns 段。本机 sing-box 是 1.12+，

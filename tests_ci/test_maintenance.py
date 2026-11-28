@@ -68,7 +68,6 @@ class MaintenanceTests(unittest.TestCase):
     def test_auto_runs_due_live_probe(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
             (root / "site-health.json").write_text(json.dumps({
                 "schema": 1, "checked_at": 0, "sites": {}}), encoding="utf-8")
@@ -85,9 +84,19 @@ class MaintenanceTests(unittest.TestCase):
         self.assertIn('"--once", "auto"', source)
         self.assertIn("spawn_maintenance()", source)
 
-    def test_watchdog_delegates_pool_refresh(self):
+    def test_watchdog_delegates_auto_maintenance(self):
         source = (ROOT / "pc/_proxy/watchdog.py").read_text(encoding="utf-8")
-        self.assertIn('spawn_script("maintenance.py", "--once", "pool"', source)
+        self.assertIn('spawn_script("maintenance.py", "--once", "auto"', source)
+
+    def test_supervisor_does_not_run_heavy_maintain_inline(self):
+        source = (ROOT / "pc/_proxy/tun_supervisor.py").read_text(encoding="utf-8")
+        self.assertNotIn("maintain(time.time())", source)
+        self.assertIn("def spawn_maintenance", source)
+
+    def test_watchdog_does_not_precommit_pool_refresh(self):
+        source = (ROOT / "pc/_proxy/watchdog.py").read_text(encoding="utf-8")
+        self.assertNotIn('"--once", "pool"', source)
+        self.assertNotIn('st["last_refresh"] = now', source)
 
     def test_missing_browser_is_reported_not_skipped(self):
         with tempfile.TemporaryDirectory() as directory:

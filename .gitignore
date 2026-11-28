@@ -17,6 +17,17 @@ site_matrix.json
 site_probe2.json
 trials.json
 sources.json
+pool-candidate.json
+pool-state.json
+site-health.json
+route-state.json
+maintenance.pid*
+maintenance-run.lock
+maintenance-soak.json
+maintenance-soak.DONE
+CURRENT
+update.lock
+updates/
 raw/
 logs/
 *.pid

@@ -43,6 +43,26 @@ class SiteHealthTests(unittest.TestCase):
                                   self.result("grok", body=b"Sign in to Grok")),
                          "usable")
 
+    def test_google_403_is_blocked(self):
+        self.assertEqual(classify(self.spec("gemini"),
+                                  self.result("gemini", status=403,
+                                              final_url="https://gemini.google.com/app")),
+                         "blocked")
+
+    def test_chatgpt_generic_large_body_is_not_usable(self):
+        body = b"x" * 60000
+        self.assertNotEqual(classify(self.spec("chatgpt"),
+                                     self.result("chatgpt", body=body,
+                                                 final_url="https://chatgpt.com/")),
+                            "usable")
+
+    def test_chatgpt_marked_page_is_usable(self):
+        body = b"ChatGPT OpenAI " + b"x" * 60000
+        self.assertEqual(classify(self.spec("chatgpt"),
+                                  self.result("chatgpt", body=body,
+                                              final_url="https://chatgpt.com/")),
+                         "usable")
+
     def test_http_500_is_failed(self):
         self.assertEqual(classify(self.spec("x"), self.result("x", status=500)), "failed")
 

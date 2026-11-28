@@ -1,6 +1,38 @@
 # -*- coding: utf-8 -*-
 """Generate shared sing-box selectors and ordered rules for required sites."""
+import json
+import re
+from pathlib import Path
+
 from site_health import SITE_SPECS, site_spec
+
+
+def load_candidate_outbounds(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return []
+    if not isinstance(data, dict) or data.get("schema") != 1:
+        return []
+    rows = data.get("candidates")
+    if not isinstance(rows, list):
+        return []
+    output = []
+    seen = set()
+    for row in rows[:100]:
+        if not isinstance(row, dict):
+            continue
+        outbound = row.get("outbound")
+        if not isinstance(outbound, dict):
+            continue
+        tag = outbound.get("tag")
+        if not isinstance(tag, str) or not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", tag):
+            continue
+        if tag in seen or outbound.get("type") in ("direct", "selector", "urltest", "fallback"):
+            continue
+        seen.add(tag)
+        output.append(dict(outbound))
+    return output
 
 
 def group_for(site_key):

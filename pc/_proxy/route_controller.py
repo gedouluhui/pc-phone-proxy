@@ -22,7 +22,9 @@ class RouteController:
     def current(self, site_key):
         try:
             data = json_request("GET", self._url(site_key), timeout=3)
-            return data.get("proxies", {}).get(group_for(site_key), {}).get("now", "")
+            group = group_for(site_key)
+            item = data.get(group) or data.get("proxies", {}).get(group, {})
+            return item.get("now", "")
         except (ControlApiError, ValueError, TypeError):
             return ""
 

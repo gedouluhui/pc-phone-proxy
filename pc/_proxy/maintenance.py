@@ -276,6 +276,16 @@ class MaintenanceRunner:
         if mode != "auto":
             raise ValueError("unsupported maintenance mode")
         now = time.time()
+        if (self.root / "TUN_ACTIVE").is_file():
+            try:
+                import tun_supervisor
+                tun_supervisor.maintain(now)
+            except Exception as error:
+                report = {"tun_maintain_error": type(error).__name__}
+            else:
+                report = {}
+        else:
+            report = {}
         results = []
         health = self._site_health()
         intervals = self.config.get("intervals_seconds", {})
@@ -292,9 +302,10 @@ class MaintenanceRunner:
             results.append(self.run_once("pool"))
         if not results:
             return MaintenanceResult("auto", False, "no maintenance due", {})
+        details = {item.mode: item.details for item in results}
+        details.update(report)
         return MaintenanceResult("auto", any(item.changed for item in results),
-                                 "; ".join(item.message for item in results),
-                                 {item.mode: item.details for item in results})
+                                 "; ".join(item.message for item in results), details)
 
 
 def main(argv=None):
@@ -314,7 +325,7 @@ def main(argv=None):
             print(json.dumps({"mode": args.once, "changed": False,
                               "message": "another maintenance run is active"},
                              ensure_ascii=False))
-            return 0
+            return 3
         print(json.dumps({"mode": result.mode, "changed": result.changed,
                           "message": result.message}, ensure_ascii=False))
         return 0

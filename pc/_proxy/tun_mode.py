@@ -361,6 +361,14 @@ def build_config():
     log_deep = {t: round(_speed(by_tag.get(t) or {}), 0) for t in fast_tags}
     print("[rank] 深测样本 %d 条，入选 %s" % (len(deep), log_deep))
     site_node_tags = [o.get("tag") for o in ranked if o.get("tag")]
+    pool_outbounds = site_routing.load_candidate_outbounds(A.data("pool-candidate.json"))
+    existing_tags = {o.get("tag") for o in outbounds}
+    for outbound in pool_outbounds:
+        tag = outbound.get("tag")
+        if tag not in existing_tags:
+            outbounds.append(outbound)
+            existing_tags.add(tag)
+            site_node_tags.append(tag)
 
     # DoH 的出口：优先能自动故障转移的 grp-dns；没有成员时才退回 direct。
     # 默认用 grp-dns（多节点故障转移）。但免费节点常见"还在组里、其实连不上

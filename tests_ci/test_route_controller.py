@@ -23,6 +23,12 @@ class RouteControllerTests(unittest.TestCase):
             controller = RouteController("http://127.0.0.1:19092", {})
             self.assertIsNone(controller.choose("grok", [candidate]))
 
+    def test_current_accepts_single_proxy_response_shape(self):
+        with mock.patch("route_controller.json_request") as request:
+            request.return_value = {"site-grok": {"now": "g0"}}
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertEqual(controller.current("grok"), "g0")
+
     def test_best_usable_candidate_is_selected(self):
         slow = self.candidate("g0", download=100.0, latency=900.0)
         fast = self.candidate("g1", download=300.0, latency=200.0)

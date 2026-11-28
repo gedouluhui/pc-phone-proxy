@@ -7,7 +7,10 @@ import shutil
 import sys
 import tempfile
 import time
+import zipfile
 from pathlib import Path
+
+from config_transaction import TransactionError, write_lock
 
 APP = Path(__file__).resolve().parent
 INSTALL = APP.parent
@@ -36,6 +39,20 @@ def _atomic_text(path, text):
     os.replace(temporary, path)
 
 
+def _safe_extract(archive, destination):
+    destination = Path(destination)
+    total = 0
+    with zipfile.ZipFile(archive) as bundle:
+        for info in bundle.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in Path(name).parts:
+                raise ValueError("unsafe update archive path")
+            total += info.file_size
+            if total > 2 * 1024**3:
+                raise ValueError("update archive is too large")
+        bundle.extractall(destination)
+
+
 class UpdateManager:
     def __init__(self, root, current_version):
         self.root = Path(root)
@@ -43,6 +60,7 @@ class UpdateManager:
         self.current_path = self.root / "CURRENT"
         self.updates = self.root / "updates"
         self.backup_path = None
+        self.recover()
 
     def stage_and_verify(self, manifest_path, signature_path, public_key_path):
         data = Path(manifest_path).read_bytes()
@@ -66,6 +84,8 @@ class UpdateManager:
                                               timeout=120, allow_private=False)
                     target.write_bytes(body)
                 release_manifest.verify_artifact(record, target)
+                if target.suffix.lower() == ".zip":
+                    _safe_extract(target, temporary / "payload")
             (temporary / "release-manifest.json").write_bytes(data)
             (temporary / "release-manifest.sig").write_bytes(signature)
             if staging.exists():
@@ -81,16 +101,28 @@ class UpdateManager:
             raise ValueError("update version is not newer")
         for record in staged.manifest.get("artifacts", []):
             release_manifest.verify_artifact(record, staged.directory / record["name"])
-        marker = staged.directory / "phoneproxy-selftest.json"
+        payload = staged.directory / "payload"
+        if not payload.is_dir():
+            payload = staged.directory
+        marker = payload / "phoneproxy-selftest.json"
+        if not marker.is_file():
+            marker = staged.directory / "phoneproxy-selftest.json"
         try:
             result = json.loads(marker.read_text(encoding="utf-8"))
         except (OSError, ValueError, TypeError):
             return False
-        return result.get("ok") is True
+        if result.get("ok") is not True:
+            return False
+        return any(path.is_file() and path.suffix.lower() == ".py"
+                   for root in (payload / "_proxy", payload / "app") if root.is_dir()
+                   for path in root.rglob("*.py"))
 
     def _payload_files(self, staged, include_binaries):
+        payload = staged.directory / "payload"
+        if not payload.is_dir():
+            payload = staged.directory
         for relative in ("_proxy", "app", "shared", "runtime"):
-            source = staged.directory / relative
+            source = payload / relative
             if not source.is_dir():
                 continue
             for path in source.rglob("*"):
@@ -100,50 +132,94 @@ class UpdateManager:
                     continue
                 if not include_binaries and path.suffix.lower() in (".exe", ".dll", ".pyd"):
                     continue
-                yield path.relative_to(staged.directory), path
+                yield path.relative_to(payload), path
+
+    def _transactions(self):
+        if not self.updates.is_dir():
+            return []
+        return sorted(self.updates.glob(".rollback-*/transaction.json"),
+                      key=lambda path: path.stat().st_mtime, reverse=True)
+
+    def _restore_transaction(self, transaction_path):
+        data = json.loads(Path(transaction_path).read_text(encoding="utf-8"))
+        for relative in data.get("added", []):
+            target = self.root / relative
+            if target.is_file():
+                target.unlink()
+        for relative in data.get("replaced", []):
+            saved = Path(transaction_path).parent / relative
+            target = self.root / relative
+            if saved.is_file():
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(saved, target)
+        _atomic_text(self.current_path, data.get("previous_pointer", ""))
+        data["state"] = "rolled_back"
+        Path(transaction_path).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        self.current_version = int(data.get("previous_pointer", "").strip() or "0")
+        return True
+
+    def recover(self):
+        for transaction in self._transactions():
+            try:
+                data = json.loads(transaction.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                continue
+            if data.get("state") == "applying":
+                self._restore_transaction(transaction)
+        return True
 
     def activate(self, staged, *, requires_tun_restart=False):
+        self.recover()
         if requires_tun_restart and (self.root / "TUN_ACTIVE").exists():
             return False
         if not self.validate_candidate(staged):
+            return False
+        try:
+            with write_lock(str(self.root / "update.lock")):
+                return self._activate_locked(staged, requires_tun_restart)
+        except TransactionError:
+            return False
+
+    def _activate_locked(self, staged, requires_tun_restart):
+        payload = list(self._payload_files(staged, include_binaries=requires_tun_restart))
+        if not payload:
             return False
         backup = self.updates / (".rollback-%d-%d" % (self.current_version, int(time.time())))
         backup.mkdir(parents=True, exist_ok=False)
         self.backup_path = backup
         previous_pointer = self.current_path.read_text(encoding="utf-8") if self.current_path.exists() else ""
-        (backup / "CURRENT").write_text(previous_pointer, encoding="utf-8")
-        backed_up = []
+        added, replaced = [], []
+        for relative, _ in payload:
+            target = self.root / relative
+            if target.exists():
+                saved = backup / relative
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(target, saved)
+                replaced.append(relative.as_posix())
+            else:
+                added.append(relative.as_posix())
+        transaction_path = backup / "transaction.json"
+        transaction = {"state": "applying", "previous_pointer": previous_pointer,
+                       "added": added, "replaced": replaced, "version": staged.version}
+        transaction_path.write_text(json.dumps(transaction, indent=2) + "\n", encoding="utf-8")
         try:
-            for relative, source in self._payload_files(staged, include_binaries=requires_tun_restart):
+            for relative, source in payload:
                 target = self.root / relative
-                if target.exists():
-                    saved = backup / relative
-                    saved.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copy2(target, saved)
-                    backed_up.append((target, saved))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(source, target)
             _atomic_text(self.current_path, "%d\n" % staged.version)
+            transaction["state"] = "complete"
+            transaction_path.write_text(json.dumps(transaction, indent=2) + "\n", encoding="utf-8")
             self.current_version = staged.version
             return True
         except BaseException:
-            for target, saved in reversed(backed_up):
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(saved, target)
-            _atomic_text(self.current_path, previous_pointer)
-            self.current_version = int(previous_pointer.strip() or "0")
+            self._restore_transaction(transaction_path)
             return False
 
     def rollback(self):
         if not self.backup_path or not self.backup_path.is_dir():
             return False
-        for saved in self.backup_path.rglob("*"):
-            if saved.is_file():
-                target = self.root / saved.relative_to(self.backup_path)
-                target.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(saved, target)
-        pointer = self.backup_path / "CURRENT"
-        if pointer.exists():
-            _atomic_text(self.current_path, pointer.read_text(encoding="utf-8"))
-            self.current_version = int(pointer.read_text(encoding="utf-8").strip() or "0")
-        return True
+        transaction = self.backup_path / "transaction.json"
+        if not transaction.is_file():
+            return False
+        return self._restore_transaction(transaction)

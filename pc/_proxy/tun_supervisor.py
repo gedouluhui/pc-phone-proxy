@@ -177,8 +177,12 @@ def _load_health():
 def _save_health(h):
     try:
         os.makedirs(os.path.dirname(HEALTH), exist_ok=True)
-        with io.open(HEALTH, "w", encoding="utf-8", newline="\n") as f:
+        temporary = HEALTH + ".tmp"
+        with io.open(temporary, "w", encoding="utf-8", newline="\n") as f:
             json.dump(h, f, ensure_ascii=False, indent=1)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, HEALTH)
     except Exception:
         pass
 
@@ -625,6 +629,14 @@ def restart(verify=None):
 
 
 def once():
+    try:
+        with config_transaction.write_lock(str(A.data("maintenance-run.lock"))):
+            _once_locked()
+    except config_transaction.TransactionError:
+        return
+
+
+def _once_locked():
     """计划任务模式：检查一次就退出。
 
     长驻进程会随父进程/作业对象被一起清掉（实测：由提权子进程拉起的守护在
@@ -712,12 +724,8 @@ def main():
                     if len(recent) < 5 and rotate_dns_detour():
                         restarts.append(now)
                         dns_fails = 0
-            # Consume rebuild/rescan requests and run the site-aware maintenance
-            # loop even while the tunnel process itself is healthy.
-            try:
-                maintain(time.time())
-            except Exception as error:
-                log("维护循环出错（隧道未受影响）: %r" % error)
+            # Heavy rebuild/rescan/site work runs in the locked background
+            # maintenance process; this loop only monitors and spawns.
             try:
                 spawn_maintenance()
             except Exception as error:

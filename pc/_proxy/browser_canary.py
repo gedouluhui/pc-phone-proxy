@@ -62,6 +62,25 @@ def _title(html):
     return re.sub(r"\s+", " ", match.group(1).decode("utf-8", "replace")).strip()
 
 
+def _terminate_browser(process):
+    try:
+        if process.poll() is None:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
+                               capture_output=True, timeout=10)
+            else:
+                process.terminate()
+        process.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        try:
+            process.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            pass
+    except OSError:
+        pass
+
+
 def run_canary(spec, node_tag, proxy_port, browser, timeout=30.0):
     with tempfile.TemporaryDirectory(prefix="phoneproxy-browser-") as directory:
         command = [
@@ -70,19 +89,28 @@ def run_canary(spec, node_tag, proxy_port, browser, timeout=30.0):
             "--proxy-server=http://127.0.0.1:%d" % int(proxy_port),
             "--dump-dom", spec.probe_url,
         ]
+        flags = 0x08000000 if os.name == "nt" else 0
         try:
-            result = subprocess.run(command, capture_output=True, timeout=timeout)
-        except subprocess.TimeoutExpired:
-            return BrowserResult(spec.key, node_tag, False, "", "timeout",
-                                 "browser canary timed out")
+            process = subprocess.Popen(command, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, creationflags=flags)
         except OSError as error:
             return BrowserResult(spec.key, node_tag, False, "", "browser_error",
                                  str(error)[:200])
-    html = (result.stdout or b"")[:2 * 1024 * 1024]
+        try:
+            stdout, stderr = process.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _terminate_browser(process)
+            return BrowserResult(spec.key, node_tag, False, "", "timeout",
+                                 "browser canary timed out")
+        except OSError as error:
+            _terminate_browser(process)
+            return BrowserResult(spec.key, node_tag, False, "", "browser_error",
+                                 str(error)[:200])
+    html = (stdout or b"")[:2 * 1024 * 1024]
     lowered = html.lower()
     title = _title(html)
-    if result.returncode != 0:
-        error = (result.stderr or b"").decode("utf-8", "replace")[-200:]
+    if process.returncode != 0:
+        error = (stderr or b"").decode("utf-8", "replace")[-200:]
         return BrowserResult(spec.key, node_tag, False, title, "browser_exit", error)
     if any(marker in lowered for marker in _CHALLENGE):
         return BrowserResult(spec.key, node_tag, False, title, "challenge")

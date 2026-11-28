@@ -86,7 +86,8 @@ def classify(spec, result):
     if spec.key in ("chatgpt", "codex"):
         if challenge or region or result.status == 403:
             return "blocked"
-        if result.status == 200 and len(body) >= 50000:
+        if result.status == 200 and len(body) >= 50000 and _body_has(
+                body, (b"chatgpt", b"openai")):
             return "usable"
         return "reachable"
     if spec.key == "claude":
@@ -98,7 +99,7 @@ def classify(spec, result):
             return "usable"
         return "reachable"
     if spec.key in ("gemini", "aistudio"):
-        if region:
+        if region or result.status == 403:
             return "blocked"
         if result.status == 200 and _google_host(result.final_url):
             return "usable"

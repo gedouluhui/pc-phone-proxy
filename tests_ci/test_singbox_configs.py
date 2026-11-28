@@ -18,6 +18,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROXY = os.path.join(ROOT, "pc", "_proxy")
@@ -149,8 +150,23 @@ class RealSingBoxCheck(unittest.TestCase):
             {"type": "direct", "tag": "direct"}]}
         fd, path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
+        fd, pool_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        pool_candidate = dict(nodes[0], tag="maint-000001")
+        with open(pool_path, "w", encoding="utf-8") as f:
+            json.dump({"schema": 1, "generation": 1, "candidates": [{
+                "node_id": "maint-000001", "outbound": pool_candidate,
+                "provider_prefix": "1.2.3/24", "site_verdicts": {"grok": "usable"},
+                "download_kbps": 100, "upload_kbps": 20, "measured_at": 0}]}, f)
         old = tun_mode.PINNED
         old_port = tun_mode.CLASH_PORT
+        old_data = tun_mode.A.data
+
+        def data_path(*parts):
+            if parts == ("pool-candidate.json",):
+                return pool_path
+            return old_data(*parts)
+
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(pinned, f)
@@ -159,7 +175,8 @@ class RealSingBoxCheck(unittest.TestCase):
             # build_config 会打印中文日志；CI 的 Windows 控制台是 cp1252，直接 print 会报错
             import contextlib
             import io as _io
-            with contextlib.redirect_stdout(_io.StringIO()):
+            with mock.patch.object(tun_mode.A, "data", side_effect=data_path), \
+                    contextlib.redirect_stdout(_io.StringIO()):
                 cfg = tun_mode.build_config()
             self.assertEqual(cfg["experimental"]["clash_api"]["external_controller"],
                              "127.0.0.1:19092")
@@ -167,10 +184,15 @@ class RealSingBoxCheck(unittest.TestCase):
             tun_mode.PINNED = old
             tun_mode.CLASH_PORT = old_port
             os.remove(path)
+            os.remove(pool_path)
         rules = cfg["route"]["rules"]
         tags = {item["tag"] for item in cfg["outbounds"]}
         self.assertIn("site-grok", tags)
         self.assertIn("site-x", tags)
+        self.assertIn("maint-000001", tags)
+        grok_selector = next(item for item in cfg["outbounds"]
+                             if item.get("tag") == "site-grok")
+        self.assertIn("maint-000001", grok_selector["outbounds"])
         grok_rule = next(rule for rule in rules
                          if rule.get("outbound") == "site-grok"
                          and "grok.com" in rule.get("domain_suffix", []))

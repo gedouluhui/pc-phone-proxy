@@ -48,6 +48,12 @@ class MaintenanceFaultTests(unittest.TestCase):
             self.assertFalse(manager.activate(staged, requires_tun_restart=True))
             self.assertEqual((root / "CURRENT").read_text(), "1\n")
 
+    def test_credential_bearing_maintenance_state_is_ignored(self):
+        ignored = (ROOT / ".gitignore").read_text(encoding="utf-8").splitlines()
+        for name in ("pool-candidate.json", "pool-state.json", "site-health.json",
+                     "route-state.json", "maintenance.pid*", "updates/"):
+            self.assertIn(name, ignored)
+
     def test_failover_never_uses_unverified_fallback(self):
         from pool_manager import Candidate
         candidate = Candidate("old", {"tag": "old"}, "example/24",

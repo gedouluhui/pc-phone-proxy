@@ -773,21 +773,6 @@ def main():
                                 logfile="maintenance.log"):
                     log("site-aware maintenance started")
 
-            # ---- periodic pool refresh (re-harvest + deep test + rebuild) ----
-            if REFRESH_HOURS > 0:
-                due = st.get("last_refresh", now) + REFRESH_HOURS * 3600
-                if now >= due and now - st.get("last_refresh_try", 0) >= 600:
-                    st["last_refresh_try"] = now
-                    if (now - st.get("last_rebuild", 0) > 1800
-                            and st.get("rebuild_fail", 0) < 3):
-                        st["last_refresh"] = now
-                        st["last_rescan"] = now
-                        if spawn_script("maintenance.py", "--once", "pool",
-                                        logfile="rescan.log"):
-                            log("periodic refresh: PoolManager re-harvest + deep test"
-                                " (every %gh)" % REFRESH_HOURS)
-                            write_status(st)
-
             # ---- heartbeat ---------------------------------------------
             if now - last.get("status", 0) >= 60:
                 last["status"] = now
