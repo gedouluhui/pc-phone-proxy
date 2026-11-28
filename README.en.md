@@ -163,6 +163,20 @@ both probes send browser headers; `autoroute` holds a single-instance lock; the 
 de-duplicated. `doctor.py` / `check-proxy.bat` gives a layered verdict (ports → PAC → system proxy →
 7 sites → egress identity → watchdog), and `tests_ci/test_route_selfheal.py` pins all of it in CI.
 
+## Long-term automatic maintenance
+
+The Windows control plane continuously validates ChatGPT, Codex, Claude, Gemini, AI Studio, Grok and X. Defaults are a 60-second live probe, 15-minute candidate recheck, 6-hour source refresh, 12-hour deep test and 6-hour Edge/Chrome browser canary. Maintenance runs as a single background process; failed scans preserve the old pool, and a live node is replaced only after two consecutive failures without blocking the TUN supervisor.
+
+```bash
+python pc/_proxy/maintenance.py --once live
+python pc/_proxy/maintenance.py --once candidate
+python pc/_proxy/maintenance.py --once pool
+python pc/_proxy/maintenance.py --once browser
+python tools/soak_maintenance.py --hours 24 --root <portable-root>
+```
+
+Free nodes cannot be guaranteed to stay online forever. The system continuously measures, refreshes and recovers; if no candidate is healthy it preserves the last configuration and reports the failure instead of pretending direct or an unknown public proxy is a working exit.
+
 ## Known limits
 
 - Free public nodes are unstable; this project automates *selection and failover*, it can't guarantee speed

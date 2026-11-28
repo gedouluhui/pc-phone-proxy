@@ -265,6 +265,22 @@ python start_proxy.py
 
 ---
 
+## 长期自动维护
+
+Windows 控制面会持续维护七类目标站点：ChatGPT、Codex、Claude、Gemini、AI Studio、Grok、X。默认每 60 秒探活、每 15 分钟复测候选节点、每 6 小时补抓公开源、每 12 小时深测、每 6 小时用本机 Edge/Chrome 做浏览器抽检。维护进程单实例运行，扫描失败保留旧池，当前节点连续两次失败才热切换；TUN supervisor 本身不会被长时间扫描阻塞。
+
+手动执行：
+
+```bash
+python pc/_proxy/maintenance.py --once live
+python pc/_proxy/maintenance.py --once candidate
+python pc/_proxy/maintenance.py --once pool
+python pc/_proxy/maintenance.py --once browser
+python tools/soak_maintenance.py --hours 24 --root <便携包目录>
+```
+
+免费节点无法保证永远在线；系统目标是持续验证、自动补池和故障恢复。无可用候选时会保留最后配置并告警，不会把直连或未知公网代理冒充成功。
+
 ## 已知限制
 
 - 免费公开节点不稳定，速度与存活率随时间变化；本项目做的是“自动挑选 + 自动切换”，不能保证任何时候都有高速节点

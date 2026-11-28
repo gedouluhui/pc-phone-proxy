@@ -58,6 +58,12 @@ jobs:
       - name: PC 回归（PAC / SSRF / 发布闸门 / 脱敏）
         run: python tools/run_ci_tests.py
 
+      - name: 长期维护单元与故障注入
+        run: python -m unittest discover -s tests_ci -p "test_*maintenance*.py" -v
+
+      - name: 站点健康 / ShadowProbe / 热选路回归
+        run: python tests_ci/test_site_health.py && python tests_ci/test_site_routing.py && python tests_ci/test_shadow_probe.py && python tests_ci/test_route_controller.py && python tests_ci/test_update_manager.py
+
       - name: 将 PC 回归失败日志转成注解
         if: failure()
         shell: pwsh

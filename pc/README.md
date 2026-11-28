@@ -136,6 +136,17 @@ IP 分配 CDN，走节点会拿到境外源，大文件必断。Steam 商店与�
 - **整池失效**：最多 12 小时重扫一次公开源（`harvest.py` + `deep_test.py`）。
 - **降级优先**：任何“检测失败就重建”的路径都不会先拆掉唯一存活的栈；`bestroute.py --apply` 在 fast 组检测不过时会把 fast 角色降级到 general 门，而不是拒绝应用导致全断。
 
+## 长期自动维护
+
+`maintenance.py` 按七站真实健康结果维护节点池和选路：60 秒探活、15 分钟候选复测、6 小时补抓、12 小时深测、6 小时浏览器抽检。`pool_manager.py` 使用跨进程锁和原子快照，失败不覆盖旧池；`route_controller.py` 只切换 `usable` 候选；TUN supervisor 用单实例后台进程执行重活，自身继续监视隧道。
+
+```bat
+runtime\python\python.exe _proxy\maintenance.py --once auto
+runtime\python\python.exe _proxy\maintenance.py --once browser
+```
+
+`update_manager.py` 只接受验签、哈希匹配且自检通过的候选。代码/配置可热切换；二进制更新在 TUN 活动时拒绝，必须停 TUN 后升级，失败回滚。
+
 ## 常见问题
 
 **浏览器打不开网页，但 `curl` 正常**
