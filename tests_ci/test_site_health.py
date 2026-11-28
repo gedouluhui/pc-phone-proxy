@@ -1,0 +1,71 @@
+"""Seven-site health classification and maintenance config validation."""
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
+
+from site_health import SITE_SPECS, ProbeResult, classify, load_config
+
+
+class SiteHealthTests(unittest.TestCase):
+    def spec(self, key):
+        return next(item for item in SITE_SPECS if item.key == key)
+
+    def result(self, site, status=200, body=b"ok", tls_ok=True, final_url="https://example.com/"):
+        return ProbeResult(site, "g0", tls_ok, status, final_url, body, 100)
+
+    def test_all_seven_sites_are_registered(self):
+        self.assertEqual({item.key for item in SITE_SPECS},
+                         {"chatgpt", "codex", "claude", "gemini", "aistudio", "grok", "x"})
+
+    def test_chatgpt_challenge_is_blocked(self):
+        self.assertEqual(classify(self.spec("chatgpt"),
+                                  self.result("chatgpt", body=b"Just a moment...")),
+                         "blocked")
+
+    def test_claude_challenge_is_only_reachable(self):
+        self.assertEqual(classify(self.spec("claude"),
+                                  self.result("claude", status=403,
+                                              body=b"Just a moment...")),
+                         "reachable")
+
+    def test_tls_failure_is_failed(self):
+        self.assertEqual(classify(self.spec("grok"),
+                                  self.result("grok", tls_ok=False)),
+                         "failed")
+
+    def test_grok_login_page_is_usable(self):
+        self.assertEqual(classify(self.spec("grok"),
+                                  self.result("grok", body=b"Sign in to Grok")),
+                         "usable")
+
+    def test_http_500_is_failed(self):
+        self.assertEqual(classify(self.spec("x"), self.result("x", status=500)), "failed")
+
+    def test_config_defaults_and_validation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "maintenance.json"
+            path.write_text(json.dumps({
+                "schema": 1,
+                "intervals_seconds": {"live_probe": 60, "candidate_probe": 900,
+                                      "harvest": 21600, "deep_test": 43200,
+                                      "browser_canary": 21600},
+                "limits": {"min_candidates_per_site": 2, "probe_workers": 4,
+                           "site_timeout": 8, "deep_node_timeout": 65,
+                           "failure_strikes": 2, "lock_wait": 90,
+                           "hot_switch_target": 2, "long_operation_notice": 15},
+                "backoff_seconds": [10, 30, 60, 120, 300],
+            }), encoding="utf-8")
+            config = load_config(path)
+            self.assertEqual(config["intervals_seconds"]["live_probe"], 60)
+            path.write_text('{"schema": 2}', encoding="utf-8")
+            with self.assertRaises(ValueError):
+                load_config(path)
+
+
+if __name__ == "__main__":
+    unittest.main()
