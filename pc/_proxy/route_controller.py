@@ -28,9 +28,16 @@ class RouteController:
         except (ControlApiError, ValueError, TypeError):
             return ""
 
-    def choose(self, site_key, candidates):
+    def _eligible(self, site_key, candidates):
         eligible = [item for item in candidates
                     if item.site_verdicts.get(site_key) == "usable"]
+        if site_key == "claude" and not eligible:
+            eligible = [item for item in candidates
+                        if item.site_verdicts.get(site_key) == "reachable"]
+        return eligible
+
+    def choose(self, site_key, candidates):
+        eligible = self._eligible(site_key, candidates)
         if not eligible:
             return None
         verified = [item for item in eligible if not item.fallback_unverified]
@@ -47,9 +54,8 @@ class RouteController:
             return False
 
     def failover(self, site_key, failed_node, candidates):
-        eligible = [item for item in candidates
+        eligible = [item for item in self._eligible(site_key, candidates)
                     if item.node_id != failed_node
-                    and item.site_verdicts.get(site_key) == "usable"
                     and not item.fallback_unverified]
         eligible.sort(key=lambda item: (-_score(item), item.provider_prefix, item.node_id))
         for candidate in eligible[:3]:

@@ -78,6 +78,8 @@
 
 HTTP 403、5xx、TLS 失败、超时、DNS 污染和 Cloudflare 挑战必须分开记录，不能合并成一个布尔值。
 
+Claude 的 `reachable` 只表示 TLS/HTTP 可达且未出现区域拒绝；当没有任何 `usable` 候选时，RouteController 允许它作为最后备用出口，但 `blocked`/`failed` 永远不可选，并继续接受浏览器抽检。其它站点没有这条降级。
+
 ## 6. 架构
 
 ### 6.1 SiteHealthRegistry

@@ -37,6 +37,16 @@ class RouteControllerTests(unittest.TestCase):
             controller = RouteController("http://127.0.0.1:19092", {})
             self.assertEqual(controller.choose("grok", [slow, fast]), "g1")
 
+    def test_claude_reachable_is_last_resort_but_blocked_is_not(self):
+        reachable = Candidate("g0", {"tag": "g0"}, "example/24",
+                              {"claude": "reachable"}, 100.0, 20.0, 0.0)
+        blocked = Candidate("g1", {"tag": "g1"}, "example/24",
+                            {"claude": "blocked"}, 100.0, 20.0, 0.0)
+        with mock.patch("route_controller.json_request") as request:
+            request.return_value = {"site-claude": {"now": "g0"}}
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertEqual(controller.choose("claude", [blocked, reachable]), "g0")
+
     def test_switch_uses_put_and_exact_group(self):
         with mock.patch("route_controller.json_request", return_value={}) as request:
             controller = RouteController("http://127.0.0.1:19092", {})

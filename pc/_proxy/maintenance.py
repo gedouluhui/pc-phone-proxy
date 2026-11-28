@@ -186,7 +186,7 @@ class MaintenanceRunner:
             latency = sum(result.latency_ms for result in results) / len(results) if results else 0.0
             return dataclasses.replace(candidate, site_verdicts=verdicts,
                                        latency_ms=latency, measured_at=time.time(),
-                                       browser_verified=bool(browser_verified))
+                                       browser_verified=any(browser_verified.values()))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             updated = tuple(pool.map(probe, candidates))
