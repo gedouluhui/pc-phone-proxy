@@ -43,6 +43,18 @@ class SiteHealthTests(unittest.TestCase):
                                   self.result("grok", body=b"Sign in to Grok")),
                          "usable")
 
+    def test_claude_generic_large_body_is_not_usable(self):
+        self.assertNotEqual(classify(self.spec("claude"),
+                                     self.result("claude", body=b"x" * 60000,
+                                                 final_url="https://claude.ai/")),
+                            "usable")
+
+    def test_gemini_generic_google_page_is_not_usable(self):
+        self.assertNotEqual(classify(self.spec("gemini"),
+                                     self.result("gemini", body=b"x" * 60000,
+                                                 final_url="https://gemini.google.com/app")),
+                            "usable")
+
     def test_google_403_is_blocked(self):
         self.assertEqual(classify(self.spec("gemini"),
                                   self.result("gemini", status=403,

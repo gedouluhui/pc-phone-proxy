@@ -159,6 +159,13 @@ class UpdateManager:
         return True
 
     def recover(self):
+        try:
+            with write_lock(str(self.root / "update.lock")):
+                return self._recover_unlocked()
+        except TransactionError:
+            return False
+
+    def _recover_unlocked(self):
         for transaction in self._transactions():
             try:
                 data = json.loads(transaction.read_text(encoding="utf-8"))
@@ -169,18 +176,21 @@ class UpdateManager:
         return True
 
     def activate(self, staged, *, requires_tun_restart=False):
-        self.recover()
-        if requires_tun_restart and (self.root / "TUN_ACTIVE").exists():
-            return False
-        if not self.validate_candidate(staged):
-            return False
         try:
             with write_lock(str(self.root / "update.lock")):
+                self._recover_unlocked()
+                if self.current_path.exists():
+                    self.current_version = int(self.current_path.read_text(
+                        encoding="utf-8").strip() or "0")
                 return self._activate_locked(staged, requires_tun_restart)
         except TransactionError:
             return False
 
     def _activate_locked(self, staged, requires_tun_restart):
+        if requires_tun_restart and (self.root / "TUN_ACTIVE").exists():
+            return False
+        if not self.validate_candidate(staged):
+            return False
         payload = list(self._payload_files(staged, include_binaries=requires_tun_restart))
         if not payload:
             return False
@@ -217,9 +227,14 @@ class UpdateManager:
             return False
 
     def rollback(self):
-        if not self.backup_path or not self.backup_path.is_dir():
+        try:
+            with write_lock(str(self.root / "update.lock")):
+                self._recover_unlocked()
+                if not self.backup_path or not self.backup_path.is_dir():
+                    return False
+                transaction = self.backup_path / "transaction.json"
+                if not transaction.is_file():
+                    return False
+                return self._restore_transaction(transaction)
+        except TransactionError:
             return False
-        transaction = self.backup_path / "transaction.json"
-        if not transaction.is_file():
-            return False
-        return self._restore_transaction(transaction)

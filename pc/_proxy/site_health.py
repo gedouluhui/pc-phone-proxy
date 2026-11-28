@@ -95,13 +95,16 @@ def classify(spec, result):
             return "reachable" if spec.allow_challenge_as_reachable else "blocked"
         if region:
             return "blocked"
-        if result.status == 200 and len(body) >= 1000:
+        if result.status == 200 and len(body) >= 1000 and _body_has(
+                body, (b"claude", b"anthropic")):
             return "usable"
         return "reachable"
     if spec.key in ("gemini", "aistudio"):
         if region or result.status == 403:
             return "blocked"
-        if result.status == 200 and _google_host(result.final_url):
+        markers = (b"gemini",) if spec.key == "gemini" else (
+            b"aistudio", b"google ai studio", b"makersuite")
+        if result.status == 200 and _google_host(result.final_url) and _body_has(body, markers):
             return "usable"
         return "reachable"
     if spec.key == "grok":
