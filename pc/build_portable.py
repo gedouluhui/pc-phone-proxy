@@ -177,7 +177,7 @@ def build(source_root, output, *, runtime_python, sing_box, wintun, state_from=N
                 copied_state.append(name)
     write_launchers(output)
     (output / "VERSION.txt").write_text(
-        "PhoneProxy portable V4.0.0\nsource branch hardening/v4\n", encoding="utf-8")
+        "PhoneProxy portable V4.0.0\nsource branch hardening/v4\n", encoding="utf-8", newline="\n")
     usage = """PhoneProxy V4.0 portable package
 
 Run 启动代理.bat and choose 1 (split) or 2 (TUN).
@@ -191,11 +191,11 @@ browser canary 6h. Free nodes are not guaranteed to stay online forever.
               and path.name not in set(STATE_FILES)}
     (output / "build-manifest.json").write_text(
         json.dumps({"schema": 1, "version": "4.0.0", "files": hashes},
-                   ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                   ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     sums = ["%s  %s" % (sha256(output / relative), relative)
             for relative in ("runtime/python/python.exe", "_proxy/bin/sing-box.exe",
                              "_proxy/bin/wintun.dll")]
-    (output / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8")
+    (output / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
     files = [path for path in output.rglob("*") if path.is_file()]
     return {"output": str(output), "version": "4.0.0", "files": len(files),
             "bytes": sum(path.stat().st_size for path in files),

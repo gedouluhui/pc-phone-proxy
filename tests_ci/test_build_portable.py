@@ -65,6 +65,15 @@ class BuildPortableTests(unittest.TestCase):
                   wintun=fake_file(root / "wintun.dll"), state_from=state)
             self.assertTrue((root / "out2/_proxy/pinned.json").is_file())
 
+    def test_sha256sums_uses_lf(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            build(fake_source(root / "src"), root / "out",
+                  runtime_python=fake_python(root / "python"),
+                  sing_box=fake_file(root / "sing-box.exe"),
+                  wintun=fake_file(root / "wintun.dll"))
+            self.assertNotIn(b"\r", (root / "out/SHA256SUMS.txt").read_bytes())
+
     def test_launchers_are_gbk_crlf(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
