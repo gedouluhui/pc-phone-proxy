@@ -1,0 +1,227 @@
+# -*- coding: utf-8 -*-
+"""Single-writer node pool snapshots, persistent scheduling and fail-closed refresh."""
+import contextlib
+import concurrent.futures
+import json
+import os
+import re
+import subprocess
+import tempfile
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from config_transaction import TransactionError, write_lock
+from shadow_probe import probe_node
+from site_health import SITE_SPECS, classify
+
+
+@dataclass(frozen=True)
+class Candidate:
+    node_id: str
+    outbound: dict
+    provider_prefix: str
+    site_verdicts: dict
+    download_kbps: float
+    upload_kbps: float
+    measured_at: float
+    fallback_unverified: bool = False
+    browser_verified: bool = False
+
+
+@dataclass(frozen=True)
+class RefreshReport:
+    generation: int
+    candidates: tuple
+    reason: str
+    started_at: float
+    finished_at: float
+    error: str = ""
+
+
+def _safe_error(error):
+    text = "%s: %s" % (type(error).__name__, str(error))
+    text = re.sub(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s\"']+", "***", text)
+    return text[-300:]
+
+
+def _atomic_json(path, data):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp",
+                                     dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=1)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        try:
+            os.remove(temporary)
+        except OSError:
+            pass
+
+
+def _provider_prefix(server):
+    value = str(server or "").lower()
+    parts = value.split(".")
+    if len(parts) == 4 and all(part.isdigit() for part in parts):
+        return ".".join(parts[:3])
+    return ".".join(parts[-2:]) if len(parts) >= 2 else value
+
+
+class PoolManager:
+    def __init__(self, root, config):
+        self.root = Path(root)
+        self.config = config
+        self.candidate_path = self.root / "pool-candidate.json"
+        self.state_path = self.root / "pool-state.json"
+
+    @contextlib.contextmanager
+    def lock(self):
+        timeout = float(self.config.get("limits", {}).get("lock_wait", 90))
+        deadline = time.time() + timeout
+        while True:
+            try:
+                with write_lock(str(self.candidate_path)):
+                    yield
+                return
+            except TransactionError:
+                if time.time() >= deadline:
+                    raise
+                time.sleep(0.25)
+
+    def state(self):
+        try:
+            data = json.loads(self.state_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema") == 1:
+                return data
+        except (OSError, ValueError, TypeError):
+            pass
+        return {"schema": 1, "generation": 0}
+
+    def _save_state(self, state):
+        _atomic_json(self.state_path, state)
+
+    def due(self, now):
+        state = self.state()
+        if state.get("last_error"):
+            index = int(state.get("backoff_index", 0) or 0)
+            backoff = self.config.get("backoff_seconds", [10, 30, 60, 120, 300])
+            delay = backoff[min(index, len(backoff) - 1)]
+            if now < float(state.get("last_try_at", 0) or 0) + delay:
+                return None
+        if not self.candidate_path.is_file():
+            return "startup"
+        last_success = float(state.get("last_success_at", 0) or 0)
+        intervals = self.config.get("intervals_seconds", {})
+        for reason, key in (("deep_test", "deep_test"), ("harvest", "harvest"),
+                            ("candidate_probe", "candidate_probe"),
+                            ("browser_canary", "browser_canary")):
+            if now - last_success >= int(intervals.get(key, 0) or 0):
+                return reason
+        return None
+
+    def load_snapshot(self):
+        try:
+            data = json.loads(self.candidate_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            return ()
+        if not isinstance(data, dict) or data.get("schema") != 1:
+            return ()
+        rows = data.get("candidates")
+        if not isinstance(rows, list):
+            return ()
+        output = []
+        for row in rows:
+            try:
+                output.append(Candidate(
+                    node_id=row["node_id"], outbound=row["outbound"],
+                    provider_prefix=row["provider_prefix"],
+                    site_verdicts=dict(row["site_verdicts"]),
+                    download_kbps=float(row.get("download_kbps", 0) or 0),
+                    upload_kbps=float(row.get("upload_kbps", 0) or 0),
+                    measured_at=float(row.get("measured_at", 0) or 0),
+                    fallback_unverified=bool(row.get("fallback_unverified", False)),
+                    browser_verified=bool(row.get("browser_verified", False))))
+            except (KeyError, TypeError, ValueError):
+                continue
+        return tuple(output)
+
+    def _run_script(self, name, args, timeout):
+        env = dict(os.environ, PHONEPROXY_DATA_DIR=str(self.root),
+                   PYTHONIOENCODING="utf-8")
+        result = subprocess.run([str(self.root.parent / "runtime/python/python.exe"),
+                                 str(self.root / name)] + args,
+                                cwd=str(self.root), env=env, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace",
+                                timeout=timeout)
+        if result.returncode != 0:
+            raise RuntimeError("%s failed rc=%d" % (name, result.returncode))
+
+    def _run_probe_pipeline(self, reason):
+        import nodes
+        self._run_script("harvest.py", [], 600)
+        self._run_script("deep_test.py", ["--stage", "all", "--deep-k", "96",
+                                          "--workers", "4"], 1800)
+        try:
+            rows = json.loads((self.root / "node_deep.json").read_text(encoding="utf-8"))["rows"]
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            raise RuntimeError("deep_test output is invalid") from error
+        prepared = []
+        for index, row in enumerate(rows):
+            outbound, _ = nodes.parse_uri(row.get("uri", ""))
+            if not outbound:
+                continue
+            tag = "maint-%06d" % index
+            outbound["tag"] = tag
+            prepared.append((tag, outbound, row))
+        if not prepared:
+            return ()
+        sing_box = self.root / "bin" / "sing-box.exe"
+        timeout = float(self.config.get("limits", {}).get("site_timeout", 8))
+
+        def probe(item):
+            tag, outbound, row = item
+            results = probe_node(outbound, list(SITE_SPECS), sing_box=sing_box, timeout=timeout)
+            verdicts = {}
+            for spec, result in zip(SITE_SPECS, results):
+                verdicts[spec.key] = classify(spec, result)
+            return Candidate(
+                node_id=tag, outbound=outbound,
+                provider_prefix=_provider_prefix(outbound.get("server")),
+                site_verdicts=verdicts,
+                download_kbps=float(row.get("dl_kbps", 0) or 0),
+                upload_kbps=float(row.get("ul_kbps", 0) or 0),
+                measured_at=time.time())
+
+        workers = int(self.config.get("limits", {}).get("probe_workers", 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
+            return tuple(pool.map(probe, prepared))
+
+    def refresh(self, reason):
+        started = time.time()
+        with self.lock():
+            state = self.state()
+            state["last_try_at"] = started
+            state["last_reason"] = reason
+            self._save_state(state)
+            try:
+                candidates = tuple(self._run_probe_pipeline(reason))
+                generation = int(state.get("generation", 0) or 0) + 1
+                payload = {"schema": 1, "generation": generation,
+                           "created_at": started,
+                           "candidates": [asdict(item) for item in candidates]}
+                _atomic_json(self.candidate_path, payload)
+                state.update(generation=generation, last_success_at=time.time(),
+                             backoff_index=0)
+                state.pop("last_error", None)
+                self._save_state(state)
+                return RefreshReport(generation, candidates, reason, started,
+                                     time.time())
+            except BaseException as error:
+                index = int(state.get("backoff_index", 0) or 0) + 1
+                state.update(last_error=_safe_error(error), backoff_index=index)
+                self._save_state(state)
+                raise
