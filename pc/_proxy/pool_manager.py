@@ -25,6 +25,7 @@ class Candidate:
     download_kbps: float
     upload_kbps: float
     measured_at: float
+    latency_ms: float = 0.0
     fallback_unverified: bool = False
     browser_verified: bool = False
 
@@ -143,6 +144,7 @@ class PoolManager:
                     download_kbps=float(row.get("download_kbps", 0) or 0),
                     upload_kbps=float(row.get("upload_kbps", 0) or 0),
                     measured_at=float(row.get("measured_at", 0) or 0),
+                    latency_ms=float(row.get("latency_ms", 0) or 0),
                     fallback_unverified=bool(row.get("fallback_unverified", False)),
                     browser_verified=bool(row.get("browser_verified", False))))
             except (KeyError, TypeError, ValueError):
@@ -194,7 +196,9 @@ class PoolManager:
                 site_verdicts=verdicts,
                 download_kbps=float(row.get("dl_kbps", 0) or 0),
                 upload_kbps=float(row.get("ul_kbps", 0) or 0),
-                measured_at=time.time())
+                measured_at=time.time(),
+                latency_ms=(sum(result.latency_ms for result in results) / len(results)
+                            if results else 0.0))
 
         workers = int(self.config.get("limits", {}).get("probe_workers", 4))
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:

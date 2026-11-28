@@ -1,0 +1,56 @@
+"""Per-site Selector control through the authenticated loopback Clash API."""
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
+
+from pool_manager import Candidate
+from route_controller import RouteController
+
+
+class RouteControllerTests(unittest.TestCase):
+    def candidate(self, node, verdict="usable", download=100.0, latency=100.0):
+        return Candidate(node, {"tag": node}, "example/24", {"grok": verdict},
+                         download, 20.0, 0.0, latency_ms=latency)
+
+    def test_blocked_candidate_is_not_selected_for_grok(self):
+        candidate = self.candidate("g4", "blocked")
+        with mock.patch("route_controller.json_request") as request:
+            request.return_value = {"proxies": {"site-grok": {"now": "g4"}}}
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertIsNone(controller.choose("grok", [candidate]))
+
+    def test_best_usable_candidate_is_selected(self):
+        slow = self.candidate("g0", download=100.0, latency=900.0)
+        fast = self.candidate("g1", download=300.0, latency=200.0)
+        with mock.patch("route_controller.json_request") as request:
+            request.return_value = {"proxies": {"site-grok": {"now": "g0"}}}
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertEqual(controller.choose("grok", [slow, fast]), "g1")
+
+    def test_switch_uses_put_and_exact_group(self):
+        with mock.patch("route_controller.json_request", return_value={}) as request:
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertTrue(controller.switch("grok", "g0"))
+        self.assertEqual(request.call_args.args[0], "PUT")
+        self.assertTrue(request.call_args.args[1].endswith("/proxies/site-grok"))
+        self.assertEqual(request.call_args.kwargs["json_body"], {"name": "g0"})
+
+    def test_failover_excludes_failed_node_and_tries_alternatives(self):
+        candidates = [self.candidate("g0"), self.candidate("g1"), self.candidate("g2")]
+        with mock.patch("route_controller.json_request") as request:
+            request.side_effect = [
+                {}, {"proxies": {"site-grok": {"now": "g1"}}},
+            ]
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertEqual(controller.failover("grok", "g0", candidates), "g1")
+        put_calls = [call for call in request.call_args_list if call.args[0] == "PUT"]
+        self.assertEqual(len(put_calls), 1)
+        self.assertEqual(put_calls[0].kwargs["json_body"], {"name": "g1"})
+
+
+if __name__ == "__main__":
+    unittest.main()
