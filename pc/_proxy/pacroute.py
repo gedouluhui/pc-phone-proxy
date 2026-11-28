@@ -132,6 +132,7 @@ GENERAL = [
     "chatgpt.com", "openai.com",
     "chatgpt.livekit.cloud", "sora.chatgpt.com", "platform.openai.com",
     "claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com",
+    "grok.com",
     "gemini.google.com",   # 注意：gemini 走 HK 更好，见下
 ]
 # gemini 实测 Geph 403 / HK 200，所以从 GENERAL 里剔除

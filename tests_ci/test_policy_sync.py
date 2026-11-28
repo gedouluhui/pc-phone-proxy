@@ -23,6 +23,15 @@ class PolicySyncTests(unittest.TestCase):
         self.assertEqual(data["udp"]["default"], "reject")
         self.assertEqual(data["dns"]["ipv6"], "proxy")
 
+    def test_grok_and_x_are_forced_through_proxy_policy(self):
+        data = json.loads(POLICY.read_text(encoding="utf-8"))
+        required = {"grok.com", "x.com", "twitter.com", "t.co", "twimg.com"}
+        self.assertTrue(required.issubset(set(data["ai"])))
+        sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
+        import pacroute
+        self.assertIn("grok.com", pacroute.GENERAL)
+        self.assertTrue({"x.com", "twitter.com", "t.co", "twimg.com"}.issubset(set(pacroute.FAST)))
+
     def test_generated_files_match_current_policy(self):
         result = subprocess.run([sys.executable, str(SYNC), "--check"],
                                 cwd=ROOT, capture_output=True, text=True)

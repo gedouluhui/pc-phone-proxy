@@ -4501,7 +4501,12 @@
             "domain:claude.ai",
             "domain:claude.com",
             "domain:anthropic.com",
-            "domain:claudeusercontent.com"
+            "domain:claudeusercontent.com",
+            "domain:grok.com",
+            "domain:x.com",
+            "domain:twitter.com",
+            "domain:t.co",
+            "domain:twimg.com"
           ],
           "network": "tcp,udp"
         },
@@ -8852,7 +8857,12 @@
             "domain:claude.ai",
             "domain:claude.com",
             "domain:anthropic.com",
-            "domain:claudeusercontent.com"
+            "domain:claudeusercontent.com",
+            "domain:grok.com",
+            "domain:x.com",
+            "domain:twitter.com",
+            "domain:t.co",
+            "domain:twimg.com"
           ],
           "network": "tcp,udp",
           "outboundTag": "proxy-p0"

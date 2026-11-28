@@ -57,7 +57,8 @@ GOOGLE_DNS = ["google.com", "googleapis.com", "gstatic.com", "googleusercontent.
               # 必须走 DoH；不在名单里的域名则退回系统解析 —— 见下面 final 的取舍。
               "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
               "anthropic.com", "claude.ai", "huggingface.co", "hf.co",
-              "x.ai", "perplexity.ai", "antigravity.google"]
+              "x.ai", "grok.com", "x.com", "twitter.com", "t.co", "twimg.com",
+              "perplexity.ai", "antigravity.google"]
 PID = A.data("tun.pid")
 IDENTITY = A.data("tun.identity.json")
 ACTIVE = A.data("TUN_ACTIVE")
@@ -473,6 +474,10 @@ def build_config():
                  "outbound": "grp-google" if gmembers else "grp-any"},
                 # Amazon 系下载走同源探针的 Amazon 组；没有成员时退回合并组。
                 {"domain_suffix": AMAZON_DL, "outbound": am_out},
+                # X is already in the split-mode FAST list; TUN needs an explicit
+                # proxy rule so polluted DNS cannot send it through geoip-cn direct.
+                {"domain_suffix": ["x.com", "twitter.com", "t.co", "twimg.com"],
+                 "outbound": "grp-any"},
                 {"domain_suffix": pacroute.GENERAL, "outbound": "grp-general"},
                 # 目标 IP 在中国境内 -> 直连。放在最后，前面显式规则优先。
                 *([{"rule_set": "geoip-cn", "outbound": "direct"}]

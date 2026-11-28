@@ -46,6 +46,8 @@ def inspect(pid):
     pid = int(pid)
     script = (
         "$ErrorActionPreference='Stop';"
+        "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
+        "$OutputEncoding=[Text.Encoding]::UTF8;"
         "$p=Get-CimInstance Win32_Process -Filter 'ProcessId=%d';" % pid
         + "if($null -eq $p){Write-Output 'null';exit 0};"
         "$o=Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid;"

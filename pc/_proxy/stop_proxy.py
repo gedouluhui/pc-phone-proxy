@@ -187,11 +187,11 @@ def stop_tun():
     whether the adapter is up, not just whether our marker file exists.
     """
     tun_py = os.path.join(HERE, "tun_mode.py")
+    import tun_mode as T
     marker = os.path.isfile(TUN_ACTIVE)
     foreign = False
     if not marker and os.path.isfile(tun_py):
         try:
-            import tun_mode as T
             foreign = bool(T.foreign_tun_pids()) or T.adapter_present()
         except Exception:
             foreign = False
@@ -206,10 +206,13 @@ def stop_tun():
         # 这里常常是 start 流程内部调过来的（"先停旧隧道再建"）。直接跑
         # tun_mode.py stop 会让它写 tun_result.json，把 start 的等待方提前
         # 唤醒成"TUN 已停止"，真正的建隧道过程反而没人等。给它一个独立的
-        # 结果文件，两边互不覆盖。
-        r = subprocess.run([sys.executable, tun_py, "stop", "--admin",
-                            "--result", A.data("logs", "tun_stop_result.json")],
-                           cwd=HERE, timeout=180)
+        # 结果文件，两边互不覆盖。非提升进程必须走 tun_mode 自己的 UAC 包装，
+        # 不能硬传 --admin 假装已提升。
+        args = [sys.executable, tun_py, "stop"]
+        if T.is_admin():
+            args.append("--admin")
+        args += ["--result", A.data("logs", "tun_stop_result.json")]
+        r = subprocess.run(args, cwd=HERE, timeout=180)
         return ("已停止" if r.returncode == 0 else "停止失败 rc=%d" % r.returncode)
     except Exception as e:
         return "停止失败 %r" % (e,)

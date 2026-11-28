@@ -29,6 +29,14 @@ BASE = {
 
 
 class ProcessIdentityTests(unittest.TestCase):
+    def test_inspect_forces_utf8_for_unicode_process_paths(self):
+        with mock.patch.object(identity.subprocess, "run") as run:
+            run.return_value.stdout = "null"
+            identity.inspect(123)
+        script = run.call_args.args[0][-1]
+        self.assertIn("[Console]::OutputEncoding=[Text.Encoding]::UTF8", script)
+        self.assertIn("$OutputEncoding=[Text.Encoding]::UTF8", script)
+
     def test_pid_reuse_is_rejected(self):
         changed = dict(BASE, created_at="2026-11-27T10:01:00Z")
         with mock.patch.object(identity, "inspect", return_value=changed):
@@ -160,6 +168,36 @@ class ProcessIdentityTests(unittest.TestCase):
             rc = stop_proxy.main(skip_tun=True)
         self.assertEqual(rc, 0)
         stop_tun.assert_not_called()
+
+    def test_stop_tun_non_admin_uses_elevation_wrapper(self):
+        import stop_proxy
+        import tun_mode
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "TUN_ACTIVE"
+            marker.write_text("active", encoding="utf-8")
+            with mock.patch.object(stop_proxy, "TUN_ACTIVE", str(marker)), \
+                    mock.patch.object(stop_proxy.os.path, "isfile", return_value=True), \
+                    mock.patch.object(tun_mode, "is_admin", return_value=False), \
+                    mock.patch.object(stop_proxy.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                stop_proxy.stop_tun()
+            args = run.call_args.args[0]
+            self.assertNotIn("--admin", args)
+            self.assertIn("--result", args)
+
+    def test_stop_tun_admin_runs_directly(self):
+        import stop_proxy
+        import tun_mode
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory) / "TUN_ACTIVE"
+            marker.write_text("active", encoding="utf-8")
+            with mock.patch.object(stop_proxy, "TUN_ACTIVE", str(marker)), \
+                    mock.patch.object(stop_proxy.os.path, "isfile", return_value=True), \
+                    mock.patch.object(tun_mode, "is_admin", return_value=True), \
+                    mock.patch.object(stop_proxy.subprocess, "run") as run:
+                run.return_value.returncode = 0
+                stop_proxy.stop_tun()
+            self.assertIn("--admin", run.call_args.args[0])
 
     def test_tun_stop_stack_ignores_unrecorded_process(self):
         import tun_mode
