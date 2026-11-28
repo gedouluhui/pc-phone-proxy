@@ -30,6 +30,7 @@ Source: "..\..\tools\release_manifest.py"; DestDir: "{app}\app\release_tools"; F
 Source: "..\..\tools\sign_sources.py"; DestDir: "{app}\app\release_tools"; Flags: ignoreversion
 Source: "..\..\tools\verify_sources.py"; DestDir: "{app}\app\release_tools"; Flags: ignoreversion
 Source: "..\_proxy\*.py"; DestDir: "{app}\_proxy"; Excludes: "test_*.py"; Flags: ignoreversion
+Source: "..\_proxy\maintenance.json"; DestDir: "{app}\_proxy"; Flags: ignoreversion
 Source: "..\_proxy\bin\*"; DestDir: "{app}\_proxy\bin"; Flags: ignoreversion
 Source: "..\_proxy\rulesets\*"; DestDir: "{app}\_proxy\rulesets"; Flags: ignoreversion
 Source: "..\runtime\python\*"; DestDir: "{app}\runtime\python"; Excludes: "*.pyc,__pycache__"; Flags: ignoreversion recursesubdirs

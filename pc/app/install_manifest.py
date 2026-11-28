@@ -11,7 +11,12 @@ NOWIN = 0x08000000
 REQUIRED = ("app/broker.py", "app/install_manifest.py", "app/updater.py",
             "app/release_tools/release_manifest.py", "app/release_tools/sign_sources.py",
             "app/release_tools/verify_sources.py", "_proxy/tun_mode.py",
-            "_proxy/tun_supervisor.py", "_proxy/bin/sing-box.exe",
+            "_proxy/tun_supervisor.py", "_proxy/maintenance.py",
+            "_proxy/maintenance.json", "_proxy/site_health.py",
+            "_proxy/site_routing.py", "_proxy/shadow_probe.py",
+            "_proxy/browser_canary.py", "_proxy/pool_manager.py",
+            "_proxy/route_controller.py", "_proxy/update_manager.py",
+            "_proxy/bin/sing-box.exe",
             "_proxy/bin/wintun.dll", "runtime/python/python.exe", "runtime/tray.exe")
 
 

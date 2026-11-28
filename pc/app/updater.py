@@ -15,6 +15,7 @@ sys.path.insert(0, str(BUNDLED_TOOLS if BUNDLED_TOOLS.is_dir() else SOURCE_TOOLS
 sys.path.insert(0, str(INSTALL / "_proxy"))
 import release_manifest  # noqa: E402
 import source_fetch  # noqa: E402
+import update_manager  # noqa: E402
 
 MAX_AUTO_UPDATE = 64 * 1024 * 1024
 
@@ -46,6 +47,13 @@ def stage(manifest_path, signature_path, public_key_path, download_dir, previous
         raise
 
 
+def activate(manifest_path, signature_path, public_key_path, root,
+             previous_version=0, requires_tun_restart=False):
+    manager = update_manager.UpdateManager(root, previous_version)
+    staged = manager.stage_and_verify(manifest_path, signature_path, public_key_path)
+    return manager.activate(staged, requires_tun_restart=requires_tun_restart)
+
+
 def launch(staging, artifact_name):
     staging = Path(staging).resolve()
     target = (staging / artifact_name).resolve()
@@ -62,8 +70,16 @@ def main(argv=None):
     parser.add_argument("--download-dir", required=True)
     parser.add_argument("--previous-version", type=int, default=0)
     parser.add_argument("--launch", metavar="ARTIFACT_NAME")
+    parser.add_argument("--activate", action="store_true")
+    parser.add_argument("--requires-tun-restart", action="store_true")
     args = parser.parse_args(argv)
     try:
+        if args.activate:
+            root = Path(__file__).resolve().parents[1]
+            ok = activate(args.manifest, args.signature, args.public_key, root,
+                          args.previous_version, args.requires_tun_restart)
+            print("update activated" if ok else "update not activated")
+            return 0 if ok else 1
         staging = stage(args.manifest, args.signature, args.public_key,
                         args.download_dir, args.previous_version)
         print("verified update staged: " + staging)

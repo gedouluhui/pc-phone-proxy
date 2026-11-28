@@ -24,7 +24,12 @@ class BrokerTests(unittest.TestCase):
                          "app/release_tools/release_manifest.py",
                          "app/release_tools/sign_sources.py",
                          "app/release_tools/verify_sources.py", "_proxy/tun_mode.py",
-                         "_proxy/tun_supervisor.py", "_proxy/bin/sing-box.exe",
+                         "_proxy/tun_supervisor.py", "_proxy/maintenance.py",
+                         "_proxy/maintenance.json", "_proxy/site_health.py",
+                         "_proxy/site_routing.py", "_proxy/shadow_probe.py",
+                         "_proxy/browser_canary.py", "_proxy/pool_manager.py",
+                         "_proxy/route_controller.py", "_proxy/update_manager.py",
+                         "_proxy/bin/sing-box.exe",
                          "_proxy/bin/wintun.dll", "runtime/python/python.exe",
                          "runtime/tray.exe"):
             path = install / relative
@@ -91,6 +96,12 @@ class BrokerTests(unittest.TestCase):
         for name in ("release_manifest.py", "sign_sources.py", "verify_sources.py"):
             self.assertIn("..\\..\\tools\\" + name, installer)
             self.assertIn("app/release_tools/" + name, install_manifest.REQUIRED)
+        self.assertIn("maintenance.json", installer)
+        self.assertIn('Source: "..\\_proxy\\*.py"', installer)
+        for name in ("maintenance.py", "site_health.py", "site_routing.py",
+                     "shadow_probe.py", "browser_canary.py", "pool_manager.py",
+                     "route_controller.py", "update_manager.py"):
+            self.assertIn("_proxy/" + name, install_manifest.REQUIRED)
         self.assertIn('Excludes: "*.pyc,__pycache__"', installer)
         self.assertIn("PHONEPROXY_DATA_DIR", (ROOT / "pc" / "app" / "tray.py").read_text(encoding="utf-8"))
 

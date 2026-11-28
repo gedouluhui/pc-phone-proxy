@@ -72,6 +72,7 @@ class UpdaterTests(unittest.TestCase):
             for name in ("release_manifest.py", "sign_sources.py", "verify_sources.py"):
                 shutil.copyfile(ROOT / "tools" / name, release_tools / name)
             shutil.copyfile(ROOT / "pc/_proxy/source_fetch.py", proxy / "source_fetch.py")
+            shutil.copyfile(ROOT / "pc/_proxy/update_manager.py", proxy / "update_manager.py")
             shutil.copyfile(artifact, downloads / artifact.name)
             result = subprocess.run(
                 [sys.executable, "-B", str(app / "updater.py"),
