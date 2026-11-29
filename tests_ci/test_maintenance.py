@@ -255,6 +255,29 @@ class MaintenanceTests(unittest.TestCase):
             self.assertTrue(result.changed)
             switch.assert_called_once_with("claude", "verified")
 
+    def test_candidate_probe_merges_latest_route_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = MaintenanceRunner(root, self.config())
+            candidate = Candidate("g0", {"tag": "g0", "type": "vless"},
+                                  "example/24", {}, 100.0, 20.0, 0.0)
+            (root / "pool-candidate.json").write_text(json.dumps({
+                "schema": 1, "generation": 1, "created_at": 0,
+                "candidates": [asdict(candidate)]}), encoding="utf-8")
+            results = [ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0) for spec in SITE_SPECS]
+            latest = {"preferred": {"claude": "g1"},
+                      "browser_verified": {"g1": time.time()}}
+            with mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)), \
+                    mock.patch("maintenance.probe_node", return_value=results), \
+                    mock.patch("maintenance.find_browser", return_value=None), \
+                    mock.patch.object(runner, "_route_state",
+                                      side_effect=[{}, latest]):
+                runner.candidate_probe()
+            saved = json.loads((root / "route-state.json").read_text(encoding="utf-8"))
+            self.assertEqual(saved["preferred"], {"claude": "g1"})
+            self.assertIn("g1", saved["browser_verified"])
+
     def test_pool_refresh_uses_single_manager(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

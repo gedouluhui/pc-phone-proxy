@@ -108,6 +108,20 @@ class MaintenanceRunner:
                           {"schema": 1, "last_candidate_at": 0,
                            "last_browser_at": 0, "sites": {}})
 
+    def _save_route_state(self, updates, *, merge_maps=()):
+        with write_lock(str(self.route_state_path)):
+            latest = self._route_state()
+            for key, value in updates.items():
+                if key in merge_maps and isinstance(value, dict):
+                    current = latest.get(key)
+                    if not isinstance(current, dict):
+                        current = {}
+                    current.update(value)
+                    latest[key] = current
+                else:
+                    latest[key] = value
+            _atomic_json(self.route_state_path, latest)
+
     def _proxy_port(self):
         return None if (self.root / "TUN_ACTIVE").is_file() else 2090
 
@@ -195,7 +209,8 @@ class MaintenanceRunner:
             sites[spec.key] = record
         health["checked_at"] = now
         _atomic_json(self.site_health_path, health)
-        _atomic_json(self.route_state_path, route_state)
+        self._save_route_state(
+            route_state, merge_maps=("preferred", "browser_verified", "sites"))
         return {"verdicts": verdicts, "changed": changed, "failovers": failovers}
 
     def _browser_verify_candidate(self, candidate, ambiguous, browser):
@@ -285,7 +300,8 @@ class MaintenanceRunner:
         route_state["last_candidate_at"] = time.time()
         route_state["candidate_cursor"] = next_cursor
         route_state["candidate_order"] = order
-        _atomic_json(self.route_state_path, route_state)
+        self._save_route_state(
+            route_state, merge_maps=("preferred", "browser_verified", "sites"))
         return MaintenanceResult("candidate", True,
                                  "candidate snapshot refreshed",
                                  {"generation": generation, "candidates": len(merged),
@@ -377,7 +393,8 @@ class MaintenanceRunner:
             else:
                 verification.pop(node, None)
         route_state.setdefault("sites", {}).update(results)
-        _atomic_json(self.route_state_path, route_state)
+        self._save_route_state(
+            route_state, merge_maps=("preferred", "browser_verified", "sites"))
         ok = sum(1 for value in results.values() if value.get("ok"))
         return MaintenanceResult("browser", ok > 0,
                                  "browser canary %d/%d" % (ok, len(results)), results)
