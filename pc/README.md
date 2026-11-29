@@ -142,7 +142,7 @@ IP 分配 CDN，走节点会拿到境外源，大文件必断。Steam 商店与�
 
 ## 长期自动维护
 
-`maintenance.py` 按七站真实健康结果维护节点池和选路：60 秒探活、15 分钟候选复测、6 小时补抓、12 小时深测、6 小时浏览器抽检。`pool_manager.py` 使用跨进程锁和原子快照，失败不覆盖旧池；`route_controller.py` 只切换 `usable` 候选；TUN supervisor 用单实例后台进程执行重活，自身继续监视隧道。Windows 下所有维护子进程都显式使用隐藏/脱离控制台标志，后台探活和候选复测不会弹黑窗。
+`maintenance.py` 按七站真实健康结果维护节点池和选路：60 秒探活、15 分钟轮转复测 6 个候选、6 小时补抓、12 小时深测、6 小时浏览器抽检。轮转按实测质量排序并持久化游标，保留完整快照，避免一次复测整池而长时间阻塞实时探活。`pool_manager.py` 使用跨进程锁和原子快照，失败不覆盖旧池；`route_controller.py` 只切换 `usable` 候选；TUN supervisor 用单实例后台进程执行重活，自身继续监视隧道。Windows 下所有维护子进程都显式使用隐藏/脱离控制台标志，后台探活和候选复测不会弹黑窗。
 
 ```bat
 runtime\python\python.exe _proxy\maintenance.py --once auto

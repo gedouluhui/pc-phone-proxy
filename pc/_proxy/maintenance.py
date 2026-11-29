@@ -174,9 +174,22 @@ class MaintenanceRunner:
         return verified
 
     def candidate_probe(self):
-        candidates = self.pool.load_snapshot()
-        if not candidates:
+        snapshot = self.pool.load_snapshot()
+        if not snapshot:
             return MaintenanceResult("candidate", False, "no candidate snapshot", {})
+        route_state = self._route_state()
+        batch = max(1, int(self.config.get("limits", {}).get(
+            "candidate_probe_batch", 6)))
+        ordered = sorted(snapshot, key=lambda item: (
+            -(item.download_kbps + 1.5 * item.upload_kbps
+              - max(0.0, item.latency_ms - 400.0) / 20.0),
+            item.provider_prefix, item.node_id))
+        batch = min(batch, len(ordered))
+        cursor = int(route_state.get("candidate_cursor", 0) or 0) % len(ordered)
+        selected = ordered[cursor:cursor + batch]
+        if len(selected) < batch:
+            selected += ordered[:batch - len(selected)]
+        next_cursor = (cursor + batch) % len(ordered)
         sing_box = self.root / "bin" / "sing-box.exe"
         timeout = float(self.config.get("limits", {}).get("site_timeout", 8))
         workers = int(self.config.get("limits", {}).get("probe_workers", 4))
@@ -200,22 +213,25 @@ class MaintenanceRunner:
                                        browser_verified=any(browser_verified.values()))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-            updated = tuple(pool.map(probe, candidates))
+            updated = tuple(pool.map(probe, selected))
         with self.pool.lock():
             state = self.pool.state()
             generation = int(state.get("generation", 0) or 0) + 1
+            replacements = {item.node_id: item for item in updated}
+            merged = tuple(replacements.get(item.node_id, item) for item in snapshot)
             _atomic_json(self.pool.candidate_path,
                          {"schema": 1, "generation": generation,
                           "created_at": time.time(),
-                          "candidates": [dataclasses.asdict(item) for item in updated]})
+                          "candidates": [dataclasses.asdict(item) for item in merged]})
             state.update(generation=generation, last_success_at=time.time())
             self.pool._save_state(state)
-        route_state = self._route_state()
         route_state["last_candidate_at"] = time.time()
+        route_state["candidate_cursor"] = next_cursor
         _atomic_json(self.route_state_path, route_state)
         return MaintenanceResult("candidate", True,
                                  "candidate snapshot refreshed",
-                                 {"generation": generation, "candidates": len(updated)})
+                                 {"generation": generation, "candidates": len(merged),
+                                  "probed": len(updated)})
 
     def _after_pool_refresh(self):
         if (self.root / "TUN_ACTIVE").is_file():

@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import asdict
 from pathlib import Path
 from unittest import mock
 
@@ -84,6 +85,39 @@ class MaintenanceTests(unittest.TestCase):
             updated = runner.pool.load_snapshot()[0]
             self.assertEqual(updated.site_verdicts["claude"], "usable")
             self.assertTrue(updated.browser_verified)
+
+    def test_candidate_probe_rotates_bounded_batches(self):
+        config = self.config()
+        config["limits"]["candidate_probe_batch"] = 2
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            candidates = tuple(
+                Candidate("n%d" % index, {"tag": "n%d" % index, "type": "vless"},
+                          "example/24", {}, 100.0 + index, 20.0, 0.0)
+                for index in range(5))
+            (root / "pool-candidate.json").write_text(json.dumps({
+                "schema": 1, "generation": 1, "created_at": 0,
+                "candidates": [asdict(item) for item in candidates]}), encoding="utf-8")
+            runner = MaintenanceRunner(root, config)
+            seen = []
+
+            def fake_probe(outbound, specs, **kwargs):
+                seen.append(outbound["tag"])
+                return [ProbeResult(spec.key, outbound["tag"], True, 200,
+                                    spec.probe_url, b"site marker", 10.0)
+                        for spec in specs]
+
+            with mock.patch("maintenance.probe_node", side_effect=fake_probe), \
+                    mock.patch("maintenance.find_browser", return_value=None):
+                runner.candidate_probe()
+                self.assertEqual(len(seen), 2)
+                first = set(seen)
+                route = json.loads((root / "route-state.json").read_text(encoding="utf-8"))
+                self.assertEqual(route["candidate_cursor"], 2)
+                seen.clear()
+                runner.candidate_probe()
+                self.assertEqual(len(seen), 2)
+                self.assertNotEqual(set(seen), first)
 
     def test_pool_refresh_uses_single_manager(self):
         with tempfile.TemporaryDirectory() as directory:
