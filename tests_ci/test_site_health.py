@@ -75,6 +75,25 @@ class SiteHealthTests(unittest.TestCase):
                                               final_url="https://chatgpt.com/")),
                          "usable")
 
+    def test_partial_timeout_with_marked_body_is_usable(self):
+        body = b"ChatGPT OpenAI " + b"x" * 60000
+        result = ProbeResult("chatgpt", "g0", True, 200, "https://chatgpt.com/",
+                             body, 19000,
+                             error="curl: (28) Operation timed out after 19000 ms")
+        self.assertEqual(classify(self.spec("chatgpt"), result), "usable")
+
+    def test_partial_timeout_without_enough_body_is_failed(self):
+        result = ProbeResult("chatgpt", "g0", True, 200, "https://chatgpt.com/",
+                             b"ChatGPT", 19000,
+                             error="curl: (28) Operation timed out after 19000 ms")
+        self.assertEqual(classify(self.spec("chatgpt"), result), "failed")
+
+    def test_non_timeout_error_with_marked_body_is_failed(self):
+        body = b"ChatGPT OpenAI " + b"x" * 60000
+        result = ProbeResult("chatgpt", "g0", True, 200, "https://chatgpt.com/",
+                             body, 1000, error="connection reset")
+        self.assertEqual(classify(self.spec("chatgpt"), result), "failed")
+
     def test_http_500_is_failed(self):
         self.assertEqual(classify(self.spec("x"), self.result("x", status=500)), "failed")
 

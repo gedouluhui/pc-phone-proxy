@@ -76,11 +76,13 @@ def classify(spec, result):
     """Classify one real probe without treating an HTTP error as health."""
     if result.site != spec.key:
         raise ValueError("probe result does not match site")
-    if not result.tls_ok or result.error or result.status <= 0:
+    body = result.body or b""
+    partial_timeout = bool(result.status == 200 and len(body) >= 1000
+                           and "timed out" in (result.error or "").lower())
+    if not result.tls_ok or (result.error and not partial_timeout) or result.status <= 0:
         return "failed"
     if result.status >= 500:
         return "failed"
-    body = result.body or b""
     challenge = _body_has(body, _CHALLENGE)
     region = _body_has(body, _REGION)
     if spec.key in ("chatgpt", "codex"):
