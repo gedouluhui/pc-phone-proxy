@@ -1,6 +1,8 @@
 """Continuous maintenance orchestration and failover state."""
 import contextlib
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,9 +12,9 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
 
-from maintenance import MaintenanceRunner
+from maintenance import MaintenanceRunner, _api_base, _curl_live
 from browser_canary import BrowserResult
-from pool_manager import Candidate
+from pool_manager import Candidate, PoolManager
 from site_health import SITE_SPECS, ProbeResult
 
 
@@ -126,6 +128,42 @@ class MaintenanceTests(unittest.TestCase):
         source = (ROOT / "pc/_proxy/watchdog.py").read_text(encoding="utf-8")
         self.assertNotIn('"--once", "pool"', source)
         self.assertNotIn('st["last_refresh"] = now', source)
+
+    def test_api_fallback_uses_current_control_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            self.assertEqual(_api_base(Path(directory)), "http://127.0.0.1:19092")
+
+    def test_live_curl_runs_without_a_console_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            body = Path(directory) / "body.bin"
+            def fake_run(args, **kwargs):
+                body.write_bytes(b"marker")
+                return subprocess.CompletedProcess(args, 0,
+                                                   stdout="200|https://chatgpt.com/|0.1",
+                                                   stderr="")
+            with mock.patch("maintenance.subprocess.run", side_effect=fake_run) as run:
+                _curl_live(SITE_SPECS[0], None, body, 1)
+            self.assertEqual(run.call_args.kwargs.get("creationflags"),
+                             0x08000000 if os.name == "nt" else 0)
+            startup = run.call_args.kwargs.get("startupinfo")
+            if os.name == "nt":
+                self.assertEqual(startup.wShowWindow, 0)
+            else:
+                self.assertIsNone(startup)
+
+    def test_pool_pipeline_scripts_run_without_a_console_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            manager = PoolManager(Path(directory), self.config())
+            with mock.patch("pool_manager.subprocess.run",
+                            return_value=subprocess.CompletedProcess([], 0, "", "")) as run:
+                manager._run_script("harvest.py", [], 1)
+            self.assertEqual(run.call_args.kwargs.get("creationflags"),
+                             0x08000000 if os.name == "nt" else 0)
+            startup = run.call_args.kwargs.get("startupinfo")
+            if os.name == "nt":
+                self.assertEqual(startup.wShowWindow, 0)
+            else:
+                self.assertIsNone(startup)
 
     def test_missing_browser_is_reported_not_skipped(self):
         with tempfile.TemporaryDirectory() as directory:

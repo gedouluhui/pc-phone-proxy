@@ -15,6 +15,15 @@ _USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
 _MAX_BODY = 2 * 1024 * 1024
 
 
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    return startup
+
+
 def _free_port():
     sock = socket.socket()
     try:
@@ -65,7 +74,9 @@ def _curl(spec, proxy_port, body_path, timeout):
         "-w", "%{http_code}|%{url_effective}|%{time_total}", spec.probe_url,
     ]
     result = subprocess.run(command, capture_output=True, text=True,
-                            encoding="utf-8", errors="replace", timeout=timeout + 5)
+                            encoding="utf-8", errors="replace", timeout=timeout + 5,
+                            creationflags=0x08000000 if os.name == "nt" else 0,
+                            startupinfo=_hidden_startupinfo())
     parts = (result.stdout or "").strip().split("|")
     status = int(parts[0]) if len(parts) >= 3 and parts[0].isdigit() else 0
     final_url = parts[1] if len(parts) >= 3 else spec.probe_url
@@ -92,7 +103,9 @@ def probe_node(node, specs, *, sing_box, timeout=8.0):
         port = _free_port()
         config_path = root / "config.json"
         write_temp_config(node, port, config_path)
-        flags = 0x08000000 if os.name == "nt" else 0
+        # DETACHED_PROCESS prevents a fresh conhost window when the caller
+        # itself was launched hidden.
+        flags = 0x00000008 if os.name == "nt" else 0
         process = subprocess.Popen([str(sing_box), "run", "-c", str(config_path)],
                                    cwd=str(root), stdin=subprocess.DEVNULL,
                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

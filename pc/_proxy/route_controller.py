@@ -23,8 +23,16 @@ class RouteController:
         try:
             data = json_request("GET", self._url(site_key), timeout=3)
             group = group_for(site_key)
-            item = data.get(group) or data.get("proxies", {}).get(group, {})
-            return item.get("now", "")
+            proxies = data.get("proxies")
+            if isinstance(proxies, dict):
+                item = proxies.get(group, {})
+            elif "now" in data:
+                # sing-box returns the Selector object directly for
+                # /proxies/<name>; older wrappers used a group-keyed map.
+                item = data
+            else:
+                item = data.get(group, {})
+            return item.get("now", "") if isinstance(item, dict) else ""
         except (ControlApiError, ValueError, TypeError):
             return ""
 

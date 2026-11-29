@@ -1,5 +1,6 @@
 """Shadow probing must isolate candidates and clean temporary credentials."""
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,10 @@ class ShadowProbeTests(unittest.TestCase):
         node = {"tag": "g0", "type": "vless", "server": "example.invalid",
                 "server_port": 443, "uuid": "synthetic-secret"}
 
+        run_calls = []
+
         def fake_run(args, **kwargs):
+            run_calls.append(kwargs)
             body_path = Path(args[args.index("-o") + 1])
             body_path.write_bytes(b"Sign in to Grok")
             return subprocess.CompletedProcess(args, 0,
@@ -47,10 +51,19 @@ class ShadowProbeTests(unittest.TestCase):
         process = mock.Mock()
         process.poll.return_value = None
         with mock.patch("shadow_probe._free_port", return_value=29001), \
-                mock.patch("shadow_probe.subprocess.Popen", return_value=process), \
+                mock.patch("shadow_probe.subprocess.Popen", return_value=process) as popen, \
                 mock.patch("shadow_probe.wait_port", return_value=True), \
                 mock.patch("shadow_probe.subprocess.run", side_effect=fake_run):
             results = probe_node(node, [SITE_SPECS[5]], sing_box=Path("sing-box.exe"), timeout=1)
+        self.assertEqual(run_calls[0].get("creationflags"),
+                         0x08000000 if os.name == "nt" else 0)
+        startup = run_calls[0].get("startupinfo")
+        if os.name == "nt":
+            self.assertEqual(startup.wShowWindow, 0)
+        else:
+            self.assertIsNone(startup)
+        self.assertEqual(popen.call_args.kwargs.get("creationflags"),
+                         0x00000008 if os.name == "nt" else 0)
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0].status, 200)
         self.assertEqual(results[0].body, b"Sign in to Grok")

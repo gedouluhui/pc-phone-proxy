@@ -16,6 +16,15 @@ from shadow_probe import probe_node
 from site_health import SITE_SPECS, classify
 
 
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    return startup
+
+
 @dataclass(frozen=True)
 class Candidate:
     node_id: str
@@ -158,7 +167,9 @@ class PoolManager:
                                  str(self.root / name)] + args,
                                 cwd=str(self.root), env=env, capture_output=True,
                                 text=True, encoding="utf-8", errors="replace",
-                                timeout=timeout)
+                                timeout=timeout,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                                startupinfo=_hidden_startupinfo())
         if result.returncode != 0:
             raise RuntimeError("%s failed rc=%d" % (name, result.returncode))
 

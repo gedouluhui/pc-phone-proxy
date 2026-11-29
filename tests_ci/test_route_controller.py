@@ -25,7 +25,8 @@ class RouteControllerTests(unittest.TestCase):
 
     def test_current_accepts_single_proxy_response_shape(self):
         with mock.patch("route_controller.json_request") as request:
-            request.return_value = {"site-grok": {"now": "g0"}}
+            request.return_value = {"name": "site-grok", "type": "Selector",
+                                    "now": "g0"}
             controller = RouteController("http://127.0.0.1:19092", {})
             self.assertEqual(controller.current("grok"), "g0")
 
@@ -59,7 +60,7 @@ class RouteControllerTests(unittest.TestCase):
         candidates = [self.candidate("g0"), self.candidate("g1"), self.candidate("g2")]
         with mock.patch("route_controller.json_request") as request:
             request.side_effect = [
-                {}, {"proxies": {"site-grok": {"now": "g1"}}},
+                {}, {"name": "site-grok", "type": "Selector", "now": "g1"},
             ]
             controller = RouteController("http://127.0.0.1:19092", {})
             self.assertEqual(controller.failover("grok", "g0", candidates), "g1")

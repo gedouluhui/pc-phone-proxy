@@ -40,7 +40,16 @@ def _api_base(root):
     config_name = "singbox_tun.json" if (root / "TUN_ACTIVE").is_file() else "singbox_pinned.json"
     data = _read_json(root / config_name, {})
     controller = data.get("experimental", {}).get("clash_api", {}).get("external_controller")
-    return controller or "http://127.0.0.1:19091"
+    return controller or "http://127.0.0.1:19092"
+
+
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    return startup
 
 
 def _curl_live(spec, proxy_port, body_path, timeout):
@@ -58,7 +67,9 @@ def _curl_live(spec, proxy_port, body_path, timeout):
     command += ["-o", str(body_path), "-w",
                 "%{http_code}|%{url_effective}|%{time_total}", spec.probe_url]
     result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", env=env, timeout=timeout + 6)
+                            errors="replace", env=env, timeout=timeout + 6,
+                            creationflags=0x08000000 if os.name == "nt" else 0,
+                            startupinfo=_hidden_startupinfo())
     parts = (result.stdout or "").strip().split("|")
     status = int(parts[0]) if len(parts) >= 3 and parts[0].isdigit() else 0
     final_url = parts[1] if len(parts) >= 3 else spec.probe_url
@@ -238,7 +249,9 @@ class MaintenanceRunner:
             port = _free_port()
             config = root / "config.json"
             write_temp_config(outbound, port, config)
-            flags = 0x08000000 if os.name == "nt" else 0
+            # DETACHED_PROCESS prevents sing-box from allocating its own
+            # conhost window when maintenance itself has no console.
+            flags = 0x00000008 if os.name == "nt" else 0
             process = subprocess.Popen([str(self.root / "bin" / "sing-box.exe"),
                                         "run", "-c", str(config)], cwd=str(root),
                                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

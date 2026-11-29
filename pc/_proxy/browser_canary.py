@@ -8,6 +8,15 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def _hidden_startupinfo():
+    if os.name != "nt":
+        return None
+    startup = subprocess.STARTUPINFO()
+    startup.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    startup.wShowWindow = 0
+    return startup
+
+
 @dataclass(frozen=True)
 class BrowserResult:
     site: str
@@ -67,7 +76,9 @@ def _terminate_browser(process):
         if process.poll() is None:
             if os.name == "nt":
                 subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"],
-                               capture_output=True, timeout=10)
+                               capture_output=True, timeout=10,
+                               creationflags=0x08000000,
+                               startupinfo=_hidden_startupinfo())
             else:
                 process.terminate()
         process.wait(timeout=5)

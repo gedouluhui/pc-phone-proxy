@@ -1,4 +1,5 @@
 """Headless browser canaries for ambiguous anti-bot and login pages."""
+import os
 import subprocess
 import sys
 import unittest
@@ -46,6 +47,9 @@ class BrowserCanaryTests(unittest.TestCase):
         command = run.call_args.args[0]
         self.assertEqual(command[:4], ["taskkill", "/PID", "123", "/T"])
         self.assertIn("/F", command)
+        if os.name == "nt":
+            self.assertEqual(run.call_args.kwargs.get("creationflags"), 0x08000000)
+            self.assertEqual(run.call_args.kwargs["startupinfo"].wShowWindow, 0)
 
     def test_browser_failure_is_not_silently_skipped(self):
         with mock.patch("browser_canary.subprocess.Popen") as popen:
