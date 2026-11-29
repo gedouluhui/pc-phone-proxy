@@ -46,6 +46,15 @@ class RouteControllerTests(unittest.TestCase):
             controller = RouteController("http://127.0.0.1:19092", {})
             self.assertEqual(controller.choose("grok", [slow, fast]), "g1")
 
+    def test_browser_verified_candidate_is_preferred_over_faster_unverified(self):
+        verified = Candidate("g0", {"tag": "g0"}, "example/24",
+                             {"claude": "usable"}, 100.0, 20.0, 0.0,
+                             browser_verified=True)
+        faster = Candidate("g1", {"tag": "g1"}, "example/24",
+                           {"claude": "usable"}, 900.0, 20.0, 0.0)
+        controller = RouteController("http://127.0.0.1:19092", {})
+        self.assertEqual(controller.choose("claude", [faster, verified]), "g0")
+
     def test_claude_reachable_is_last_resort_but_blocked_is_not(self):
         reachable = Candidate("g0", {"tag": "g0"}, "example/24",
                               {"claude": "reachable"}, 100.0, 20.0, 0.0)

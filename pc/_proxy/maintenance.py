@@ -146,6 +146,20 @@ class MaintenanceRunner:
                       "checked_at": now, "error": result.error}
             if result.node == "live":
                 record["route_error"] = self.route.last_error
+            if verdict == "reachable" and spec.key == "claude":
+                candidates = self.pool.load_snapshot()
+                verified = [item for item in candidates
+                            if item.browser_verified and not item.fallback_unverified
+                            and item.site_verdicts.get("claude") == "usable"]
+                replacement = self.route.choose("claude", verified) if verified else None
+                if replacement and replacement != result.node and self.route.switch(
+                        spec.key, replacement):
+                    changed = True
+                    failures = 0
+                    record["node"] = replacement
+                    route_state.setdefault("sites", {})[spec.key] = {
+                        "node": replacement, "changed_at": now,
+                        "reason": "browser_verified_upgrade"}
             if failures >= threshold:
                 candidates = self.pool.load_snapshot()
                 replacement = self.route.failover(spec.key, result.node, candidates)
@@ -222,7 +236,8 @@ class MaintenanceRunner:
             latency = sum(result.latency_ms for result in results) / len(results) if results else 0.0
             return dataclasses.replace(candidate, site_verdicts=verdicts,
                                        latency_ms=latency, measured_at=time.time(),
-                                       browser_verified=any(browser_verified.values()))
+                                       browser_verified=candidate.browser_verified
+                                       or any(browser_verified.values()))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             updated = tuple(pool.map(probe, selected))

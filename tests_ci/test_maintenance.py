@@ -120,6 +120,45 @@ class MaintenanceTests(unittest.TestCase):
                 self.assertEqual(len(seen), 2)
                 self.assertEqual(set(seen), {"n2", "n1"})
 
+    def test_candidate_probe_preserves_existing_browser_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = MaintenanceRunner(root, self.config())
+            candidate = Candidate("g0", {"tag": "g0", "type": "vless"},
+                                  "example/24", {}, 100.0, 20.0, 0.0,
+                                  browser_verified=True)
+            (root / "pool-candidate.json").write_text(json.dumps({
+                "schema": 1, "generation": 1, "created_at": 0,
+                "candidates": [asdict(candidate)]}), encoding="utf-8")
+            results = [ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0) for spec in SITE_SPECS]
+            with mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)), \
+                    mock.patch("maintenance.probe_node", return_value=results), \
+                    mock.patch("maintenance.find_browser", return_value=None):
+                runner.candidate_probe()
+            self.assertTrue(runner.pool.load_snapshot()[0].browser_verified)
+
+    def test_reachable_claude_switches_to_browser_verified_candidate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = MaintenanceRunner(Path(directory), self.config())
+            candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
+                                  "example/24", {"claude": "usable"},
+                                  100.0, 20.0, 0.0, browser_verified=True)
+            challenged = ProbeResult("claude", "g0", True, 403,
+                                     "https://claude.ai/", b"Just a moment", 100)
+            def probe(spec):
+                if spec.key == "claude":
+                    return challenged
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0)
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current", return_value="g0"), \
+                    mock.patch.object(runner.route, "switch", return_value=True) as switch, \
+                    mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)):
+                result = runner.run_once("live")
+            self.assertTrue(result.changed)
+            switch.assert_called_once_with("claude", "verified")
+
     def test_pool_refresh_uses_single_manager(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

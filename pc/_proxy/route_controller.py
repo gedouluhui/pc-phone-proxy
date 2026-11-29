@@ -54,7 +54,8 @@ class RouteController:
         verified = [item for item in eligible if not item.fallback_unverified]
         eligible = verified or eligible
         eligible.sort(key=lambda item: (-_score(item), item.provider_prefix, item.node_id))
-        return eligible[0].node_id
+        browser_verified = [item for item in eligible if item.browser_verified]
+        return (browser_verified or eligible)[0].node_id
 
     def switch(self, site_key, node_tag):
         try:
@@ -69,7 +70,8 @@ class RouteController:
                     if item.node_id != failed_node
                     and not item.fallback_unverified]
         eligible.sort(key=lambda item: (-_score(item), item.provider_prefix, item.node_id))
-        for candidate in eligible[:3]:
+        browser_verified = [item for item in eligible if item.browser_verified]
+        for candidate in (browser_verified or eligible)[:3]:
             if not self.switch(site_key, candidate.node_id):
                 continue
             if self.current(site_key) == candidate.node_id:
