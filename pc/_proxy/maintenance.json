@@ -11,7 +11,7 @@
     "min_candidates_per_site": 2,
     "candidate_probe_batch": 6,
     "probe_workers": 4,
-    "site_timeout": 8,
+    "site_timeout": 15,
     "deep_node_timeout": 65,
     "failure_strikes": 2,
     "lock_wait": 90,
