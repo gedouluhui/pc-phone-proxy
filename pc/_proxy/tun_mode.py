@@ -69,10 +69,10 @@ LOG = A.data("logs", "tun.log")
 SB_LOG = A.data("logs", "tun_singbox.log")
 IFACE = "pcproxy"
 TUN_ADDR = "172.19.0.1/30"
-# Project-owned controller port.  9090 is the Clash default and is routinely
-# taken by Clash Verge / mihomo / an older TUN copy; sharing it made our exits
-# die at startup with a message that looked exactly like "every node is dead".
-CLASH_PORT = 19091
+# Project-owned controller port.  9090 is the Clash default and 19091 was used
+# by legacy portable copies; a protected legacy listener on either port must
+# not prevent a new installation from starting its own control API.
+CLASH_PORT = 19092
 # 本次 build_config 的 Google 闸门摘要（供日志/维护线程读）
 GATE_SUMMARY = {"ok": 0, "members": 0}
 # Google 全家（不含 AI 子站，它们在 pacroute.GOOGLE_APP）。2026-11-23：Gemini 页面会同时请求

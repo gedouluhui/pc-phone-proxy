@@ -16,6 +16,9 @@ import tun_mode
 
 
 class TunStartTransactionTests(unittest.TestCase):
+    def test_default_control_port_avoids_legacy_listener(self):
+        self.assertEqual(tun_mode.CLASH_PORT, 19092)
+
     def sandbox(self, directory, candidate_starts=True, adapter=True):
         paths = {name: os.path.join(directory, filename) for name, filename in {
             "CFG": "singbox_tun.json", "PID": "tun.pid", "IDENTITY": "tun.identity.json",
