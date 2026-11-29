@@ -708,7 +708,12 @@ def start_admin():
         log("[2/5] 停止分流模式的栈（端口 / PAC / 静态代理）…")
         try:
             import stop_proxy
-            result = stop_proxy.main()
+            # start_admin already owns the old TUN transaction.  Calling the
+            # split-mode stopper without skip_tun recursively invokes tun_mode
+            # stop and, worse, treats an unkillable legacy TUN on another port
+            # as a failed cleanup of this installation.  Only the split stack
+            # belongs to this phase.
+            result = stop_proxy.main(skip_tun=True)
             if isinstance(result, int) and result != 0:
                 raise RuntimeError("stop_proxy returned %d" % result)
         except SystemExit as exc:

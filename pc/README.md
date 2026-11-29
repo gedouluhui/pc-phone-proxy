@@ -96,6 +96,10 @@ TUN 只启动一个 sing-box 实例：`grp-google`（Gemini 探针）、`grp-ama
 detour 指向 `grp-dns`。它不会再拉起分流模式的 `2098`；启动 TUN 时那个端口
 会被一并收掉，停止 TUN 后由下次分流启动重新创建。
 
+TUN 启动事务只清理分流栈，不会递归停止自己。旧副本即使仍占用旧控制端口且
+Windows 拒绝终止，也不会阻止当前副本创建 `pcproxy` 网卡和使用 `19092`；只有
+旧进程确实占着 `pcproxy` 网卡时才会拒绝冲突启动。
+
 关闭：
 
 ```bat
@@ -115,7 +119,7 @@ stop-proxy.bat
 | 2096 http / 2097 socks | Steam 专用（可选；拿不到可用美国出口时回落到 2103） |
 | 2098 http / 2099 socks | Google AI 专用出口：**仅分流模式**。TUN 已把 AI 组内建进主实例，不再启动这两个端口 |
 | 8891（或 8892-8900） | 本地 PAC 服务，地址带内容哈希 `?v=<sha1前8位>` |
-| 19090 / 19091 | sing-box Clash API（分流 / TUN，仅本机，供看门狗切换/观测） |
+| 19090 / 19092 | sing-box Clash API（分流 / TUN，仅本机，供看门狗切换/观测） |
 
 **直连优先**（2026-11-20 起）：内置 `rulesets/geoip-cn.srs`，目标 IP 在中国境内
 一律直连，域名列表只负责需要提前分流的站点。`DRIVER_DIRECT`（NVIDIA/AMD/Intel/

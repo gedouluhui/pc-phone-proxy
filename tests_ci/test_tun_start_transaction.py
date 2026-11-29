@@ -51,7 +51,8 @@ class TunStartTransactionTests(unittest.TestCase):
             return process
 
         fake_stop = types.ModuleType("stop_proxy")
-        fake_stop.main = lambda: calls.append(("stop_split",))
+        fake_stop.main = lambda **kwargs: calls.append(
+            ("stop_split", bool(kwargs.get("skip_tun"))))
         real_isfile = os.path.isfile
         wintun = os.path.join(tun_mode.HERE, "bin", "wintun.dll")
         patches = [
@@ -101,6 +102,13 @@ class TunStartTransactionTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(paths["ACTIVE"]))
             self.assertIn(("supervisor",), calls)
             self.assertIn(("guard",), calls)
+
+    def test_start_skips_recursive_tun_stop_when_stopping_split_stack(self):
+        with tempfile.TemporaryDirectory() as directory:
+            _, calls, _ = self.sandbox(directory)
+            rc, message = tun_mode.start_admin()
+            self.assertEqual(rc, 0, message)
+            self.assertIn(("stop_split", True), calls)
 
     def test_adapter_failure_recycles_owned_candidate_without_stopping_split_twice(self):
         with tempfile.TemporaryDirectory() as directory:
