@@ -151,6 +151,10 @@ class MaintenanceRunner:
                 "browser_verified_ttl_seconds", 21600))
             route_verified = bool(verified_at > 0
                                   and now - verified_at <= verification_ttl)
+            if verdict == "reachable" and route_verified:
+                verdict = "usable"
+                verdicts[spec.key] = "usable"
+                failures = 0
             if verdict in ("failed", "blocked") and (route_verified or any(
                     item.node_id == result.node
                     and self.route.is_browser_verified(item)

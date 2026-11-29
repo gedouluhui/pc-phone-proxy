@@ -116,6 +116,26 @@ class MaintenanceTests(unittest.TestCase):
                 runner.run_once("live")
                 failover.assert_called_once()
 
+    def test_fresh_browser_verification_upgrades_reachable_health(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "route-state.json").write_text(json.dumps({
+                "browser_verified": {"g0": time.time()}}), encoding="utf-8")
+            runner = MaintenanceRunner(root, self.config())
+            challenged = ProbeResult("claude", "g0", True, 403,
+                                     "https://claude.ai/", b"Just a moment", 100)
+            def probe(spec):
+                if spec.key == "claude":
+                    return challenged
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0)
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current", return_value="g0"), \
+                    mock.patch.object(runner.pool, "load_snapshot", return_value=()):
+                runner.run_once("live")
+            health = json.loads((root / "site-health.json").read_text(encoding="utf-8"))
+            self.assertEqual(health["sites"]["claude"]["verdict"], "usable")
+
     def test_candidate_probe_upgrades_reachable_with_browser(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
