@@ -59,6 +59,18 @@ class ProcessIdentityTests(unittest.TestCase):
              mock.patch.object(identity, "_sha256", return_value="b" * 64):
             self.assertTrue(identity.matches(launched, expected_config="config.json"))
 
+    def test_record_tracks_staged_path_after_final_promotion(self):
+        launched = dict(BASE, config_path="config.new")
+        with mock.patch.object(identity, "inspect", return_value=launched), \
+             mock.patch.object(identity, "_sha256", return_value="b" * 64):
+            record = identity.record(123, "config.json")
+        self.assertEqual(record["config_path"], os.path.abspath("config.json"))
+        self.assertEqual(record["launched_config_path"], os.path.abspath("config.new"))
+        current = dict(launched, config_sha256="")
+        with mock.patch.object(identity, "inspect", return_value=current), \
+             mock.patch.object(identity, "_sha256", return_value="b" * 64):
+            self.assertTrue(identity.matches(record, expected_config="config.json"))
+
     def test_unknown_identity_is_not_terminated(self):
         with tempfile.TemporaryDirectory() as directory:
             record_path = os.path.join(directory, "missing.json")

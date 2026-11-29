@@ -100,6 +100,10 @@ def record(pid, config_path=None, record_path=None):
     if not data:
         return None
     if config_path:
+        launched_config = data.get("config_path") or ""
+        if (launched_config
+                and os.path.abspath(launched_config) != os.path.abspath(config_path)):
+            data["launched_config_path"] = os.path.abspath(launched_config)
         data["config_path"] = os.path.abspath(config_path)
         data["config_sha256"] = _sha256(config_path)
     if record_path:
@@ -145,6 +149,7 @@ def matches(record, expected_config=None):
     for key in _REQUIRED:
         if current.get(key) != record.get(key):
             return False
+    launched_config = os.path.abspath(record.get("launched_config_path") or "")
     if record.get("config_path"):
         recorded_config = os.path.abspath(record.get("config_path"))
         current_config = os.path.abspath(current.get("config_path") or "")
@@ -152,8 +157,15 @@ def matches(record, expected_config=None):
         # the command line still names the old staged path, while the final path
         # must carry the exact bytes that were launched.
         if current_config != recorded_config:
-            if not (expected_config and current_config == os.path.abspath(expected_config)
-                    and current.get("config_sha256") == record.get("config_sha256")):
+            direct_final = bool(expected_config
+                                and current_config == os.path.abspath(expected_config)
+                                and current.get("config_sha256") == record.get("config_sha256"))
+            staged_launch = bool(launched_config
+                                 and current_config == launched_config
+                                 and expected_config
+                                 and recorded_config == os.path.abspath(expected_config)
+                                 and _sha256(expected_config) == record.get("config_sha256"))
+            if not (direct_final or staged_launch):
                 return False
         elif current.get("config_sha256") != record.get("config_sha256"):
             if not (expected_config and _sha256(expected_config) == record.get("config_sha256")):
@@ -163,7 +175,8 @@ def matches(record, expected_config=None):
         current_config = os.path.abspath(current.get("config_path") or "")
         recorded_config = os.path.abspath(record.get("config_path") or "")
         if current_config != expected:
-            if not (current_config == recorded_config
+            if not ((current_config == recorded_config
+                     or (launched_config and current_config == launched_config))
                     and _sha256(expected) == record.get("config_sha256")):
                 return False
         if current.get("config_sha256") not in ("", record.get("config_sha256")):

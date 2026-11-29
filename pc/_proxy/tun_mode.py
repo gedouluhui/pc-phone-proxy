@@ -766,6 +766,10 @@ def start_admin():
         return 1, "另一个 TUN 配置写入者正在运行，当前网络未改动: %s" % exc
 
     if committed:
+        # The transaction renamed .new to the final config. Re-record the
+        # launched process against the final path while retaining its original
+        # staged command line for later identity checks.
+        I.record(state["process"].pid, CFG, IDENTITY)
         with io.open(ACTIVE, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         start_supervisor()

@@ -157,106 +157,35 @@ class NoRegression(unittest.TestCase):
         self.assertEqual(S.switch_verdict([False, False, False], [True, False]), "broken")
         self.assertEqual(S.switch_verdict([False, False, False], [False, False]), "unknown")
 
-    def _sandbox(self, d, verdict, new_starts=True):
-        """把 restart() 依赖的外部动作全部换成假的，返回 (调用记录, 还原函数)。"""
-        S = self.S
-        calls = {"launch": [], "killed": 0}
-        cfg = os.path.join(d, "singbox_tun.json")
-        pid = os.path.join(d, "tun.pid")
-        with open(cfg, "w", encoding="utf-8") as f:
-            f.write('{"old": true}')
-
-        class FakeProc(object):
-            _n = [1000]
-
-            def __init__(self):
-                FakeProc._n[0] += 1
-                self.pid = FakeProc._n[0]
-
-            def kill(self):
-                calls["killed"] += 1
-
-            def wait(self, *a):
-                return 0
-
-        def fake_launch(path):
-            with open(path, encoding="utf-8") as f:
-                calls["launch"].append(f.read())
-            if path.endswith(".new") and not new_starts:
-                return None, 1
-            return FakeProc(), None
-
-        saved = {}
-
-        def patch(obj, name, val):
-            saved[(obj, name)] = getattr(obj, name)
-            setattr(obj, name, val)
-
-        patch(S.tun_mode, "CFG", cfg)
-        patch(S.tun_mode, "PID", pid)
-        patch(S.tun_mode, "build_config", lambda: '{"new": true}')
-        patch(S.tun_mode, "check_config", lambda path: (0, ""))
-        patch(S, "_launch", fake_launch)
-        patch(S, "stop_current", lambda: None)
-        patch(S, "post_switch_check", lambda: (verdict, [False], [True]))
-        patch(S, "log", lambda *a: None)
-        patch(S, "alive", lambda p: False)
-        patch(S.time, "sleep", lambda *a: None)
-
-        def undo():
-            for (obj, name), val in saved.items():
-                setattr(obj, name, val)
-        return calls, cfg, undo
+    def test_restart_delegates_to_transactional_start(self):
+        with mock.patch.object(self.S.tun_mode, "start_admin",
+                               return_value=(0, "committed")) as start:
+            self.assertTrue(self.S.restart())
+        start.assert_called_once_with()
 
     def test_broken_switch_rolls_back(self):
-        with tempfile.TemporaryDirectory() as d:
-            calls, cfg, undo = self._sandbox(d, "broken")
-            try:
-                self.assertFalse(self.S.restart())
-            finally:
-                undo()
-            self.assertEqual(calls["launch"], ['{"new": true}', '{"old": true}'])
-            self.assertEqual(calls["killed"], 1)
-            with open(cfg, encoding="utf-8") as f:
-                self.assertIn("old", f.read())          # 磁盘上仍是旧配置
-            self.assertTrue(os.path.exists(cfg + ".broken"))
-            self.assertFalse(os.path.exists(cfg + ".new"))
+        with mock.patch.object(self.S.tun_mode, "start_admin",
+                               return_value=(1, "candidate rejected")) as start:
+            self.assertFalse(self.S.restart())
+        start.assert_called_once_with()
 
     def test_good_switch_is_kept(self):
-        with tempfile.TemporaryDirectory() as d:
-            calls, cfg, undo = self._sandbox(d, "ok")
-            try:
-                self.assertTrue(self.S.restart())
-            finally:
-                undo()
-            self.assertEqual(calls["launch"], ['{"new": true}'])
-            with open(cfg, encoding="utf-8") as f:
-                self.assertIn("new", f.read())
+        with mock.patch.object(self.S.tun_mode, "start_admin",
+                               return_value=(0, "committed")) as start:
+            self.assertTrue(self.S.restart())
+        start.assert_called_once_with()
 
     def test_unknown_rolls_back(self):
-        with tempfile.TemporaryDirectory() as d:
-            calls, cfg, undo = self._sandbox(d, "unknown")
-            try:
-                self.assertFalse(self.S.restart())
-            finally:
-                undo()
-            self.assertEqual(calls["launch"], ['{"new": true}', '{"old": true}'])
-            with open(cfg, encoding="utf-8") as f:
-                self.assertIn("old", f.read())
-            self.assertTrue(os.path.exists(cfg + ".broken"))
-            self.assertFalse(os.path.exists(cfg + ".new"))
+        with mock.patch.object(self.S.tun_mode, "start_admin",
+                               return_value=(1, "verification failed")) as start:
+            self.assertFalse(self.S.restart())
+        start.assert_called_once_with()
 
     def test_new_config_dies_restores_old(self):
-        with tempfile.TemporaryDirectory() as d:
-            calls, cfg, undo = self._sandbox(d, "ok", new_starts=False)
-            try:
-                self.assertFalse(self.S.restart())
-            finally:
-                undo()
-            # 新配置 2 秒内退出：立刻用原配置把隧道拉回来，而不是留着没隧道等下一轮
-            self.assertEqual(calls["launch"], ['{"new": true}', '{"old": true}'])
-            with open(cfg, encoding="utf-8") as f:
-                self.assertIn("old", f.read())
+        with mock.patch.object(self.S.tun_mode, "start_admin",
+                               return_value=(1, "candidate exited")) as start:
+            self.assertFalse(self.S.restart())
+        start.assert_called_once_with()
 
 
 class PoolPick(unittest.TestCase):

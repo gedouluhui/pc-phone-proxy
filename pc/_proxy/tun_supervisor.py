@@ -567,65 +567,12 @@ def _write_pid(pid):
 
 
 def restart(verify=None):
-    """Rebuild through one checked/verified transaction.
-
-    A bad candidate never replaces the on-disk configuration.  If generation or
-    precheck fails, the last configuration is used instead.  Once the old
-    process is stopped, launch or real connectivity failure restores and
-    relaunches that previous configuration before reporting failure.
-    """
-    verify = VERIFY_SWITCH if verify is None else verify
-    content = None
-    try:
-        candidate = tun_mode.build_config()
-        precheck = tun_mode.CFG + ".precheck"
-        with io.open(precheck, "w", encoding="utf-8", newline="\n") as stream:
-            stream.write(candidate if isinstance(candidate, str)
-                         else json.dumps(candidate, ensure_ascii=False, indent=1))
-        rc, out = tun_mode.check_config(precheck)
-        try:
-            os.remove(precheck)
-        except OSError:
-            pass
-        if rc == 0:
-            content = candidate
-        else:
-            log("新配置校验失败，改用上一份配置: " + out[:300])
-    except BaseException as exc:  # build_config intentionally raises SystemExit
-        log("生成新配置失败，改用上一份配置: %r" % (exc,))
-    if content is None:
-        try:
-            with io.open(tun_mode.CFG, encoding="utf-8") as stream:
-                previous = stream.read()
-            if tun_mode.check_config(tun_mode.CFG)[0] != 0:
-                raise ValueError("previous configuration failed check")
-            content = previous
-        except BaseException as exc:
-            log("新旧配置都不可用，放弃本轮重建: %r" % (exc,))
-            return False
-
-    def launch(path):
-        process, rc = _launch(path)
-        if process is not None:
-            _write_pid(process.pid)
-        return process, rc
-
-    def check(path):
-        return tun_mode.check_config(path)
-
-    def verify_candidate(path):
-        return post_switch_check() if verify else "ok"
-
-    tx = config_transaction.ConfigTransaction(
-        tun_mode.CFG, check, launch, verify_candidate, stop_current, log)
-    try:
-        if not tx.apply(content):
-            return False
-    except config_transaction.TransactionError as exc:
-        log("另一配置写入者正在运行，本次不重建: %s" % (exc,))
-        return False
-    log("已重建隧道 pid=%s" % read_pid(tun_mode.PID))
-    return True
+    """Rebuild through the same staged transaction used by manual TUN start."""
+    del verify  # post-switch verification is owned by tun_mode.start_admin()
+    rc, message = tun_mode.start_admin()
+    if rc != 0:
+        log("事务式隧道重建失败: %s" % message)
+    return rc == 0
 
 
 def once():

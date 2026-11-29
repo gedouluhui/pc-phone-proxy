@@ -103,6 +103,7 @@ class TunStartTransactionTests(unittest.TestCase):
             self.assertEqual(json.loads(Path(paths["CFG"]).read_text(encoding="utf-8")), {"new": True})
             self.assertFalse(os.path.exists(paths["CFG"] + ".new"))
             self.assertTrue(os.path.isfile(paths["ACTIVE"]))
+            self.assertIn(("identity", paths["CFG"]), calls)
             self.assertIn(("supervisor",), calls)
             self.assertIn(("guard",), calls)
 
