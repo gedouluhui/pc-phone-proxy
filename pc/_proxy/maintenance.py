@@ -145,10 +145,16 @@ class MaintenanceRunner:
             candidates = self.pool.load_snapshot() if verdict in (
                 "failed", "blocked", "reachable") else ()
             threshold = base_threshold
-            if verdict in ("failed", "blocked") and any(
+            verified_at = float((route_state.get("browser_verified") or {}).get(
+                result.node, 0) or 0)
+            verification_ttl = float(self.config.get("limits", {}).get(
+                "browser_verified_ttl_seconds", 21600))
+            route_verified = bool(verified_at > 0
+                                  and now - verified_at <= verification_ttl)
+            if verdict in ("failed", "blocked") and (route_verified or any(
                     item.node_id == result.node
                     and self.route.is_browser_verified(item)
-                    for item in candidates):
+                    for item in candidates)):
                 threshold = verified_threshold
             record = {"verdict": verdict, "status": result.status,
                       "latency_ms": round(result.latency_ms, 1),
@@ -357,6 +363,15 @@ class MaintenanceRunner:
                 results[spec.key] = {"ok": False, "error": str(error)[:200],
                                      "node": node, "checked_at": time.time()}
         route_state["last_browser_at"] = time.time()
+        verification = route_state.setdefault("browser_verified", {})
+        for site, result in results.items():
+            node = result.get("node")
+            if not node:
+                continue
+            if result.get("ok"):
+                verification[node] = time.time()
+            else:
+                verification.pop(node, None)
         route_state.setdefault("sites", {}).update(results)
         _atomic_json(self.route_state_path, route_state)
         ok = sum(1 for value in results.values() if value.get("ok"))

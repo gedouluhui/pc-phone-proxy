@@ -144,7 +144,7 @@ IP 分配 CDN，走节点会拿到境外源，大文件必断。Steam 商店与�
 
 ## 长期自动维护
 
-`maintenance.py` 按七站真实健康结果维护节点池和选路：60 秒探活、15 分钟轮转复测 6 个候选、6 小时补抓、12 小时深测、6 小时浏览器抽检。轮转按实测质量排序并持久化游标，保留完整快照，避免一次复测整池而长时间阻塞实时探活。`pool_manager.py` 使用跨进程锁和原子快照，失败不覆盖旧池；`route_controller.py` 只切换 `usable` 候选，并优先保留/选择未过期的 `browser_verified` 出口（默认 6 小时）；Claude 当前仅为 `reachable` 时会主动升级到浏览器已验证的 `usable` 节点。`route-state.json` 的 `preferred` 映射会在 TUN 重建时作为 Selector 默认出口，避免重启后跳回慢节点。浏览器抽检明确把 Cloudflare 挑战和地区不可用页判为失败，不再把含站点名称的封锁页当成功。TUN supervisor 用单实例后台进程执行重活，自身继续监视隧道。Windows 下所有维护子进程都显式使用隐藏/脱离控制台标志，后台探活和候选复测不会弹黑窗。
+`maintenance.py` 按七站真实健康结果维护节点池和选路：60 秒探活、15 分钟轮转复测 6 个候选、6 小时补抓、12 小时深测、6 小时浏览器抽检。轮转按实测质量排序并持久化游标，保留完整快照，避免一次复测整池而长时间阻塞实时探活。`pool_manager.py` 使用跨进程锁和原子快照，失败不覆盖旧池；`route_controller.py` 只切换 `usable` 候选，并优先保留/选择未过期的 `browser_verified` 出口（默认 6 小时）；Claude 当前仅为 `reachable` 时会主动升级到浏览器已验证的 `usable` 节点。`route-state.json` 的 `preferred` 映射会在 TUN 重建时作为 Selector 默认出口，避免重启后跳回慢节点；`browser_verified` 时间戳独立于候选快照保存，节点池刷新不会丢掉真实浏览器验证记录。浏览器抽检明确把 Cloudflare 挑战和地区不可用页判为失败，不再把含站点名称的封锁页当成功。TUN supervisor 用单实例后台进程执行重活，自身继续监视隧道。Windows 下所有维护子进程都显式使用隐藏/脱离控制台标志，后台探活和候选复测不会弹黑窗。
 
 ```bat
 runtime\python\python.exe _proxy\maintenance.py --once auto

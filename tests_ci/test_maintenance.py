@@ -88,6 +88,34 @@ class MaintenanceTests(unittest.TestCase):
                 runner.run_once("live")
                 failover.assert_called_once()
 
+    def test_route_state_browser_verification_grants_failure_grace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "route-state.json").write_text(json.dumps({
+                "browser_verified": {"verified": time.time()}}), encoding="utf-8")
+            runner = MaintenanceRunner(root, self.config())
+            candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
+                                  "example/24", {"claude": "usable"},
+                                  100.0, 20.0, 0.0)
+            failed = ProbeResult("claude", "verified", False, 0,
+                                 "https://claude.ai/", b"", 0.0,
+                                 error="fixture failure")
+            def probe(spec):
+                if spec.key == "claude":
+                    return failed
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0)
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current", return_value="verified"), \
+                    mock.patch.object(runner.pool, "load_snapshot",
+                                      return_value=(candidate,)), \
+                    mock.patch.object(runner.route, "failover", return_value="other") as failover:
+                for _ in range(4):
+                    runner.run_once("live")
+                failover.assert_not_called()
+                runner.run_once("live")
+                failover.assert_called_once()
+
     def test_candidate_probe_upgrades_reachable_with_browser(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
