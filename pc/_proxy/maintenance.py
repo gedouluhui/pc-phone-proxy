@@ -170,6 +170,7 @@ class MaintenanceRunner:
                     route_state.setdefault("sites", {})[spec.key] = {
                         "node": replacement, "changed_at": now,
                         "reason": "browser_verified_upgrade"}
+                    route_state.setdefault("preferred", {})[spec.key] = replacement
             if failures >= threshold:
                 replacement = self.route.failover(spec.key, result.node, candidates)
                 if replacement:
@@ -180,6 +181,7 @@ class MaintenanceRunner:
                     route_state.setdefault("sites", {})[spec.key] = {
                         "node": replacement, "changed_at": now,
                         "reason": "live_probe_failure"}
+                    route_state.setdefault("preferred", {})[spec.key] = replacement
             sites[spec.key] = record
         health["checked_at"] = now
         _atomic_json(self.site_health_path, health)

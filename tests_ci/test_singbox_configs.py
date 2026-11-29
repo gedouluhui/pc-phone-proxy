@@ -152,6 +152,8 @@ class RealSingBoxCheck(unittest.TestCase):
         os.close(fd)
         fd, pool_path = tempfile.mkstemp(suffix=".json")
         os.close(fd)
+        fd, route_path = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
         pool_candidate = dict(nodes[0], tag="maint-000001")
         with open(pool_path, "w", encoding="utf-8") as f:
             json.dump({"schema": 1, "generation": 1, "candidates": [{
@@ -165,11 +167,15 @@ class RealSingBoxCheck(unittest.TestCase):
         def data_path(*parts):
             if parts == ("pool-candidate.json",):
                 return pool_path
+            if parts == ("route-state.json",):
+                return route_path
             return old_data(*parts)
 
         try:
             with open(path, "w", encoding="utf-8") as f:
                 json.dump(pinned, f)
+            with open(route_path, "w", encoding="utf-8") as f:
+                json.dump({"preferred": {"claude": "g1"}}, f)
             tun_mode.PINNED = path
             tun_mode.CLASH_PORT = 19092
             # build_config 会打印中文日志；CI 的 Windows 控制台是 cp1252，直接 print 会报错
@@ -185,6 +191,7 @@ class RealSingBoxCheck(unittest.TestCase):
             tun_mode.CLASH_PORT = old_port
             os.remove(path)
             os.remove(pool_path)
+            os.remove(route_path)
         rules = cfg["route"]["rules"]
         tags = {item["tag"] for item in cfg["outbounds"]}
         self.assertIn("site-grok", tags)
@@ -192,6 +199,9 @@ class RealSingBoxCheck(unittest.TestCase):
         self.assertIn("maint-000001", tags)
         grok_selector = next(item for item in cfg["outbounds"]
                              if item.get("tag") == "site-grok")
+        claude_selector = next(item for item in cfg["outbounds"]
+                               if item.get("tag") == "site-claude")
+        self.assertEqual(claude_selector["default"], "g1")
         self.assertIn("maint-000001", grok_selector["outbounds"])
         grok_rule = next(rule for rule in rules
                          if rule.get("outbound") == "site-grok"

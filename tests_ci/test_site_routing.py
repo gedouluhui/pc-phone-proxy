@@ -1,12 +1,14 @@
 """Shared per-site selectors and ordered domain route rules."""
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
 
-from site_routing import domain_rules, group_for, selector_outbounds
+from site_routing import domain_rules, group_for, load_route_defaults, selector_outbounds
 
 
 class SiteRoutingTests(unittest.TestCase):
@@ -23,6 +25,14 @@ class SiteRoutingTests(unittest.TestCase):
         groups = selector_outbounds(["g0", "g1"], {"grok": "missing"})
         grok = next(item for item in groups if item["tag"] == "site-grok")
         self.assertEqual(grok["default"], "g0")
+
+    def test_route_defaults_are_loaded_and_filtered(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "route-state.json"
+            path.write_text(json.dumps({"preferred": {
+                "claude": "g1", "grok": "missing"}}), encoding="utf-8")
+            self.assertEqual(load_route_defaults(path, {"g0", "g1"}),
+                             {"claude": "g1"})
 
     def test_grok_rule_points_to_site_group(self):
         rules = domain_rules()

@@ -369,6 +369,8 @@ def build_config():
             outbounds.append(outbound)
             existing_tags.add(tag)
             site_node_tags.append(tag)
+    route_defaults = site_routing.load_route_defaults(
+        A.data("route-state.json"), site_node_tags)
 
     # DoH 的出口：优先能自动故障转移的 grp-dns；没有成员时才退回 direct。
     # 默认用 grp-dns（多节点故障转移）。但免费节点常见"还在组里、其实连不上
@@ -433,7 +435,7 @@ def build_config():
             # system 走内核 TCP，吞吐接近直连；回滚只需改回 gvisor。
             "stack": "system",
         }],
-        "outbounds": outbounds + site_routing.selector_outbounds(site_node_tags, {}),
+        "outbounds": outbounds + site_routing.selector_outbounds(site_node_tags, route_defaults),
         "route": {
             "auto_detect_interface": True,
             # sing-box 1.14 起必须显式给出域名解析器；节点服务器多数是 IP，

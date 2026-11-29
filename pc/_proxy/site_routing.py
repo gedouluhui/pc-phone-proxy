@@ -39,6 +39,19 @@ def group_for(site_key):
     return site_spec(site_key).route_group
 
 
+def load_route_defaults(path, node_tags):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    preferred = data.get("preferred") if isinstance(data, dict) else None
+    if not isinstance(preferred, dict):
+        return {}
+    available = set(node_tags)
+    return {key: value for key, value in preferred.items()
+            if isinstance(value, str) and value in available}
+
+
 def selector_outbounds(node_tags, defaults):
     tags = list(dict.fromkeys(node_tags))
     if not tags:
