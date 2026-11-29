@@ -129,7 +129,9 @@ class MaintenanceRunner:
         verdicts = {}
         changed = False
         failovers = {}
-        threshold = int(self.config.get("limits", {}).get("failure_strikes", 2))
+        base_threshold = int(self.config.get("limits", {}).get("failure_strikes", 2))
+        verified_threshold = int(self.config.get("limits", {}).get(
+            "browser_verified_failure_strikes", 5))
         for spec in SITE_SPECS:
             result = self._probe_live_site(spec)
             verdict = classify(spec, result)
@@ -140,6 +142,13 @@ class MaintenanceRunner:
                 failures += 1
             else:
                 failures = 0
+            candidates = self.pool.load_snapshot() if verdict in (
+                "failed", "blocked", "reachable") else ()
+            threshold = base_threshold
+            if verdict in ("failed", "blocked") and any(
+                    item.node_id == result.node and item.browser_verified
+                    for item in candidates):
+                threshold = verified_threshold
             record = {"verdict": verdict, "status": result.status,
                       "latency_ms": round(result.latency_ms, 1),
                       "node": result.node, "failures": failures,
@@ -147,7 +156,6 @@ class MaintenanceRunner:
             if result.node == "live":
                 record["route_error"] = self.route.last_error
             if verdict == "reachable" and spec.key == "claude":
-                candidates = self.pool.load_snapshot()
                 verified = [item for item in candidates
                             if item.browser_verified and not item.fallback_unverified
                             and item.site_verdicts.get("claude") == "usable"]
@@ -161,7 +169,6 @@ class MaintenanceRunner:
                         "node": replacement, "changed_at": now,
                         "reason": "browser_verified_upgrade"}
             if failures >= threshold:
-                candidates = self.pool.load_snapshot()
                 replacement = self.route.failover(spec.key, result.node, candidates)
                 if replacement:
                     changed = True

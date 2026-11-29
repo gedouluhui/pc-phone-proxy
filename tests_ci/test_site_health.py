@@ -107,7 +107,9 @@ class SiteHealthTests(unittest.TestCase):
                                       "browser_canary": 21600},
                 "limits": {"min_candidates_per_site": 2, "probe_workers": 4,
                            "site_timeout": 8, "deep_node_timeout": 65,
-                           "failure_strikes": 2, "lock_wait": 90,
+                           "failure_strikes": 2,
+                           "browser_verified_failure_strikes": 5,
+                           "lock_wait": 90,
                            "hot_switch_target": 2, "long_operation_notice": 15},
                 "backoff_seconds": [10, 30, 60, 120, 300],
             }), encoding="utf-8")

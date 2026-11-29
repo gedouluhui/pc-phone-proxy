@@ -28,7 +28,9 @@ class MaintenanceTests(unittest.TestCase):
                                   "browser_canary": 21600},
             "limits": {"min_candidates_per_site": 2, "probe_workers": 4,
                        "site_timeout": 8, "deep_node_timeout": 65,
-                       "failure_strikes": 2, "lock_wait": 1,
+                       "failure_strikes": 2,
+                       "browser_verified_failure_strikes": 5,
+                       "lock_wait": 1,
                        "hot_switch_target": 2, "long_operation_notice": 15},
             "backoff_seconds": [1, 2, 3],
         }
@@ -58,6 +60,31 @@ class MaintenanceTests(unittest.TestCase):
             self.assertFalse(first.changed)
             self.assertTrue(second.changed)
             failover.assert_called_once()
+
+    def test_browser_verified_current_gets_longer_failure_grace(self):
+        with tempfile.TemporaryDirectory() as directory:
+            runner = MaintenanceRunner(Path(directory), self.config())
+            candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
+                                  "example/24", {"claude": "usable"},
+                                  100.0, 20.0, 0.0, browser_verified=True)
+            failed = ProbeResult("claude", "verified", False, 0,
+                                 "https://claude.ai/", b"", 0.0,
+                                 error="fixture failure")
+            def probe(spec):
+                if spec.key == "claude":
+                    return failed
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0)
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current", return_value="verified"), \
+                    mock.patch.object(runner.pool, "load_snapshot",
+                                      return_value=(candidate,)), \
+                    mock.patch.object(runner.route, "failover", return_value="other") as failover:
+                for _ in range(4):
+                    runner.run_once("live")
+                failover.assert_not_called()
+                runner.run_once("live")
+                failover.assert_called_once()
 
     def test_candidate_probe_upgrades_reachable_with_browser(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -137,7 +137,8 @@ def load_config(path):
     for key in ("live_probe", "candidate_probe", "harvest", "deep_test", "browser_canary"):
         _positive_int(intervals.get(key), "intervals_seconds.%s" % key)
     for key in ("min_candidates_per_site", "probe_workers", "site_timeout",
-                "deep_node_timeout", "failure_strikes", "lock_wait",
+                "deep_node_timeout", "failure_strikes",
+                "browser_verified_failure_strikes", "lock_wait",
                 "hot_switch_target", "long_operation_notice"):
         _positive_int(limits.get(key), "limits.%s" % key)
     backoff = data.get("backoff_seconds")
