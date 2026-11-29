@@ -1,5 +1,6 @@
 """Per-site Selector control through the authenticated loopback Clash API."""
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -49,11 +50,21 @@ class RouteControllerTests(unittest.TestCase):
     def test_browser_verified_candidate_is_preferred_over_faster_unverified(self):
         verified = Candidate("g0", {"tag": "g0"}, "example/24",
                              {"claude": "usable"}, 100.0, 20.0, 0.0,
-                             browser_verified=True)
+                             browser_verified=True, browser_verified_at=time.time())
         faster = Candidate("g1", {"tag": "g1"}, "example/24",
                            {"claude": "usable"}, 900.0, 20.0, 0.0)
         controller = RouteController("http://127.0.0.1:19092", {})
         self.assertEqual(controller.choose("claude", [faster, verified]), "g0")
+
+    def test_expired_browser_verification_is_not_preferred(self):
+        expired = Candidate("g0", {"tag": "g0"}, "example/24",
+                            {"claude": "usable"}, 100.0, 20.0, 0.0,
+                            browser_verified=True,
+                            browser_verified_at=time.time() - 100000)
+        faster = Candidate("g1", {"tag": "g1"}, "example/24",
+                           {"claude": "usable"}, 900.0, 20.0, 0.0)
+        controller = RouteController("http://127.0.0.1:19092", {})
+        self.assertEqual(controller.choose("claude", [expired, faster]), "g1")
 
     def test_claude_reachable_is_last_resort_but_blocked_is_not(self):
         reachable = Candidate("g0", {"tag": "g0"}, "example/24",

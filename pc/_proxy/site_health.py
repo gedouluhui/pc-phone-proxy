@@ -49,7 +49,8 @@ SITE_SPECS = (
 _CHALLENGE = (b"just a moment", b"challenge-platform", b"cf-chl-",
               b"__cf_chl", b"unsupported_country", b"cf-mitigated")
 _REGION = (b"unsupported_country", b"not available in your country",
-           b"location=unsupported", b"available regions")
+           b"location=unsupported", b"available regions",
+           b"app unavailable in region", b"unavailable in your region")
 
 
 def site_spec(key):
@@ -138,7 +139,8 @@ def load_config(path):
         _positive_int(intervals.get(key), "intervals_seconds.%s" % key)
     for key in ("min_candidates_per_site", "probe_workers", "site_timeout",
                 "deep_node_timeout", "failure_strikes",
-                "browser_verified_failure_strikes", "lock_wait",
+                "browser_verified_failure_strikes", "browser_verified_ttl_seconds",
+                "lock_wait",
                 "hot_switch_target", "long_operation_notice"):
         _positive_int(limits.get(key), "limits.%s" % key)
     backoff = data.get("backoff_seconds")

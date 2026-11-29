@@ -39,6 +39,16 @@ class BrowserCanaryTests(unittest.TestCase):
         self.assertFalse(result.ok)
         self.assertEqual(result.marker, "challenge")
 
+    def test_region_block_page_is_not_success(self):
+        html = (b"<title>App unavailable in region | Claude by Anthropic</title>"
+                b"<h1>Claude</h1>")
+        with mock.patch("browser_canary.subprocess.Popen") as popen:
+            popen.return_value.communicate.return_value = (html, b"")
+            popen.return_value.returncode = 0
+            result = run_canary(self.spec("claude"), "g0", 29001, Path("msedge.exe"))
+        self.assertFalse(result.ok)
+        self.assertEqual(result.marker, "region_blocked")
+
     def test_timeout_terminates_browser_process_tree(self):
         process = mock.Mock(pid=123, returncode=None)
         process.poll.return_value = None

@@ -15,6 +15,7 @@
     "deep_node_timeout": 65,
     "failure_strikes": 2,
     "browser_verified_failure_strikes": 5,
+    "browser_verified_ttl_seconds": 21600,
     "lock_wait": 90,
     "hot_switch_target": 2,
     "long_operation_notice": 15

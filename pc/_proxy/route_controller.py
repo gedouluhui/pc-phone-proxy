@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Hot-switch per-site selectors using the authenticated loopback Clash API."""
+import time
 import urllib.parse
 
 from control_api import ControlApiError, json_request
@@ -39,6 +40,12 @@ class RouteController:
             self.last_error = "%s: %s" % (type(exc).__name__, exc)
             return ""
 
+    def is_browser_verified(self, candidate):
+        ttl = float(self.config.get("limits", {}).get(
+            "browser_verified_ttl_seconds", 21600))
+        return bool(candidate.browser_verified and candidate.browser_verified_at > 0
+                    and time.time() - candidate.browser_verified_at <= ttl)
+
     def _eligible(self, site_key, candidates):
         eligible = [item for item in candidates
                     if item.site_verdicts.get(site_key) == "usable"]
@@ -54,7 +61,7 @@ class RouteController:
         verified = [item for item in eligible if not item.fallback_unverified]
         eligible = verified or eligible
         eligible.sort(key=lambda item: (-_score(item), item.provider_prefix, item.node_id))
-        browser_verified = [item for item in eligible if item.browser_verified]
+        browser_verified = [item for item in eligible if self.is_browser_verified(item)]
         return (browser_verified or eligible)[0].node_id
 
     def switch(self, site_key, node_tag):
@@ -70,7 +77,7 @@ class RouteController:
                     if item.node_id != failed_node
                     and not item.fallback_unverified]
         eligible.sort(key=lambda item: (-_score(item), item.provider_prefix, item.node_id))
-        browser_verified = [item for item in eligible if item.browser_verified]
+        browser_verified = [item for item in eligible if self.is_browser_verified(item)]
         for candidate in (browser_verified or eligible)[:3]:
             if not self.switch(site_key, candidate.node_id):
                 continue

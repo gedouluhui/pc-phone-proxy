@@ -55,6 +55,9 @@ _MARKERS = {
 }
 _CHALLENGE = (b"just a moment", b"challenge-platform", b"cf-chl-",
               b"__cf_chl", b"attention required")
+_REGION = (b"app unavailable in region", b"unavailable in your region",
+           b"not available in your country", b"unsupported_country",
+           b"available regions")
 
 
 def find_browser():
@@ -125,6 +128,8 @@ def run_canary(spec, node_tag, proxy_port, browser, timeout=30.0):
         return BrowserResult(spec.key, node_tag, False, title, "browser_exit", error)
     if any(marker in lowered for marker in _CHALLENGE):
         return BrowserResult(spec.key, node_tag, False, title, "challenge")
+    if any(marker in lowered for marker in _REGION):
+        return BrowserResult(spec.key, node_tag, False, title, "region_blocked")
     if not any(marker in lowered for marker in _MARKERS[spec.key]):
         return BrowserResult(spec.key, node_tag, False, title, "missing_marker")
     return BrowserResult(spec.key, node_tag, True, title, spec.key)

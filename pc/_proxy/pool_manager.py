@@ -37,6 +37,7 @@ class Candidate:
     latency_ms: float = 0.0
     fallback_unverified: bool = False
     browser_verified: bool = False
+    browser_verified_at: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -155,7 +156,8 @@ class PoolManager:
                     measured_at=float(row.get("measured_at", 0) or 0),
                     latency_ms=float(row.get("latency_ms", 0) or 0),
                     fallback_unverified=bool(row.get("fallback_unverified", False)),
-                    browser_verified=bool(row.get("browser_verified", False))))
+                    browser_verified=bool(row.get("browser_verified", False)),
+                    browser_verified_at=float(row.get("browser_verified_at", 0) or 0)))
             except (KeyError, TypeError, ValueError):
                 continue
         return tuple(output)

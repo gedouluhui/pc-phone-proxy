@@ -94,6 +94,13 @@ class SiteHealthTests(unittest.TestCase):
                              body, 1000, error="connection reset")
         self.assertEqual(classify(self.spec("chatgpt"), result), "failed")
 
+    def test_claude_region_page_is_blocked(self):
+        body = b"App unavailable in region | Claude by Anthropic"
+        self.assertEqual(classify(self.spec("claude"),
+                                  self.result("claude", body=body,
+                                              final_url="https://claude.ai/")),
+                         "blocked")
+
     def test_http_500_is_failed(self):
         self.assertEqual(classify(self.spec("x"), self.result("x", status=500)), "failed")
 
@@ -109,6 +116,7 @@ class SiteHealthTests(unittest.TestCase):
                            "site_timeout": 8, "deep_node_timeout": 65,
                            "failure_strikes": 2,
                            "browser_verified_failure_strikes": 5,
+                           "browser_verified_ttl_seconds": 21600,
                            "lock_wait": 90,
                            "hot_switch_target": 2, "long_operation_notice": 15},
                 "backoff_seconds": [10, 30, 60, 120, 300],

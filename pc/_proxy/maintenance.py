@@ -146,7 +146,8 @@ class MaintenanceRunner:
                 "failed", "blocked", "reachable") else ()
             threshold = base_threshold
             if verdict in ("failed", "blocked") and any(
-                    item.node_id == result.node and item.browser_verified
+                    item.node_id == result.node
+                    and self.route.is_browser_verified(item)
                     for item in candidates):
                 threshold = verified_threshold
             record = {"verdict": verdict, "status": result.status,
@@ -157,7 +158,8 @@ class MaintenanceRunner:
                 record["route_error"] = self.route.last_error
             if verdict == "reachable" and spec.key == "claude":
                 verified = [item for item in candidates
-                            if item.browser_verified and not item.fallback_unverified
+                            if self.route.is_browser_verified(item)
+                            and not item.fallback_unverified
                             and item.site_verdicts.get("claude") == "usable"]
                 replacement = self.route.choose("claude", verified) if verified else None
                 if replacement and replacement != result.node and self.route.switch(
@@ -241,10 +243,19 @@ class MaintenanceRunner:
                 if ok:
                     verdicts[site] = "usable"
             latency = sum(result.latency_ms for result in results) / len(results) if results else 0.0
+            now = time.time()
+            verified_now = any(browser_verified.values())
+            ttl = float(self.config.get("limits", {}).get(
+                "browser_verified_ttl_seconds", 21600))
+            keep_verification = bool(
+                candidate.browser_verified and candidate.browser_verified_at > 0
+                and now - candidate.browser_verified_at <= ttl)
             return dataclasses.replace(candidate, site_verdicts=verdicts,
-                                       latency_ms=latency, measured_at=time.time(),
-                                       browser_verified=candidate.browser_verified
-                                       or any(browser_verified.values()))
+                                       latency_ms=latency, measured_at=now,
+                                       browser_verified=verified_now or keep_verification,
+                                       browser_verified_at=(now if verified_now else
+                                                             candidate.browser_verified_at
+                                                             if keep_verification else 0.0))
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
             updated = tuple(pool.map(probe, selected))

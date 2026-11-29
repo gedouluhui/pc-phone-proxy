@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from dataclasses import asdict
 from pathlib import Path
@@ -30,6 +31,7 @@ class MaintenanceTests(unittest.TestCase):
                        "site_timeout": 8, "deep_node_timeout": 65,
                        "failure_strikes": 2,
                        "browser_verified_failure_strikes": 5,
+                       "browser_verified_ttl_seconds": 21600,
                        "lock_wait": 1,
                        "hot_switch_target": 2, "long_operation_notice": 15},
             "backoff_seconds": [1, 2, 3],
@@ -66,7 +68,7 @@ class MaintenanceTests(unittest.TestCase):
             runner = MaintenanceRunner(Path(directory), self.config())
             candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
                                   "example/24", {"claude": "usable"},
-                                  100.0, 20.0, 0.0, browser_verified=True)
+                                  100.0, 20.0, 0.0, browser_verified=True, browser_verified_at=time.time())
             failed = ProbeResult("claude", "verified", False, 0,
                                  "https://claude.ai/", b"", 0.0,
                                  error="fixture failure")
@@ -153,7 +155,7 @@ class MaintenanceTests(unittest.TestCase):
             runner = MaintenanceRunner(root, self.config())
             candidate = Candidate("g0", {"tag": "g0", "type": "vless"},
                                   "example/24", {}, 100.0, 20.0, 0.0,
-                                  browser_verified=True)
+                                  browser_verified=True, browser_verified_at=time.time())
             (root / "pool-candidate.json").write_text(json.dumps({
                 "schema": 1, "generation": 1, "created_at": 0,
                 "candidates": [asdict(candidate)]}), encoding="utf-8")
@@ -165,12 +167,31 @@ class MaintenanceTests(unittest.TestCase):
                 runner.candidate_probe()
             self.assertTrue(runner.pool.load_snapshot()[0].browser_verified)
 
+    def test_candidate_probe_expires_stale_browser_verification(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = MaintenanceRunner(root, self.config())
+            candidate = Candidate("g0", {"tag": "g0", "type": "vless"},
+                                  "example/24", {}, 100.0, 20.0, 0.0,
+                                  browser_verified=True,
+                                  browser_verified_at=time.time() - 100000)
+            (root / "pool-candidate.json").write_text(json.dumps({
+                "schema": 1, "generation": 1, "created_at": 0,
+                "candidates": [asdict(candidate)]}), encoding="utf-8")
+            results = [ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0) for spec in SITE_SPECS]
+            with mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)), \
+                    mock.patch("maintenance.probe_node", return_value=results), \
+                    mock.patch("maintenance.find_browser", return_value=None):
+                runner.candidate_probe()
+            self.assertFalse(runner.pool.load_snapshot()[0].browser_verified)
+
     def test_reachable_claude_switches_to_browser_verified_candidate(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = MaintenanceRunner(Path(directory), self.config())
             candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
                                   "example/24", {"claude": "usable"},
-                                  100.0, 20.0, 0.0, browser_verified=True)
+                                  100.0, 20.0, 0.0, browser_verified=True, browser_verified_at=time.time())
             challenged = ProbeResult("claude", "g0", True, 403,
                                      "https://claude.ai/", b"Just a moment", 100)
             def probe(spec):
