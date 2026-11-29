@@ -111,13 +111,14 @@ class MaintenanceTests(unittest.TestCase):
                     mock.patch("maintenance.find_browser", return_value=None):
                 runner.candidate_probe()
                 self.assertEqual(len(seen), 2)
-                first = set(seen)
                 route = json.loads((root / "route-state.json").read_text(encoding="utf-8"))
                 self.assertEqual(route["candidate_cursor"], 2)
+                self.assertEqual(route["candidate_order"],
+                                 ["n4", "n3", "n2", "n1", "n0"])
                 seen.clear()
                 runner.candidate_probe()
                 self.assertEqual(len(seen), 2)
-                self.assertNotEqual(set(seen), first)
+                self.assertEqual(set(seen), {"n2", "n1"})
 
     def test_pool_refresh_uses_single_manager(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -166,6 +167,15 @@ class MaintenanceTests(unittest.TestCase):
     def test_api_fallback_uses_current_control_port(self):
         with tempfile.TemporaryDirectory() as directory:
             self.assertEqual(_api_base(Path(directory)), "http://127.0.0.1:19092")
+
+    def test_api_base_normalizes_schemeless_controller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
+            (root / "singbox_tun.json").write_text(json.dumps({
+                "experimental": {"clash_api": {
+                    "external_controller": "127.0.0.1:19092"}}}), encoding="utf-8")
+            self.assertEqual(_api_base(root), "http://127.0.0.1:19092")
 
     def test_live_curl_runs_without_a_console_window(self):
         with tempfile.TemporaryDirectory() as directory:

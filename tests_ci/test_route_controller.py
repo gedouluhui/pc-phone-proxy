@@ -30,6 +30,14 @@ class RouteControllerTests(unittest.TestCase):
             controller = RouteController("http://127.0.0.1:19092", {})
             self.assertEqual(controller.current("grok"), "g0")
 
+    def test_current_records_api_error_for_diagnostics(self):
+        from control_api import ControlApiError
+        with mock.patch("route_controller.json_request",
+                        side_effect=ControlApiError("fixture")):
+            controller = RouteController("http://127.0.0.1:19092", {})
+            self.assertEqual(controller.current("grok"), "")
+            self.assertIn("ControlApiError", controller.last_error)
+
     def test_best_usable_candidate_is_selected(self):
         slow = self.candidate("g0", download=100.0, latency=900.0)
         fast = self.candidate("g1", download=300.0, latency=200.0)

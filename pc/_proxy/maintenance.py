@@ -40,7 +40,10 @@ def _api_base(root):
     config_name = "singbox_tun.json" if (root / "TUN_ACTIVE").is_file() else "singbox_pinned.json"
     data = _read_json(root / config_name, {})
     controller = data.get("experimental", {}).get("clash_api", {}).get("external_controller")
-    return controller or "http://127.0.0.1:19092"
+    controller = controller or "127.0.0.1:19092"
+    if "://" not in controller:
+        controller = "http://" + controller
+    return controller
 
 
 def _hidden_startupinfo():
@@ -141,6 +144,8 @@ class MaintenanceRunner:
                       "latency_ms": round(result.latency_ms, 1),
                       "node": result.node, "failures": failures,
                       "checked_at": now, "error": result.error}
+            if result.node == "live":
+                record["route_error"] = self.route.last_error
             if failures >= threshold:
                 candidates = self.pool.load_snapshot()
                 replacement = self.route.failover(spec.key, result.node, candidates)
@@ -180,10 +185,17 @@ class MaintenanceRunner:
         route_state = self._route_state()
         batch = max(1, int(self.config.get("limits", {}).get(
             "candidate_probe_batch", 6)))
-        ordered = sorted(snapshot, key=lambda item: (
-            -(item.download_kbps + 1.5 * item.upload_kbps
-              - max(0.0, item.latency_ms - 400.0) / 20.0),
-            item.provider_prefix, item.node_id))
+        by_id = {item.node_id: item for item in snapshot}
+        order = route_state.get("candidate_order")
+        if (not isinstance(order, list)
+                or len(order) != len(by_id)
+                or set(order) != set(by_id)):
+            ranked = sorted(snapshot, key=lambda item: (
+                -(item.download_kbps + 1.5 * item.upload_kbps
+                  - max(0.0, item.latency_ms - 400.0) / 20.0),
+                item.provider_prefix, item.node_id))
+            order = [item.node_id for item in ranked]
+        ordered = [by_id[node_id] for node_id in order]
         batch = min(batch, len(ordered))
         cursor = int(route_state.get("candidate_cursor", 0) or 0) % len(ordered)
         selected = ordered[cursor:cursor + batch]
@@ -227,6 +239,7 @@ class MaintenanceRunner:
             self.pool._save_state(state)
         route_state["last_candidate_at"] = time.time()
         route_state["candidate_cursor"] = next_cursor
+        route_state["candidate_order"] = order
         _atomic_json(self.route_state_path, route_state)
         return MaintenanceResult("candidate", True,
                                  "candidate snapshot refreshed",

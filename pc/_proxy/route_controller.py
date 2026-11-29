@@ -15,11 +15,13 @@ class RouteController:
     def __init__(self, api_base, config):
         self.api_base = api_base.rstrip("/")
         self.config = config
+        self.last_error = ""
 
     def _url(self, site_key):
         return self.api_base + "/proxies/" + urllib.parse.quote(group_for(site_key), safe="")
 
     def current(self, site_key):
+        self.last_error = ""
         try:
             data = json_request("GET", self._url(site_key), timeout=3)
             group = group_for(site_key)
@@ -33,7 +35,8 @@ class RouteController:
             else:
                 item = data.get(group, {})
             return item.get("now", "") if isinstance(item, dict) else ""
-        except (ControlApiError, ValueError, TypeError):
+        except (ControlApiError, ValueError, TypeError) as exc:
+            self.last_error = "%s: %s" % (type(exc).__name__, exc)
             return ""
 
     def _eligible(self, site_key, candidates):
