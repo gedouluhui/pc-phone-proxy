@@ -99,7 +99,7 @@ class TunStartTransactionTests(unittest.TestCase):
             self.assertEqual(rc, 0, message)
             launches = [call[1] for call in calls if call[0] == "launch"]
             self.assertEqual(len(launches), 1)
-            self.assertTrue(launches[0].endswith(".new"), launches)
+            self.assertTrue(".new-" in os.path.basename(launches[0]), launches)
             self.assertEqual(json.loads(Path(paths["CFG"]).read_text(encoding="utf-8")), {"new": True})
             self.assertFalse(os.path.exists(paths["CFG"] + ".new"))
             self.assertTrue(os.path.isfile(paths["ACTIVE"]))
@@ -131,7 +131,7 @@ class TunStartTransactionTests(unittest.TestCase):
             self.assertEqual(rc, 1)
             launches = [call[1] for call in calls if call[0] == "launch"]
             self.assertEqual(len(launches), 2)
-            self.assertTrue(launches[0].endswith(".new"))
+            self.assertTrue(".new-" in os.path.basename(launches[0]))
             self.assertEqual(launches[1], paths["CFG"])
             self.assertEqual(len([call for call in calls if call[0] == "stop_split"]), 1)
             self.assertIn("old", Path(paths["CFG"]).read_text(encoding="utf-8"))

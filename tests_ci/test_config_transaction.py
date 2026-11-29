@@ -59,6 +59,16 @@ class TransactionTests(unittest.TestCase):
             self.assertFalse(os.path.exists(final + ".new"))
             self.assertFalse(os.path.exists(final + ".prev"))
 
+    def test_apply_does_not_overwrite_previous_launched_staged_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tx, final, _ = self.make(directory, verdict="ok")
+            launched = final + ".new"
+            Path(launched).write_text('{"launched": true}', encoding="utf-8")
+            self.assertTrue(tx.apply({"new": True}))
+            self.assertEqual(Path(launched).read_text(encoding="utf-8"),
+                             '{"launched": true}')
+            self.assertFalse(list(Path(directory).glob("singbox.json.new-*")))
+
     def test_check_failure_never_stops_or_launches(self):
         with tempfile.TemporaryDirectory() as directory:
             tx, final, calls = self.make(directory, check_result=(1, "invalid"))

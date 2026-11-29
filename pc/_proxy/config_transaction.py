@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import tempfile
+import uuid
 from pathlib import Path
 
 
@@ -205,14 +206,16 @@ class ConfigTransaction:
         return True
 
     def apply(self, content):
-        staged = self.final_path + ".new"
+        # Never reuse a staged path that a currently running process may still
+        # name in its command line; overwriting it would invalidate identity.
+        staged = self.final_path + ".new-" + uuid.uuid4().hex
         previous = self.final_path + ".prev"
         rejected = self.final_path + ".broken"
         have_previous = os.path.isfile(self.final_path)
         promoted = False
         try:
             with write_lock(self.final_path):
-                stage(self.final_path, content)
+                _atomic_write(staged, _encode(content))
                 if not self._check(staged):
                     self.log("candidate configuration rejected; current service untouched")
                     return False

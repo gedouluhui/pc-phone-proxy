@@ -53,7 +53,7 @@ class BestrouteTransactionTests(unittest.TestCase):
             self.assertIsNone(bestroute.apply_config({"new": True}))
             launches = [call[1] for call in calls if call[0] == "launch"]
             self.assertEqual(len(launches), 2)
-            self.assertTrue(launches[0].endswith(".new"))
+            self.assertTrue(".new-" in os.path.basename(launches[0]))
             self.assertEqual(launches[1], final)
             self.assertIn("old", Path(final).read_text(encoding="utf-8"))
             self.assertTrue(os.path.isfile(final + ".broken"))
