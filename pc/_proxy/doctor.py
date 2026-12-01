@@ -204,13 +204,21 @@ def check_sites():
         rows.append({"name": name, "port": port, "state": state,
                      "note": note, "verdict": verdict})
 
-    for spec in site_health.SITE_SPECS:
-        port = SITE_PORTS.get(spec.key, GEN)
+    def probe_site(spec, port):
         r = probe(spec.probe_url, None if tun_on() else port)
         result = site_health.ProbeResult(
             spec.key, "doctor", _tls_ok(r), r["code"], r["final"],
             r["body"], r["ms"] * 1000.0, error=r["err"])
-        verdict = site_health.classify(spec, result)
+        return r, result, site_health.classify(spec, result)
+
+    for spec in site_health.SITE_SPECS:
+        port = SITE_PORTS.get(spec.key, GEN)
+        r, result, verdict = probe_site(spec, port)
+        # 传输层偶发超时（code==0）重试一次：免费节点上这很常见（实测同一轮里
+        # GitHub / Grok 轮流超时一次），一次超时不足以判死。但 claude 这类
+        # 「握手被 Cloudflare 拒」的站点不会走到这里 —— 它是 inconclusive，不是 failed。
+        if verdict == "failed" and r["code"] == 0:
+            r, result, verdict = probe_site(spec, port)
         note = "%s %dB %.2fs" % (r["code"], r["size"], r["ms"])
         if verdict == "inconclusive":
             # claude.ai / chatgpt.com 的 Cloudflare 按 JA3 指纹拒掉 curl 的 TLS 握手，
@@ -227,6 +235,10 @@ def check_sites():
 
     for name, url, port in LINK_SITES:
         r = probe(url, None if tun_on() else port)
+        # 纯链路检查允许重试一次：免费节点上偶发一次读超时（实测 GitHub 5 次里 1 次）
+        # 不代表链路坏了，直接判 FAIL 会让体检长期飘红，反而掩盖真正的问题。
+        if r["code"] == 0 or r["code"] >= 500:
+            r = probe(url, None if tun_on() else port)
         good = r["code"] in (200, 204, 301, 302, 304) and not r["challenge"]
         if good:
             state, verdict = "OK", "usable"
