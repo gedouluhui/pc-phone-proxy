@@ -30,7 +30,7 @@
 | 故障 | 根因 | 修复 |
 |---|---|---|
 | TUN 关掉后重开，报 `unsupported flow: xtls-rprx-vision-udp443` 起不来 | 订阅里一条 Xray 专有 `flow` 进到 sing-box 配置；sing-box 以整份配置为单位校验，一条非法全盘失败 | 新增 `pc/_proxy/singbox_compat.py` 兼容层（flow/传输/REALITY/遗留字段），接入全部配置生成路径；`start_admin` 再加一层「按报错下标剔除坏出站并重试」的保险 |
-| Gemini 显示「地区不支持」、Claude 桌面端没网 | ① 站点专用 selector 规则被 `GOOGLE_APP` / `GOOGLE_FAMILY` 抢先命中，**从未生效**；② selector 默认值取自没有证据的 `preferred`，站点被永久钉在坏节点上；③ 地区闸门只看 YouTube `GL`，把「地区合格但 Gemini 页面根本拿不到」的节点判成 ok | 规则改为「站点优先于家族」；默认值交给自愈的组，只有**浏览器实测验证过**的节点才当默认；闸门改成「必须先拿到 Gemini 页面 200 再判国家」，并给结论加口径版本让旧错判立即失效 |
+| Gemini 显示「地区不支持」、Claude 桌面端没网 | ① 站点专用 selector 规则被 `GOOGLE_APP` / `GOOGLE_FAMILY` 抢先命中，**从未生效**；② selector 默认值取自没有证据的 `preferred`，站点被永久钉在坏节点上；③ 地区闸门只看 YouTube `GL`，把「地区合格但 Gemini 页面根本拿不到」的节点判成 ok | 规则改为「站点优先于家族」；默认值交给自愈的组，只有**浏览器实测验证过**的节点才当默认；闸门改成「先确认这个出口能把 Gemini 页面送回来，再判国家」，并把「传输层断开」与「HTTP 429 限流」分开判，结论加口径版本让旧错判立即失效 |
 | 「体检」全绿但实际用不了 | 出口身份探的是 `ipinfo.io`，而它在 TUN 路由里被强制直连，永远测到本机 IP 还判 OK；地区封锁页是「HTTP 200 + 普通 HTML」，doctor 识别不出来；doctor 与站点健康各用一套判定标准 | 出口探测改用纯 IP 回显服务并为它们加显式代理规则；地区封锁/挑战页识别收敛到 `site_health` 单一实现；逐站实测带 `verdict`，与站点路由同源 |
 | 手机端点「测速」「AI 闸门」「启动代理」立即闪退 | targetSdk 36 + `foregroundServiceType="specialUse"` 但漏了 `FOREGROUND_SERVICE_SPECIAL_USE` 权限，`startForeground()` 抛 `SecurityException` 直接杀进程 | 补权限；`startForegroundCompat()` 改为永不抛并分级降级；统一 `startForegroundService` 并兜住后台启动限制 |
 | 手机上导入的节点一条都存不下 | Android Keystore 的 GCM 密钥默认禁止调用方提供 nonce（`CALLER_NONCE_PROHIBITED`），而 `SecureEnvelope` 自己生成 IV | 改为让 Keystore 生成 nonce 再取回 `getIV()`，仅测试环境回退显式 IV |
