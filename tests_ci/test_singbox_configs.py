@@ -208,6 +208,9 @@ class RealSingBoxCheck(unittest.TestCase):
         self.assertEqual(claude_selector["default"], "grp-any")
         self.assertIn("grp-any", claude_selector["outbounds"])
         self.assertIn("g1", claude_selector["outbounds"])   # 随时可以手动/热切换钉上去
+        # pinned 里那份同名 selector 必须被覆盖掉，而不是被追加成第二份
+        all_tags = [item["tag"] for item in cfg["outbounds"]]
+        self.assertEqual(len(all_tags), len(set(all_tags)), "duplicate outbound tag")
         self.assertIn("maint-000001", grok_selector["outbounds"])
         grok_rule = next(rule for rule in rules
                          if rule.get("outbound") == "site-grok"
@@ -325,7 +328,13 @@ class GoogleGate(unittest.TestCase):
         pinned = {"outbounds": nodes + [
             {"type": "urltest", "tag": t, "outbounds": tags,
              "url": "https://www.gstatic.com/generate_204", "interval": "60s", "tolerance": 400}
-            for t in ("grp-general", "grp-fast", "grp-any")] + [{"type": "direct", "tag": "direct"}]}
+            for t in ("grp-general", "grp-fast", "grp-any")]
+            # 分流模式的 bestroute --apply 会把站点 selector 一起写进
+            # singbox_pinned.json；TUN 侧再追加一份就是 "duplicate outbound tag"。
+            # 2026-12-02 实测 TUN 因此完全起不来，这里固定住这个场景。
+            + [{"type": "selector", "tag": "site-claude", "outbounds": tags,
+                "default": tags[0]}]
+            + [{"type": "direct", "tag": "direct"}]}
         verdicts = {G.node_key(nodes[0]): "bad", G.node_key(nodes[1]): "ok",
                     G.node_key(nodes[2]): "ok", G.node_key(nodes[3]): "bad"}
         fd, ppath = tempfile.mkstemp(suffix=".json")
@@ -361,6 +370,70 @@ class GoogleGate(unittest.TestCase):
         self.assertEqual(fam[0]["outbound"], "grp-google")
         self.assertIn("google.com", tun_mode.GOOGLE_FAMILY)
         sb_check(self, cfg)
+
+
+class TunRepair(unittest.TestCase):
+    """check 失败时的最后一道保险：按报错下标删掉那一颗，并清干净它的引用。
+
+    2026-12-01 的事故是「一条坏节点让整份配置起不来」，兼容层负责已知不兼容，
+    这一层负责兼容层还不认识的。因为要删一颗节点，引用清理错了会让流量静静
+    不分流（比报错更糟），所以单独钉住。
+    """
+
+    def _cfg(self):
+        return {
+            "dns": {"servers": [{"type": "https", "tag": "doh", "server": "1.1.1.1",
+                                 "detour": "bad"}], "final": "local"},
+            "outbounds": [
+                {"type": "selector", "tag": "grp-any", "outbounds": ["bad", "good"],
+                 "default": "bad"},
+                {"type": "vless", "tag": "bad", "server": "1.2.3.4", "server_port": 443,
+                 "uuid": "x"},
+                {"type": "direct", "tag": "good"},
+            ],
+            "route": {"final": "bad",
+                      "rules": [{"domain_suffix": ["x.com"], "outbound": "bad"}]},
+        }
+
+    def test_drop_clears_every_reference(self):
+        import tun_mode
+        cfg = self._cfg()
+        tag = tun_mode._drop_outbound(cfg, 1)
+        self.assertEqual(tag, "bad")
+        tags = [o["tag"] for o in cfg["outbounds"]]
+        self.assertNotIn("bad", tags)
+        grp = next(o for o in cfg["outbounds"] if o["tag"] == "grp-any")
+        self.assertEqual(grp["outbounds"], ["good"])
+        self.assertEqual(grp["default"], "good")
+        self.assertEqual(cfg["route"]["final"], "direct")
+        self.assertEqual(cfg["route"]["rules"][0]["outbound"], "direct")
+        self.assertEqual(cfg["dns"]["servers"][0]["tag"], "doh")
+        self.assertNotIn("detour", cfg["dns"]["servers"][0])
+
+    def test_repair_stops_when_check_passes(self):
+        import tun_mode
+        from unittest import mock
+        cfg = self._cfg()
+        calls = []
+
+        def fake_check(path):
+            calls.append(path)
+            return 0, ""
+
+        with mock.patch.object(tun_mode, "check_config", side_effect=fake_check):
+            fixed, dropped, left = tun_mode.repair_config(
+                cfg, "FATAL initialize outbound[1]: unsupported flow: nope")
+        self.assertEqual(dropped, ["bad"])
+        self.assertEqual(left, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(fixed["route"]["final"], "direct")
+
+    def test_repair_gives_up_without_an_index(self):
+        import tun_mode
+        cfg = self._cfg()
+        fixed, dropped, left = tun_mode.repair_config(cfg, "FATAL something else")
+        self.assertEqual(dropped, [])
+        self.assertEqual(left, "FATAL something else")
 
 
 class TunBypass(unittest.TestCase):

@@ -221,6 +221,23 @@ class ConfigTests(unittest.TestCase):
                       "rules": [{"domain_suffix": ["grok.com"], "outbound": "auto"}]},
         }
 
+    def test_duplicate_tag_is_dropped(self):
+        """重复 tag 是 decode 阶段硬错误，必须在这里挡住。
+
+        2026-12-02 实测：`singbox_pinned.json`（bestroute --apply 的产物）里已经有
+        5 个 site-* selector，`tun_mode` 又追加了一遍 → TUN 报
+        `duplicate outbound/endpoint tag: site-chatgpt-codex` 直接起不来。
+        """
+        cfg = self._cfg()
+        cfg["outbounds"].append(
+            {"type": "selector", "tag": "auto", "outbounds": ["g0"], "default": "g0"})
+        cfg["outbounds"].append(dict(vless(tag="g0")))
+        fixed, notes = normalize_config(cfg)
+        tags = [ob.get("tag") for ob in fixed["outbounds"]]
+        self.assertEqual(tags.count("auto"), 1)
+        self.assertEqual(tags.count("g0"), 1)
+        self.assertTrue(any("duplicate-tag-dropped" in n for n in notes), notes)
+
     def test_broken_member_is_dropped_from_groups(self):
         cfg, notes = normalize_config(self._cfg())
         tags = [ob["tag"] for ob in cfg["outbounds"]]

@@ -19,6 +19,7 @@ import ctypes
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -472,6 +473,19 @@ def build_config():
     else:
         DNS_DETOUR = "grp-dns" if dns_members else "direct"
 
+    # 站点 selector 由这里统一重建，不能直接往 outbounds 后面追加：
+    # `singbox_pinned.json` 现在是分流模式 bestroute.py --apply 的产物，里面
+    # 已经带了 5 个 site-* selector。再追加一份就是 sing-box 的硬错误
+    # "duplicate outbound/endpoint tag"，整条隧道起不来（2026-12-02 实测）。
+    # 先按 tag 摘掉上游那一份，再追加我们重新算过的，保证任何来源都只有一份。
+    site_groups = site_selectors(site_node_tags, route_defaults,
+                                 have_google_group=bool(gmembers))
+    _site_tags = {g.get("tag") for g in site_groups}
+    stale = [o for o in outbounds if o.get("tag") in _site_tags]
+    if stale:
+        outbounds = [o for o in outbounds if o.get("tag") not in _site_tags]
+        log("重建 %d 个站点选择器（pinned 里已有同名分组，按新状态覆盖）" % len(stale))
+
     cfg = {
         "log": {"level": "warn", "timestamp": True},
         "experimental": {"clash_api": {
@@ -520,8 +534,7 @@ def build_config():
             # system 走内核 TCP，吞吐接近直连；回滚只需改回 gvisor。
             "stack": "system",
         }],
-        "outbounds": outbounds + site_selectors(site_node_tags, route_defaults,
-                                                have_google_group=bool(gmembers)),
+        "outbounds": outbounds + site_groups,
         "route": {
             "auto_detect_interface": True,
             # sing-box 1.14 起必须显式给出域名解析器；节点服务器多数是 IP，

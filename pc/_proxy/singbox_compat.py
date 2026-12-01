@@ -329,11 +329,22 @@ def normalize_config(cfg):
     kept = []         # 保留下来的出站（保持原顺序）
     alive = set()     # 现在还存在、可以被引用的 tag
     dead = set()      # 被删掉的 tag
+    _seen_tags = set()
 
     for ob in out_cfg.get("outbounds") or []:
         if not isinstance(ob, dict):
             continue
         tag = ob.get("tag")
+        # 重复 tag 是 sing-box 的硬错误（decode 阶段就 FATAL：
+        # "duplicate outbound/endpoint tag"），而它的来源往往是「上游已经写了一份
+        # 分组，下游又追加了一份」——2026-12-02 实测：singbox_pinned.json 里已经有
+        # 5 个 site-* selector，tun_mode 又追加了一遍，TUN 直接起不来。
+        # 这里保留第一份、丢掉后来的，并把这件事记进 notes（会打到 tun.log）。
+        if isinstance(tag, str) and tag:
+            if tag in _seen_tags:
+                notes.append("%s:duplicate-tag-dropped" % tag)
+                continue
+            _seen_tags.add(tag)
         if _group_kind(ob):
             kept.append(ob)
             if isinstance(tag, str):
