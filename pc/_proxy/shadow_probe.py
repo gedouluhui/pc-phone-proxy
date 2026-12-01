@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from site_health import ProbeResult
+from singbox_compat import normalize_outbound
 
 _USER_AGENT = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                "AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36")
@@ -35,6 +36,10 @@ def _free_port():
 
 def write_temp_config(node, port, path):
     tag = str(node.get("tag") or "candidate")
+    # 每个候选都单独起一个 sing-box，所以一个坏字段只会让这一个探针起不来；但探针
+    # 起不来会被记成「节点不通」，好节点就这么被刷掉了。能修的先修（见 singbox_compat），
+    # 修不动的保持原样 —— 由 probe_node 提前短路成明确错误。
+    outbound, _ = normalize_outbound(node)
     config = {
         "log": {"level": "error", "timestamp": False},
         "dns": {
@@ -44,7 +49,7 @@ def write_temp_config(node, port, path):
         },
         "inbounds": [{"type": "mixed", "tag": "in", "listen": "127.0.0.1",
                       "listen_port": int(port)}],
-        "outbounds": [dict(node)],
+        "outbounds": [outbound if outbound is not None else dict(node)],
         "route": {"final": tag},
     }
     Path(path).write_text(json.dumps(config, ensure_ascii=False),
@@ -98,11 +103,19 @@ def _curl(spec, proxy_port, body_path, timeout):
 def probe_node(node, specs, *, sing_box, timeout=8.0):
     tag = str(node.get("tag") or "candidate")
     results = []
+    fixed, _ = normalize_outbound(node)
+    if fixed is None:
+        # 兼容层都救不了：不用起进程，直接按「这条节点不可用」返回，省一次启动超时
+        error = "singbox_incompatible_outbound"
+        for spec in specs:
+            results.append(ProbeResult(spec.key, tag, False, 0, spec.probe_url,
+                                       b"", 0.0, error=error))
+        return results
     with tempfile.TemporaryDirectory(prefix="phoneproxy-shadow-") as directory:
         root = Path(directory)
         port = _free_port()
         config_path = root / "config.json"
-        write_temp_config(node, port, config_path)
+        write_temp_config(fixed, port, config_path)
         # DETACHED_PROCESS prevents a fresh conhost window when the caller
         # itself was launched hidden.
         flags = 0x00000008 if os.name == "nt" else 0

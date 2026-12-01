@@ -22,6 +22,19 @@
 
 **当前版本**：手机端 **v4.0.0（versionCode 13，target SDK 36）** / 电脑端 **v4.0.0 安装版与便携版**。Windows 新增最小权限 TUN broker、安装哈希/ACL 核验、DPAPI+Bearer 控制面、原子配置切换、托盘与验签更新暂存；Android 新增 Keystore 凭据加密、DNS 固定 HTTPS 订阅、签名源清单、订阅 CRUD、节点搜索/协议筛选/收藏、按应用分流与取消安全的生命周期。公开发版仍不内置节点。**当前离线构建与 CI 回归通过不等于真机验收；Windows TUN/UAC/升级卸载、Android 真机 VPN/Keystore/网络切换/泄漏/续航仍需按清单实测，正式发布还需非演示签名与 Windows 代码签名。**
 
+### v4.0 维护修复（2026-12-01）
+
+三个互相独立的故障，用户同时感知为「代理坏了」。完整根因与证据见
+[`docs/INCIDENT-2026-12-01.md`](docs/INCIDENT-2026-12-01.md)。
+
+| 故障 | 根因 | 修复 |
+|---|---|---|
+| TUN 关掉后重开，报 `unsupported flow: xtls-rprx-vision-udp443` 起不来 | 订阅里一条 Xray 专有 `flow` 进到 sing-box 配置；sing-box 以整份配置为单位校验，一条非法全盘失败 | 新增 `pc/_proxy/singbox_compat.py` 兼容层（flow/传输/REALITY/遗留字段），接入全部配置生成路径；`start_admin` 再加一层「按报错下标剔除坏出站并重试」的保险 |
+| Gemini 显示「地区不支持」、Claude 桌面端没网 | ① 站点专用 selector 规则被 `GOOGLE_APP` / `GOOGLE_FAMILY` 抢先命中，**从未生效**；② selector 默认值取自没有证据的 `preferred`，站点被永久钉在坏节点上；③ 地区闸门只看 YouTube `GL`，把「地区合格但 Gemini 页面根本拿不到」的节点判成 ok | 规则改为「站点优先于家族」；默认值交给自愈的组，只有**浏览器实测验证过**的节点才当默认；闸门改成「必须先拿到 Gemini 页面 200 再判国家」，并给结论加口径版本让旧错判立即失效 |
+| 「体检」全绿但实际用不了 | 出口身份探的是 `ipinfo.io`，而它在 TUN 路由里被强制直连，永远测到本机 IP 还判 OK；地区封锁页是「HTTP 200 + 普通 HTML」，doctor 识别不出来；doctor 与站点健康各用一套判定标准 | 出口探测改用纯 IP 回显服务并为它们加显式代理规则；地区封锁/挑战页识别收敛到 `site_health` 单一实现；逐站实测带 `verdict`，与站点路由同源 |
+| 手机端点「测速」「AI 闸门」「启动代理」立即闪退 | targetSdk 36 + `foregroundServiceType="specialUse"` 但漏了 `FOREGROUND_SERVICE_SPECIAL_USE` 权限，`startForeground()` 抛 `SecurityException` 直接杀进程 | 补权限；`startForegroundCompat()` 改为永不抛并分级降级；统一 `startForegroundService` 并兜住后台启动限制 |
+| 手机上导入的节点一条都存不下 | Android Keystore 的 GCM 密钥默认禁止调用方提供 nonce（`CALLER_NONCE_PROHIBITED`），而 `SecureEnvelope` 自己生成 IV | 改为让 Keystore 生成 nonce 再取回 `getIV()`，仅测试环境回退显式 IV |
+
 电脑端 2026-11-23 下午版：**支持 Hysteria2**、新增 6 个实测可用源、**重建隧道前先校验新配置**，CI 用真 sing-box 1.14.4 校验全部生成配置。手机端 v3.2：公开源清单在大陆网络下逐条实测更新（新增 Hysteria2 富集源与国内测过的源），源清单改为从仓库远程更新，按协议均衡取样。
 
 手机端 v3.1（2026-11-23）：在 v3.0「只用实测能连上的节点」之上，**按实测带宽选线**（延迟 + 带宽综合评分，内核用 leastLoad 按评分选、出口固定不乱跳）、**支持 Hysteria2**、普通 TLS 节点被按 SNI 封锁时**自动用 ClientHello 分片重试**、连上后**自动验证 AI 出口**（每天一次）。

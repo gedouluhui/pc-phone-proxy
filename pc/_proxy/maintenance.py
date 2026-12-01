@@ -16,7 +16,7 @@ from pathlib import Path
 from browser_canary import find_browser, run_canary
 from config_transaction import TransactionError, write_lock
 from pool_manager import PoolManager, _atomic_json
-from route_controller import RouteController
+from route_controller import ANY_GROUP, ESCAPE_TAG, RouteController
 from shadow_probe import _free_port, _USER_AGENT, probe_node, wait_port, write_temp_config
 from site_health import SITE_SPECS, ProbeResult, classify, load_config, site_spec
 
@@ -27,6 +27,16 @@ class MaintenanceResult:
     changed: bool
     message: str
     details: dict
+
+
+# 连续多少次「探针测不出来」之后按真的坏了处理。免费池里几乎所有节点都会被
+# Cloudflare 挑战，如果把「探测不了」当成「节点坏了」，系统会永远在无意义地切节点；
+# 但完全不降级又会让真故障永远不报，所以留一个上限。
+INCONCLUSIVE_LIMIT = 6
+
+# 同一站点两次浏览器复核之间的最小间隔（秒）。复核要起一次 sing-box + 一次
+# headless 浏览器，live_probe 默认 60 秒一轮，不限频会一直拉浏览器。
+RECHECK_MIN_INTERVAL = 600
 
 
 def _read_json(path, default):
@@ -108,7 +118,13 @@ class MaintenanceRunner:
                           {"schema": 1, "last_candidate_at": 0,
                            "last_browser_at": 0, "sites": {}})
 
-    def _save_route_state(self, updates, *, merge_maps=()):
+    def _save_route_state(self, updates, *, merge_maps=(), drop_preferred=()):
+        """合并写 route-state.json。
+
+        drop_preferred 的存在理由：merge 语义只能加不能删，而「这个站点已无可用
+        专用出口」必须真的把 preferred 里的旧值删掉 —— 否则 tun_mode 每次重建
+        都会把坏节点当成默认值（2026-12-01 用户机器上所有站点都钉在 maint-000000）。
+        """
         with write_lock(str(self.route_state_path)):
             latest = self._route_state()
             for key, value in updates.items():
@@ -120,6 +136,11 @@ class MaintenanceRunner:
                     latest[key] = current
                 else:
                     latest[key] = value
+            if drop_preferred:
+                preferred = latest.get("preferred")
+                if isinstance(preferred, dict):
+                    for key in drop_preferred:
+                        preferred.pop(key, None)
             _atomic_json(self.route_state_path, latest)
 
     def _proxy_port(self):
@@ -135,6 +156,41 @@ class MaintenanceRunner:
         return ProbeResult(spec.key, node, tls_ok, status, final_url,
                            content, latency, error=error)
 
+    def _browser_recheck(self, spec, node_tag):
+        """对「curl 探针判 failed」的反爬站点做一次真实浏览器复核。
+
+        返回三态：
+          "ok"           浏览器真的把站点打开了 -> 站点没问题
+          "negative"     浏览器跑通了、但页面是挑战页/地区封锁/缺关键标记 -> 真失败
+          "inconclusive" 找不到浏览器、起不了临时出口、浏览器自己崩了/超时
+                        -> 探测能力不足，不能当成节点坏了
+
+        为什么必须分开：curl 的 TLS 指纹不是浏览器，Cloudflare 在握手阶段就断连；
+        2026-12-01 实测同一批 10 颗节点用 curl 访 claude 全失败，用 headless Edge
+        则能过挑战页。把「探测不了」当成「节点坏了」，系统就会永远在无意义地切节点。
+
+        临时出口复用 `_canary_results()`（也就是 `_shadow_for` 起的那套），
+        不再另写一套 sing-box 启动逻辑。
+        """
+        browser = find_browser()
+        if browser is None:
+            return "inconclusive"
+        outbound = self._live_outbound(node_tag)
+        if not outbound:
+            return "inconclusive"
+        results = self._canary_results(outbound, node_tag, [spec], browser)
+        if not results:
+            return "inconclusive"
+        result = results.get(spec.key)
+        if result is None:
+            return "inconclusive"
+        if result.ok:
+            return "ok"
+        # browser_error / timeout / browser_exit 都是「浏览器自己没跑完」
+        if result.error or result.marker in ("browser_error", "timeout", "browser_exit"):
+            return "inconclusive"
+        return "negative"
+
     def live_probe(self):
         now = time.time()
         health = self._site_health()
@@ -143,19 +199,58 @@ class MaintenanceRunner:
         verdicts = {}
         changed = False
         failovers = {}
+        # 本轮已被占用的节点 + 需要从 preferred 里删掉的站点。单点故障的典型形态是
+        # 「6 个站点全钉在同一颗节点上，而那颗节点对 claude 是 TLS 直接失败」，
+        # 所以换节点时优先挑本轮还没被别的站点用到的。
+        used_nodes = set()
+        dropped = set()
         base_threshold = int(self.config.get("limits", {}).get("failure_strikes", 2))
         verified_threshold = int(self.config.get("limits", {}).get(
             "browser_verified_failure_strikes", 5))
         for spec in SITE_SPECS:
             result = self._probe_live_site(spec)
             verdict = classify(spec, result)
-            verdicts[spec.key] = verdict
             previous = sites.get(spec.key, {})
+            recheck = ""
+            recheck_at = float(previous.get("recheck_at", 0) or 0)
+            if verdict in ("failed", "inconclusive") and spec.needs_browser_confirmation:
+                # 反爬站点先让真实浏览器复核：curl 判死很可能是探针的假阴性。
+                # 复核要拉一次 sing-box + 一次浏览器（十几秒），live_probe 默认 60 秒
+                # 一轮，不限频会把浏览器拉起来没完，所以同一站点 10 分钟内只复核一次。
+                if now - recheck_at >= RECHECK_MIN_INTERVAL:
+                    recheck = self._browser_recheck(spec, result.node)
+                    recheck_at = now
+                    if recheck == "ok":
+                        verdict = "usable"
+                    elif recheck == "inconclusive":
+                        verdict = "inconclusive"
+                    else:
+                        # negative：浏览器跑通了，但页面是挑战页/地区封锁/缺标记，
+                        # 这是真失败，可以计入 failures。
+                        verdict = "failed"
+                else:
+                    # 限频期内不再拉浏览器，但也不能拿「curl 测不出来」当证据：
+                    # 记为 inconclusive（未知），由 6 次上限决定什么时候认输。
+                    recheck = "skipped"
+                    verdict = "inconclusive"
+            verdicts[spec.key] = verdict
             failures = int(previous.get("failures", 0) or 0)
+            inconclusive = int(previous.get("inconclusive", 0) or 0)
             if verdict in ("failed", "blocked"):
                 failures += 1
+                inconclusive = 0
+            elif verdict == "inconclusive":
+                # 探测不了既不算坏也不算好：单独计数，攒够次数才降级成 failed，
+                # 避免「真的坏了」永远不报。
+                inconclusive += 1
+                if inconclusive >= INCONCLUSIVE_LIMIT:
+                    verdict = "failed"
+                    verdicts[spec.key] = "failed"
+                    failures += 1
+                    inconclusive = 0
             else:
                 failures = 0
+                inconclusive = 0
             candidates = self.pool.load_snapshot() if verdict in (
                 "failed", "blocked", "reachable") else ()
             threshold = base_threshold
@@ -174,59 +269,124 @@ class MaintenanceRunner:
                     and self.route.is_browser_verified(item)
                     for item in candidates)):
                 threshold = verified_threshold
+            # 计数封顶：旧版会一路涨到 100/101，把报表污染成噪音，也让「连续失败
+            # 多久」这件事失去意义（阈值上界就是 threshold*3）。
+            failures = min(failures, threshold * 3)
             record = {"verdict": verdict, "status": result.status,
                       "latency_ms": round(result.latency_ms, 1),
                       "node": result.node, "failures": failures,
+                      "inconclusive": inconclusive,
                       "checked_at": now, "error": result.error}
+            if recheck:
+                record["browser_recheck"] = recheck
+            if recheck_at:
+                record["recheck_at"] = recheck_at
             if result.node == "live":
                 record["route_error"] = self.route.last_error
-            if verdict == "reachable" and spec.key == "claude":
+            if recheck == "ok" and result.node not in ("", "live"):
+                # 浏览器真的打开了：这次复核结果就是最有价值的证据，记下来
+                # （tun_mode 重建配置时会优先用 browser_verified 的节点）。
+                route_state.setdefault("browser_verified", {})[result.node] = now
+            # 当前节点「探测不了」但池里已有浏览器验证过可用的 claude 出口时，也升级：
+            # 未知不等于好，能确认的出口优先。
+            if verdict in ("reachable", "inconclusive") and spec.key == "claude":
                 verified = [item for item in candidates
                             if self.route.is_browser_verified(item)
                             and not item.fallback_unverified
                             and item.site_verdicts.get("claude") == "usable"]
                 replacement = self.route.choose("claude", verified) if verified else None
-                if replacement and replacement != result.node and self.route.switch(
-                        spec.key, replacement):
+                if (replacement and replacement != result.node
+                        and self.route.switch(spec.key, replacement)
+                        and self.route.current(spec.key) == replacement):
                     changed = True
                     failures = 0
+                    record["failures"] = failures
                     record["node"] = replacement
                     route_state.setdefault("sites", {})[spec.key] = {
                         "node": replacement, "changed_at": now,
                         "reason": "browser_verified_upgrade"}
                     route_state.setdefault("preferred", {})[spec.key] = replacement
             if failures >= threshold:
-                replacement = self.route.failover(spec.key, result.node, candidates)
-                if replacement:
+                replacement = self.route.failover(spec.key, result.node, candidates,
+                                                  avoid=tuple(used_nodes))
+                if replacement == ESCAPE_TAG:
+                    # 该站点已无任何可用专用出口：释放回通用组，并把 preferred 删掉。
+                    # 绝不能再把坏节点写成默认值 —— 那正是「Claude 永远走那颗 TLS
+                    # 握手就断的节点」的成因。
+                    released = self.route.release(spec.key)
                     changed = True
                     failures = 0
-                    failovers[spec.key] = replacement
-                    record["node"] = replacement
+                    record["failures"] = failures
+                    record["reason"] = "no_eligible_exit"
+                    failovers[spec.key] = ESCAPE_TAG
+                    if released:
+                        record["node"] = ANY_GROUP
                     route_state.setdefault("sites", {})[spec.key] = {
-                        "node": replacement, "changed_at": now,
-                        "reason": "live_probe_failure"}
-                    route_state.setdefault("preferred", {})[spec.key] = replacement
+                        "node": record["node"], "changed_at": now,
+                        "reason": "no_eligible_exit"}
+                    route_state.setdefault("preferred", {}).pop(spec.key, None)
+                    dropped.add(spec.key)
+                    print("[maintenance] %s 没有可用专用出口（failover=%s），"
+                          "已释放回通用出口组；preferred 里的旧节点已删除"
+                          % (spec.key, self.route.last_failover_tier))
+                elif replacement:
+                    changed = True
+                    failures = 0
+                    record["failures"] = failures
+                    failovers[spec.key] = replacement
+                    # 只有「真的换成了另一颗，并且回读确认切换生效」才写 preferred：
+                    # 旧版无条件写，等于把坏节点固化成以后每次重建的默认值。
+                    confirmed = (replacement != result.node
+                                 and self.route.current(spec.key) == replacement)
+                    if confirmed:
+                        record["node"] = replacement
+                        route_state.setdefault("sites", {})[spec.key] = {
+                            "node": replacement, "changed_at": now,
+                            "reason": "live_probe_failure"}
+                        route_state.setdefault("preferred", {})[spec.key] = replacement
+                    else:
+                        # 切换没被确认（API 抖动或 selector 不认这颗节点）：不要撒谎，
+                        # 让下一轮继续尝试，而不是把 preferred 写成一颗没生效的节点。
+                        record["switch_unconfirmed"] = replacement
+                        print("[maintenance] %s 切换 %s 未被确认，暂不写 preferred"
+                              % (spec.key, replacement))
             sites[spec.key] = record
+            if record["node"] not in ("live", "", ANY_GROUP):
+                used_nodes.add(record["node"])
         health["checked_at"] = now
         _atomic_json(self.site_health_path, health)
         self._save_route_state(
-            route_state, merge_maps=("preferred", "browser_verified", "sites"))
+            route_state, merge_maps=("preferred", "browser_verified", "sites"),
+            drop_preferred=tuple(dropped))
         return {"verdicts": verdicts, "changed": changed, "failovers": failovers}
+
+    def _canary_results(self, outbound, node_tag, specs, browser):
+        """起一个只含该出口的临时 sing-box，用真实浏览器逐个访问 specs。
+
+        返回 {spec.key: BrowserResult}；临时出口起不来/整体异常返回 {}（调用方据此
+        判定「这次复核本身没做成」）。live_probe 的即时复核和 candidate_probe 的
+        批量复核都走这里，避免两套「起 sing-box + 拉浏览器」的代码各自漂移。
+        """
+        timeout = float(self.config.get("limits", {}).get("long_operation_notice", 15)) + 15
+        results = {}
+        try:
+            with self._shadow_for(outbound) as port:
+                for spec in specs:
+                    results[spec.key] = run_canary(spec, node_tag, port, browser,
+                                                   timeout=timeout)
+        except Exception:
+            return {}
+        return results
 
     def _browser_verify_candidate(self, candidate, ambiguous, browser):
         if browser is None or not ambiguous:
             return {}
-        verified = {}
-        try:
-            with self._shadow_for(candidate.outbound) as port:
-                for spec in ambiguous:
-                    result = run_canary(spec, candidate.node_id, port, browser,
-                                        timeout=float(self.config.get("limits", {}).get(
-                                            "long_operation_notice", 15)) + 15)
-                    verified[spec.key] = result.ok
-        except Exception:
+        results = self._canary_results(candidate.outbound, candidate.node_id,
+                                       ambiguous, browser)
+        if not results:
             return {}
-        return verified
+        return {spec.key: bool(results[spec.key].ok)
+                for spec in ambiguous if spec.key in results}
 
     def candidate_probe(self):
         snapshot = self.pool.load_snapshot()
@@ -262,8 +422,10 @@ class MaintenanceRunner:
                                  sing_box=sing_box, timeout=timeout)
             verdicts = {spec.key: classify(spec, result)
                         for spec, result in zip(SITE_SPECS, results)}
+            # inconclusive 也要交给浏览器：这正是「curl 测不出来但浏览器能开」的那类
+            # 节点，复核通过就升级成 usable，否则保持「未知」而不是判死。
             ambiguous = [spec for spec in SITE_SPECS
-                         if verdicts.get(spec.key) == "reachable"]
+                         if verdicts.get(spec.key) in ("reachable", "inconclusive")]
             browser_verified = self._browser_verify_candidate(
                 candidate, ambiguous, browser)
             for site, ok in browser_verified.items():
@@ -301,7 +463,9 @@ class MaintenanceRunner:
         route_state["candidate_cursor"] = next_cursor
         route_state["candidate_order"] = order
         self._save_route_state(
-            route_state, merge_maps=("preferred", "browser_verified", "sites"))
+            # candidate/browser 两条路径不写 preferred：它们只更新自己的游标和实测时间，
+            # 没真正切过 selector 就回写 preferred 会把旧值重新固化。
+            route_state, merge_maps=("browser_verified", "sites"))
         return MaintenanceResult("candidate", True,
                                  "candidate snapshot refreshed",
                                  {"generation": generation, "candidates": len(merged),
@@ -394,7 +558,9 @@ class MaintenanceRunner:
                 verification.pop(node, None)
         route_state.setdefault("sites", {}).update(results)
         self._save_route_state(
-            route_state, merge_maps=("preferred", "browser_verified", "sites"))
+            # candidate/browser 两条路径不写 preferred：它们只更新自己的游标和实测时间，
+            # 没真正切过 selector 就回写 preferred 会把旧值重新固化。
+            route_state, merge_maps=("browser_verified", "sites"))
         ok = sum(1 for value in results.values() if value.get("ok"))
         return MaintenanceResult("browser", ok > 0,
                                  "browser canary %d/%d" % (ok, len(results)), results)

@@ -4,6 +4,48 @@
 
 ---
 
+## 🔧 2026-12-01 TUN 起不来 / AI 站点不可用 / 手机闪退（hardening-v4，详见 `docs/INCIDENT-2026-12-01.md`）
+
+四条独立故障，全部有实测证据，别再凭现象猜。按「用户能看到什么」排序：
+
+1. **TUN 重启后报 `unsupported flow: xtls-rprx-vision-udp443` 起不来**
+   - 订阅里两条 vless 带 Xray 专有 flow，sing-box 1.14 不认；`check`/`run` 以整份配置为单位，一条坏全盘失败。
+   - 新增 `pc/_proxy/singbox_compat.py`（`normalize_outbound` / `normalize_outbounds` / `normalize_config`），
+     接进 `nodes.parse_uri`、`site_routing.load_candidate_outbounds`、`deep_test`、`google_gate`、`shadow_probe`、
+     `tun_mode.build_config`（入口 + 收尾）。
+   - `tun_mode.start_admin()` 再加一层 `repair_config()`：check 失败时按报错里的 `initialize outbound[N]`
+     删掉那颗、清掉所有引用、重试（最多 4 轮）。**改配置生成逻辑时不要绕过这两层。**
+
+2. **站点专用 selector 从来没生效**
+   - `route.rules` 里 `GOOGLE_APP`/`GOOGLE_FAMILY`/`AMAZON_DL` 排在 `site_routing.domain_rules()` 前面，
+     `gemini.google.com` 先命中家族规则，`site-*` 是死代码。已把站点规则前置。
+   - 改完后 `grp-google` 只服务「没有被站点规则覆盖的 Google 域名」，不要再往前挪回去。
+
+3. **站点被永久钉死在一颗坏节点上（Claude 没网）**
+   - `curl + schannel` 过不了 claude.ai 的 Cloudflare（JA3 指纹），**每颗节点**都判 failed；
+     `failover()` 又只从 site_verdicts 合格的候选里挑 → 返回 None → 永远留在原地，failures 涨到 100。
+   - 已加 `inconclusive` 状态 + 真实浏览器复核（`browser_canary`），`failover` 三级逃逸 + `ESCAPE_TAG` → `release()`。
+   - `tun_mode.site_selectors()` 把 selector 默认值改成「组」（`grp-google` / `grp-any`），
+     **只有 `browser_verified` 且 6 小时内验证过的节点才当默认值**；`preferred` 只是历史记录，不再自动成为默认。
+
+4. **Google 地区闸门判错（Gemini「地区不支持」）**
+   - 旧实现先读 YouTube `GL` 就返回，从不访问 Gemini；实测 g1/g5 的 `gemini.google.com/app` 是
+     TLS 直接断开，闸门却判 ok，被 `grp-google-auto` 收进去。
+   - 现在必须**先拿到 Gemini 页面 200 且正文含 gemini**，再判国家；结论带 `VERDICT_METHOD=2`，
+     口径不一致的旧结论在 `load()` 阶段直接作废。改判据时**必须**递增这个常量。
+
+5. **体检假绿**
+   - 出口身份原来探 `ipinfo.io`，它在 `pacroute.DIRECT` 里被强制直连，永远测到本机 IP 还判 OK。
+     已改用 `ipify.org` / `ifconfig.me` / `cloudflare trace`，并在 `tun_mode` 里给 `EXIT_PROBE_DOMAINS`
+     加了一条显式 `grp-any` 规则 —— 这条规则不能删，删了体检立刻又开始撒谎。
+   - 地区封锁页 = HTTP 200 + 普通 HTML，识别统一走 `site_health.looks_region_blocked()`，不要再各写一套。
+
+**回归**：`python tools/run_ci_tests.py`（428 条）。已知环境性失败
+`tests_ci/test_control_secret.py::test_acl_removes_inheritance_and_grants_only_current_user`
+（icacls 输出为 None，与本项目逻辑无关）。
+
+---
+
 ## 🐢 2026-11-23 20:45 「Gemini 一直转圈、网很慢」排查（V3.2.2，main be2fc60，CI 全绿，便携版已部署）
 
 - **现场**：10 个出口里只有 g0（SE hysteria2）、g1、g4 三个活的，实测延迟 1~2 秒；Google 分组当时选的 g1 已经超时，

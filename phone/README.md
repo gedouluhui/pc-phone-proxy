@@ -3,6 +3,51 @@
 一个自研的 Android 代理 App（包名 `com.luhui.phoneproxy`），Java 外壳 + Xray 内核。
 不需要 Gradle，`build_apk.py` 直接调用 JDK / Android SDK 命令行工具完成构建。
 
+## v4.0 维护修复（2026-12-01）：点任何按钮立即闪退 / 节点一条都存不下
+
+完整根因见 [`../docs/INCIDENT-2026-12-01.md`](../docs/INCIDENT-2026-12-01.md)。
+
+### 1. 闪退：`SecurityException: Starting FGS with type specialUse ... requires FOREGROUND_SERVICE_SPECIAL_USE`
+
+`AndroidManifest.xml` 声明了 `android:foregroundServiceType="specialUse"`，却没申请对应权限。
+targetSdk ≥ 34 时 `startForeground()` 会校验权限，缺失就抛 `SecurityException`，
+而它发生在 `onStartCommand` 的主线程上 —— 测速 / AI 闸门 / 启动代理**全部**走服务入口，
+所以「点任何按钮都闪退」。
+
+修法：
+- 补 `FOREGROUND_SERVICE_SPECIAL_USE` 权限；
+- `startForegroundCompat()` 改成**永不抛**，返回 `boolean`：API 34+ 走带类型的三参重载，
+  失败回退两参，再失败只记日志；
+- 三个调用点按动作语义降级（测量/闸门可以无前台服务继续，建 VPN 则明确报错并 `stopSelf`）；
+- `MainActivity` 统一走 `startServiceSafely()`（API 26+ 用 `startForegroundService`），
+  所有拉服务的入口包 `try/catch`，失败只写一行日志。
+
+### 2. 节点存不下：`CALLER_NONCE_PROHIBITED`
+
+`SecureEnvelope.seal()` 自己生成 IV 传给 `Cipher.init(ENCRYPT_MODE, key, GCMParameterSpec)`。
+Android Keystore 的 AES/GCM 密钥默认 `setRandomizedEncryptionRequired(true)`，
+**禁止调用方提供 nonce**，于是 `SecureStore.put()` 恒失败 —— 表现是抓了 400 多个候选、
+测出可用节点，最后卡在「安全凭据存储不可用，未写入明文」，下次启动又从零开始。
+
+修法：`initForEncrypt()` 先让 Keystore 自己生成 nonce 再 `getIV()` 取回，
+只有在拿不到 IV（非 Keystore 的软件密钥，单测环境）时才显式传 `GCMParameterSpec`。
+envelope 格式不变（仍是 12 字节 IV）。
+
+### 3. 模拟器验收（Android 16 / API 36，`Medium_Phone_API_36`）
+
+| # | 动作 | 结果 |
+|---|---|---|
+| 1 | 安装 + 启动 | pid 存活，界面正常 |
+| 2 | 点「测速」 | `实测 3/3 → 可用 2/3`，logcat 无 FATAL，pid 存活 |
+| 3 | 点「AI 闸门」 | `合格 1/2`，无 FATAL，按钮文案复位 |
+| 4 | 点「启动代理」 | 弹系统 VPN 授权 → 抓 428 个候选实测 → `首选 i0 · vmess 144ms · 757 KB/s`，UI「已连接 · 自动选线（2 个可用节点）」；`dumpsys` 显示 `isForeground=true types=0x40000000`（SPECIAL_USE） |
+| 5 | 点「断开代理」 | `Core stopped` → 前台服务归 0，pid 存活 |
+| 6 | 已连接状态下再点「测速」 | 正常完成，无 ANR，仍 `isForeground=true` |
+
+> 这一版是**首次**在 Android 16 上真正跑通「抓节点 → 实测 → 建 VPN → 有流量」的完整链路。
+> 仍未覆盖：真机（非模拟器）、网络切换、IPv6/WebRTC 泄漏、续航与无障碍。
+
+
 ## 可信核心与订阅产品化（v4.0，2026-11-28）
 
 - **版本与平台**：`versionCode=13`、`versionName=4.0.0`，minSdk 24 / targetSdk 36，禁止明文流量；

@@ -201,7 +201,13 @@ class RealSingBoxCheck(unittest.TestCase):
                              if item.get("tag") == "site-grok")
         claude_selector = next(item for item in cfg["outbounds"]
                                if item.get("tag") == "site-claude")
-        self.assertEqual(claude_selector["default"], "g1")
+        # 2026-12-01：`preferred` 只是 failover 的历史选择，没有证据说明它现在还能用；
+        # 把它当 selector 默认值，一旦那颗节点废了、候选又全不合格，站点会永久断网
+        # （实测 claude 被钉在 TLS 握手就断的节点上，failures 到 100 都不换）。
+        # 所以默认值交给「组」自愈，只有浏览器实测验证过的节点才配当默认值。
+        self.assertEqual(claude_selector["default"], "grp-any")
+        self.assertIn("grp-any", claude_selector["outbounds"])
+        self.assertIn("g1", claude_selector["outbounds"])   # 随时可以手动/热切换钉上去
         self.assertIn("maint-000001", grok_selector["outbounds"])
         grok_rule = next(rule for rule in rules
                          if rule.get("outbound") == "site-grok"
@@ -252,6 +258,31 @@ class GoogleGate(unittest.TestCase):
         self.assertIsNone(G.country_verdict(None))
         self.assertEqual(G.GL_RE.search(b'ytcfg.set({"GL":"IR","HL":"en"})').group(1), b"IR")
 
+    def test_decide_separates_transport_from_throttling(self):
+        """闸门判据表：传输层断开是 err，被限流不是。
+
+        2026-12-01 实测：改成「必须 200」之后，g8 拿到了完整的 Gemini 页面
+        （400 KB）却因为 GL 读不到被判 err，g0 是 429 也被判 err —— 又一轮假阴性。
+        判据必须区分「送不到」和「送到了但被风控」。
+        """
+        import google_gate as G
+        page = b"<html><title>Gemini</title><body>gemini app</body></html>"
+        blocked = b"<html>Gemini isn't currently supported in your country</html>"
+        self.assertEqual(G.decide(0, b"", None), "err")                       # 传输层断开
+        self.assertEqual(G.decide(200, blocked, "US"), "bad")                # 页面自己说不支持
+        self.assertEqual(G.decide(200, b"<html>portal</html>", "US"), "err")  # 200 但不是 Gemini
+        self.assertEqual(G.decide(200, page, "RU"), "bad")                   # 真页面 + 国家不对
+        self.assertEqual(G.decide(200, page, None), "ok")                    # 真页面 + 判不出国家
+        self.assertEqual(G.decide(200, page, "NL"), "ok")
+        self.assertEqual(G.decide(429, b"", "IR"), "bad")                    # 限流 + 国家不对
+        self.assertEqual(G.decide(429, b"", "US"), "ok")                     # 限流 + 国家合格
+        self.assertEqual(G.decide(429, b"", None,
+                                  [("https://x/?location=unsupported", True)]), "bad")
+        # 跳转探针都拿到了页面、也没有「不支持」标记 → 算通过（旧 classify 语义）
+        self.assertEqual(G.decide(429, b"", None, [("https://x/", False)]), "ok")
+        # 探针什么都没拿到 → 证据不足，不当出口
+        self.assertEqual(G.decide(429, b"", None, [(None, False)]), "err")
+
     def test_needs_rebuild(self):
         import tun_supervisor as S
         self.assertTrue(S.gate_needs_rebuild(["a:1", "b:1"], {"a:1": "bad", "b:1": "ok"}))
@@ -269,8 +300,11 @@ class GoogleGate(unittest.TestCase):
         try:
             G.STORE = path
             G.save({"1.2.3.4:443": "ok", "5.6.7.8:443": "bad"})
-            G.save({"1.2.3.4:443": "err"})          # err 不覆盖已有结论
-            self.assertEqual(G.load(), {"1.2.3.4:443": "ok", "5.6.7.8:443": "bad"})
+            # 2026-12-01：err 现在也会落盘。闸门同时测「能不能把 Gemini 页面送回来」，
+            # 一次刚测出的 err 是最新的能力证据；保留旧的 ok 会让 AI 组继续收进
+            # 一颗送不回页面的节点（正是那次「Gemini 一直转圈」的成因）。
+            G.save({"1.2.3.4:443": "err"})
+            self.assertEqual(G.load(), {"1.2.3.4:443": "err", "5.6.7.8:443": "bad"})
             self.assertEqual(G.load(now=time.time() + 7 * 3600), {})
         finally:
             G.STORE = old

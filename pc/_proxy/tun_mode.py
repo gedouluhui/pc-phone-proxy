@@ -27,6 +27,7 @@ import app_paths as A
 import config_transaction
 import control_secret
 import site_routing
+import singbox_compat
 import process_identity as I
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -57,7 +58,9 @@ GOOGLE_DNS = ["google.com", "googleapis.com", "gstatic.com", "googleusercontent.
               # 这些域名和 Google 一样被污染（会解析成 Facebook 或 103.252.x 的地址），
               # 必须走 DoH；不在名单里的域名则退回系统解析 —— 见下面 final 的取舍。
               "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com",
-              "anthropic.com", "claude.ai", "huggingface.co", "hf.co",
+              # claude.com 是 2025 年后的新主域（原来只有 claude.ai）；漏掉它会退回系统
+              # 解析，拿到被污染的地址，表现是「浏览器能开 claude.ai、claude.com 打不开」。
+              "anthropic.com", "claude.ai", "claude.com", "huggingface.co", "hf.co",
               "x.ai", "grok.com", "x.com", "twitter.com", "t.co", "twimg.com",
               "perplexity.ai", "antigravity.google"]
 PID = A.data("tun.pid")
@@ -87,6 +90,10 @@ GOOGLE_FAMILY = ["google.com", "googleapis.com", "gstatic.com", "googleuserconte
                  "doubleclick.net", "recaptcha.net", "googleadservices.com",
                  "gemini.google", "notebook.google", "labs.google", "antigravity.google"]
 GEOIP_SRS = os.path.join(HERE, "rulesets", "geoip-cn.srs")
+# 「我的出口 IP 是多少」这类回显服务。必须显式走代理，否则它们可能因为 anycast
+# 被 geoip-cn 判成国内而直连，体检拿到的就是本机 IP —— 这正是 2026-12-01 之前
+# 「体检全绿但代理其实没生效」的成因。doctor.EXIT_PROBES 用的是同一批域名。
+EXIT_PROBE_DOMAINS = ["ipify.org", "ifconfig.me", "ip.sb", "ippure.com"]
 CREATE_NO_WINDOW = 0x08000000
 
 
@@ -201,13 +208,86 @@ def elevate(args, wait=90):
 
 
 # ------------------------------------------------------------------ config
+# 站点专用 selector 的兜底出口组。默认值交给「组」而不是某一颗节点，是因为
+# 2026-12-01 的实测状态：chatgpt/claude/gemini/aistudio 四个站点全被钉在
+# maint-000000 上，那颗节点对 claude.ai 与 grok.com 是 TLS 握手就断
+# （site-health.json: failures=100/101，verdict=failed），而替换逻辑因为找不到
+# 别的「合格」候选，failover 返回 None，站点就永远卡在坏节点上 —— 用户看到的
+# 就是「CLAUDE 没网」。组是自愈的（urltest 会在成员里挑活的），钉死单节点不是。
+SITE_FALLBACK = {
+    "site-gemini-aistudio": "grp-google",
+    "site-chatgpt-codex": "grp-any",
+    "site-claude": "grp-any",
+    "site-grok": "grp-any",
+    "site-x": "grp-any",
+}
+# 浏览器真实验证过的出口有效期。与 route_controller 的
+# limits.browser_verified_ttl_seconds 保持一致（6 小时），免费节点换手快，
+# 两天前的「能用」比没有结论更误导。
+BROWSER_VERIFIED_TTL = 6 * 3600
+
+
+def browser_verified_tags(now=None):
+    """route-state.json 里浏览器实测通过、且没过期的节点 tag 集合。"""
+    now = time.time() if now is None else now
+    try:
+        with io.open(A.data("route-state.json"), encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        return set()
+    raw = data.get("browser_verified") or {}
+    if not isinstance(raw, dict):
+        return set()
+    out = set()
+    for tag, at in raw.items():
+        try:
+            if 0 < now - float(at) <= BROWSER_VERIFIED_TTL:
+                out.add(str(tag))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def site_selectors(node_tags, defaults, verified=None, have_google_group=True):
+    """站点 selector：默认走「组」，只有浏览器验证过的节点才配当默认值。
+
+    为什么不让 `preferred` 直接当默认：`preferred` 是 failover 写下来的历史选择，
+    没有证据表明它现在还能用；而 selector 的 default 一旦指向死节点，Clash API
+    又切不走（候选全不合格时 failover 返回 None），站点就永久断网。
+    """
+    verified = browser_verified_tags() if verified is None else set(verified)
+    groups = site_routing.selector_outbounds(node_tags, defaults)
+    for sel in groups:
+        tag = sel.get("tag")
+        fallback = SITE_FALLBACK.get(tag, "grp-any")
+        if not have_google_group and fallback == "grp-google":
+            fallback = "grp-any"
+        members = [t for t in (sel.get("outbounds") or []) if isinstance(t, str)]
+        if fallback and fallback not in members:
+            members = [fallback] + members
+        preferred = sel.get("default")
+        # 只有「验证过」的节点才有资格压过兜底组；否则默认交给组自愈。
+        if not (preferred in verified and preferred in members):
+            preferred = fallback if fallback in members else (
+                members[0] if members else preferred)
+        sel["outbounds"] = members
+        sel["default"] = preferred
+    return groups
+
+
 def build_config():
     try:
         with io.open(PINNED, encoding="utf-8") as f:
             base = json.load(f)
     except Exception as e:
         raise SystemExit("读不到 singbox_pinned.json: %r（先跑一次启动代理）" % (e,))
-    outbounds = base.get("outbounds") or []
+    # 2026-12-01 事故：订阅里一颗 vless 节点带 flow=xtls-rprx-vision-udp443（Xray 专有，
+    # sing-box 不认），整份配置在 check 阶段直接 FATAL，用户看到的是「TUN 再也开不起来」。
+    # 一颗坏节点没有资格否掉整条隧道：先逐颗规范化，不合格的直接丢，而不是让 check 失败。
+    outbounds, compat_notes = singbox_compat.normalize_outbounds(base.get("outbounds") or [])
+    if compat_notes:
+        print("[compat] " + "; ".join(compat_notes[:10]))
+        log("[compat] 规范化出站 %d 项: %s" % (len(compat_notes), "; ".join(compat_notes[:10])))
     tags = {o.get("tag") for o in outbounds}
     for need in ("grp-general", "grp-any", "direct"):
         if need not in tags:
@@ -274,14 +354,19 @@ def build_config():
     except Exception:
         _gate = {}
     _gate_ok = [o for o in google_ranked if _gate.get(google_gate.node_key(o)) == "ok"] if _gate else []
-    _gate_not_bad = [o for o in google_ranked if _gate.get(google_gate.node_key(o)) != "bad"] if _gate else google_ranked
+    # 2026-12-01：闸门现在把「Gemini 页面根本拿不到」判成 err（以前会误判成 ok）。
+    # err 和 bad 都不该进 AI 组 —— 一个连页面都送不回来的出口，放进去只会让
+    # urltest 探到 robots.txt 的 200 就选中它，用户端表现就是「Gemini 一直转圈」。
+    _gate_clean = ([o for o in google_ranked
+                    if _gate.get(google_gate.node_key(o)) not in ("bad", "err")]
+                   if _gate else list(google_ranked))
     if len(_gate_ok) >= 3:
         google_ranked = _gate_ok
     elif _gate_ok:
-        # 只有一两个 ok 时别把组缩成单点：ok 的排前面，后面补上没测出结论的（排除 bad）
-        google_ranked = _gate_ok + [o for o in _gate_not_bad if o not in _gate_ok]
-    elif _gate_not_bad:
-        google_ranked = _gate_not_bad
+        # 只有一两个 ok 时别把组缩成单点：ok 的排前面，后面补上没测出结论的（排除 bad/err）
+        google_ranked = _gate_ok + [o for o in _gate_clean if o not in _gate_ok]
+    elif _gate_clean:
+        google_ranked = _gate_clean
     GATE_SUMMARY["ok"] = len(_gate_ok)
     GATE_SUMMARY["members"] = len(google_ranked)
 
@@ -435,7 +520,8 @@ def build_config():
             # system 走内核 TCP，吞吐接近直连；回滚只需改回 gvisor。
             "stack": "system",
         }],
-        "outbounds": outbounds + site_routing.selector_outbounds(site_node_tags, route_defaults),
+        "outbounds": outbounds + site_selectors(site_node_tags, route_defaults,
+                                                have_google_group=bool(gmembers)),
         "route": {
             "auto_detect_interface": True,
             # sing-box 1.14 起必须显式给出域名解析器；节点服务器多数是 IP，
@@ -459,6 +545,8 @@ def build_config():
                 # 显式拦下来走代理（steamcontent 等下载 CDN 已在 DIRECT 里，
                 # 命中上一条，不受影响）。
                 {"domain_suffix": pacroute.STEAM, "outbound": "grp-any"},
+                # 出口回显服务必须有确定的出口，否则体检测到的是本机 IP。
+                {"domain_suffix": EXIT_PROBE_DOMAINS, "outbound": "grp-any"},
                 {"domain_suffix": pacroute.DOMESTIC, "outbound": "direct"},
                 {"domain_suffix": pacroute.SENSITIVE, "outbound": "direct"},
                 {"ip_is_private": True, "outbound": "direct"},
@@ -479,6 +567,12 @@ def build_config():
                 {"domain_suffix": pacroute.DIRECT, "outbound": "direct"},
                 {"domain_suffix": pacroute.STEAM_DIRECT, "outbound": "direct"},
                 # AI 站必须走合格出口；其余默认走合并组
+                # 站点专用 selector 必须排在 Google 家族 / Amazon / GENERAL 之前：
+                # 以前这三条写在前面，`gemini.google.com` 先命中 GOOGLE_APP 去了 grp-google，
+                # site-gemini-aistudio 这条规则从来没有生效过 —— 维护线程把出口「切换」
+                # 到某颗节点、日志也写着已切，但真实流量根本不看那个 selector。
+                # 顺序：先让「按站点钉出口」赢，再让「按家族兜底」。
+                *site_routing.domain_rules(),
                 {"domain_suffix": pacroute.GOOGLE_APP,
                  "outbound": "grp-google" if gmembers else "grp-general"},
                 # Google 全家与 AI 子站同一个出口（见 GOOGLE_FAMILY 注释）
@@ -486,9 +580,6 @@ def build_config():
                  "outbound": "grp-google" if gmembers else "grp-any"},
                 # Amazon 系下载走同源探针的 Amazon 组；没有成员时退回合并组。
                 {"domain_suffix": AMAZON_DL, "outbound": am_out},
-                # Required sites use dedicated selectors; these rules must precede
-                # generic AI/GENERAL and geoip-cn fallback decisions.
-                *site_routing.domain_rules(),
                 {"domain_suffix": pacroute.GENERAL, "outbound": "grp-general"},
                 # 目标 IP 在中国境内 -> 直连。放在最后，前面显式规则优先。
                 *([{"rule_set": "geoip-cn", "outbound": "direct"}]
@@ -496,6 +587,12 @@ def build_config():
             ],
         },
     }
+    # 最后再整体过一遍：分组里被丢掉的节点会留下悬空 tag（sing-box 报
+    # "outbound not found"，一样起不来），这一步负责把引用一起清掉。
+    cfg, final_notes = singbox_compat.normalize_config(cfg)
+    if final_notes:
+        print("[compat] " + "; ".join(final_notes[:10]))
+        log("[compat] 配置收尾规范化: %s" % "; ".join(final_notes[:10]))
     return cfg
 
 
@@ -647,6 +744,70 @@ def adapter_present():
         return False
 
 
+def _drop_outbound(cfg, index):
+    """按 check 报错的下标删掉一颗出站，并清掉所有对它的引用（纯函数式修改副本）。
+
+    这是最后一道保险：兼容层负责「已知的不兼容」，但订阅源随时可能塞进新的
+    非法字段组合。只要 sing-box 能告诉我们是哪一颗，就没有任何理由让整条隧道
+    因为它起不来 —— 丢掉那一颗，其余的照常上网。
+    """
+    outbounds = cfg.get("outbounds") or []
+    if not (0 <= index < len(outbounds)):
+        return None
+    dropped = dict(outbounds[index])
+    tag = dropped.get("tag")
+    outbounds = outbounds[:index] + outbounds[index + 1:]
+    for ob in outbounds:
+        members = ob.get("outbounds")
+        if isinstance(members, list) and tag in members:
+            kept = [m for m in members if m != tag]
+            ob["outbounds"] = kept or ["direct"]
+            if ob.get("default") == tag:
+                ob["default"] = ob["outbounds"][0]
+    route = cfg.get("route") or {}
+    if route.get("final") == tag:
+        route["final"] = "direct"
+    for rule in route.get("rules") or []:
+        if isinstance(rule, dict) and rule.get("outbound") == tag:
+            rule["outbound"] = "direct"
+    for server in (cfg.get("dns") or {}).get("servers") or []:
+        if isinstance(server, dict) and server.get("detour") == tag:
+            server.pop("detour", None)
+    cfg["outbounds"] = outbounds
+    return tag
+
+
+def repair_config(cfg, err, rounds=4):
+    """反复删掉 check 报错指向的出站，直到配置能过 check 或没有可删的。
+
+    返回 (cfg, dropped_tags, last_output)。
+    """
+    dropped = []
+    out = err
+    for _ in range(max(1, rounds)):
+        match = re.search(r"initialize outbound\[(\d+)\]", out or "")
+        if not match:
+            break
+        tag = _drop_outbound(cfg, int(match.group(1)))
+        if tag is None:
+            break
+        dropped.append(str(tag))
+        path = CFG + ".repair"
+        try:
+            with io.open(path, "w", encoding="utf-8", newline="\n") as stream:
+                json.dump(cfg, stream, ensure_ascii=False, indent=1)
+            rc, text = check_config(path)
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        out = text
+        if rc == 0:
+            return cfg, dropped, ""
+    return cfg, dropped, out
+
+
 def start_admin():
     """Start TUN through a staged, verified transaction.
 
@@ -676,8 +837,17 @@ def start_admin():
             except OSError:
                 pass
         if rc0 != 0:
-            log("新配置没通过 sing-box check，保留当前隧道不动: " + out0[:300])
-            return 1, "新配置没通过 sing-box check（当前网络未改动）: " + out0[:300]
+            # 已知不兼容字段已经被兼容层修掉；走到这里说明出现了新的、兼容层还不认识的
+            # 非法组合。按 sing-box 给的下标丢掉那一颗再试，宁可少一颗节点，也不能让
+            # 用户看到「TUN 开了但上不了网」或者干脆开不起来。
+            repaired, dropped, left = repair_config(cfg, out0)
+            if dropped and not left:
+                log("配置预检失败，已剔除不合格出口后通过: " + ", ".join(dropped))
+                cfg = repaired
+                rc0 = 0
+            else:
+                log("新配置没通过 sing-box check，保留当前隧道不动: " + out0[:300])
+                return 1, "新配置没通过 sing-box check（当前网络未改动）: " + out0[:300]
     except SystemExit as exc:
         return 1, "生成配置失败（当前网络未改动）: %s" % exc
     except Exception as exc:

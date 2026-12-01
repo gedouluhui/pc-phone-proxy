@@ -5,6 +5,7 @@ import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.Intent;
+import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
 import android.net.Network;
 import android.net.NetworkCapabilities;
@@ -77,6 +78,8 @@ public class ProxyVpnService extends VpnService {
 
     private static final String TAG = "PhoneProxy";
     private static final String CHANNEL = "vpn";
+    /** 前台通知 ID（原来直接写死的 1）。 */
+    private static final int FG_NOTIFICATION_ID = 1;
 
     /** 启动时至少要有这么多新鲜可用节点才跳过实测；实测时找到这么多就先连上。 */
     private static final int START_ENOUGH = 6;
@@ -140,18 +143,34 @@ public class ProxyVpnService extends VpnService {
             return START_NOT_STICKY;
         }
         if (ACTION_MEASURE.equals(action)) {
-            if (state != STATE_RUNNING) startForegroundCompat();
+            if (state != STATE_RUNNING && !startForegroundCompat()) {
+                // 界面是用 startForegroundService() 拉起本服务的：系统要求 5~10 秒内必须进前台，
+                // 否则判为「未调用 startForeground」并杀掉进程。这里既然进不去前台，
+                // 就主动收摊并把原因写清楚，绝不留下会让系统杀进程的窗口。
+                setState(STATE_IDLE, "系统拒绝了前台服务权限，请检查应用的通知/后台运行权限");
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             kickMeasureAll(state != STATE_RUNNING);
             return START_NOT_STICKY;
         }
         if (ACTION_GATE.equals(action)) {
             // 测节点不需要 VPN 在跑：measureOutboundDelay 自己起临时实例。
-            if (state != STATE_RUNNING) startForegroundCompat();
+            if (state != STATE_RUNNING && !startForegroundCompat()) {
+                setState(STATE_IDLE, "系统拒绝了前台服务权限，请检查应用的通知/后台运行权限");
+                stopSelf();
+                return START_NOT_STICKY;
+            }
             kickGate(state != STATE_RUNNING);
             return START_NOT_STICKY;
         }
 
-        startForegroundCompat();
+        // 真正建 VPN 必须能常驻前台：进不去就直接报错退出，不要在半配置状态里继续。
+        if (!startForegroundCompat()) {
+            setState(STATE_IDLE, "无法启动前台服务：系统拒绝了权限，请检查应用的通知/后台运行权限");
+            stopSelf();
+            return START_NOT_STICKY;
+        }
         String node = intent != null ? intent.getStringExtra(EXTRA_NODE) : "auto";
         final String sel = node == null || node.isEmpty() ? "auto" : node;
         final boolean force = intent != null && intent.getBooleanExtra(EXTRA_FORCE, false);
@@ -919,26 +938,84 @@ public class ProxyVpnService extends VpnService {
         }
     }
 
-    private void startForegroundCompat() {
-        NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
-        if (Build.VERSION.SDK_INT >= 26) {
-            NotificationChannel ch = new NotificationChannel(CHANNEL, "代理状态",
-                    NotificationManager.IMPORTANCE_LOW);
-            nm.createNotificationChannel(ch);
+    /**
+     * 进入前台并挂上常驻通知。返回 true 表示确实进去了。
+     *
+     * <p>以前这里直接 startForeground()，权限/机型异常会让异常冒到主线程，
+     * 系统随即以「Service 启动失败」杀掉整个进程（Android 16 上缺
+     * FOREGROUND_SERVICE_SPECIAL_USE 就是必崩）。现在所有失败都就地收口：
+     * 写日志、返回 false，由调用方决定降级方式。
+     *
+     * <p>API 34+ 优先用带 serviceType 的三参重载，避免 specialUse 服务抛
+     * MissingForegroundServiceTypeException（它是 RuntimeException 子类，
+     * 且 API<34 没有这个类，所以只捕 RuntimeException、不 import 它）。
+     */
+    private boolean startForegroundCompat() {
+        Notification n;
+        try {
+            NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+            if (Build.VERSION.SDK_INT >= 26) {
+                NotificationChannel ch = new NotificationChannel(CHANNEL, "代理状态",
+                        NotificationManager.IMPORTANCE_LOW);
+                nm.createNotificationChannel(ch);
+            }
+            Intent pi = new Intent(this, MainActivity.class);
+            PendingIntent flags = PendingIntent.getActivity(this, 0, pi,
+                    PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+            Notification.Builder b = Build.VERSION.SDK_INT >= 26
+                    ? new Notification.Builder(this, CHANNEL)
+                    : new Notification.Builder(this);
+            n = b.setContentTitle("手机代理运行中")
+                    .setContentText("国内外自动分流 · 点击打开")
+                    .setSmallIcon(android.R.drawable.ic_dialog_info)
+                    .setContentIntent(flags)
+                    .setOngoing(true)
+                    .build();
+        } catch (Throwable e) {
+            // 部分 ROM 上 createNotificationChannel / build 会抛 SecurityException，
+            // 这里失败不该影响 VPN 本身，但要如实告诉用户没有常驻通知。
+            Log.w(TAG, "build foreground notification failed", e);
+            log("无法创建前台服务通知（" + brief(e) + "）");
+            return false;
         }
-        Intent pi = new Intent(this, MainActivity.class);
-        PendingIntent flags = PendingIntent.getActivity(this, 0, pi,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
-        Notification.Builder b = Build.VERSION.SDK_INT >= 26
-                ? new Notification.Builder(this, CHANNEL)
-                : new Notification.Builder(this);
-        Notification n = b.setContentTitle("手机代理运行中")
-                .setContentText("国内外自动分流 · 点击打开")
-                .setSmallIcon(android.R.drawable.ic_dialog_info)
-                .setContentIntent(flags)
-                .setOngoing(true)
-                .build();
-        startForeground(1, n);
+        if (Build.VERSION.SDK_INT >= 34) {
+            try {
+                startForeground(FG_NOTIFICATION_ID, n,
+                        ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                return true;
+            } catch (RuntimeException typed) {
+                // 不带类型会在 API 34+ 抛 MissingForegroundServiceTypeException，
+                // 带类型又缺权限则抛 SecurityException：两种都退到两参版本再试一次。
+                Log.w(TAG, "startForeground(typed) failed", typed);
+                log("前台服务（specialUse 类型）启动被拒绝：" + brief(typed) + "，改用兼容模式重试");
+            }
+        }
+        try {
+            startForeground(FG_NOTIFICATION_ID, n);
+            return true;
+        } catch (SecurityException denied) {
+            // 典型：没申请 FOREGROUND_SERVICE_SPECIAL_USE / 用户限制了后台运行。
+            log("系统拒绝了前台服务权限（" + brief(denied) + "）：请在应用设置里允许通知与后台运行后重试");
+            return false;
+        } catch (IllegalArgumentException badNotification) {
+            log("前台服务通知参数非法（" + brief(badNotification) + "）");
+            return false;
+        } catch (RuntimeException other) {
+            log("前台服务启动失败（" + brief(other) + "）");
+            return false;
+        }
+    }
+
+    /** 异常摘要：只留类名，避免把系统异常里的包名/路径写进用户可见日志。 */
+    private static String brief(Throwable e) {
+        if (e == null) return "未知错误";
+        String name = e.getClass().getSimpleName();
+        if (name == null || name.isEmpty()) name = "异常";
+        String msg = e.getMessage();
+        if (msg == null || msg.isEmpty()) return name;
+        msg = msg.trim();
+        if (msg.length() > 120) msg = msg.substring(0, 120) + "…";
+        return name + ": " + msg;
     }
 
     private void setState(int s, String detail) {

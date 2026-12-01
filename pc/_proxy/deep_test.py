@@ -26,6 +26,7 @@ import control_secret
 import process_identity as I
 import bench
 import nodes as N
+import singbox_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "bin", "sing-box.exe")
@@ -58,15 +59,16 @@ def save_pids(pids):
 
 
 def sanitize(n):
-    """Drop fields sing-box 1.14 rejects, so one bad URI cannot kill the batch."""
-    ob = n["outbound"]
-    if ob.get("type") == "vless" and ob.get("flow") not in (None, "", "xtls-rprx-vision"):
-        ob.pop("flow", None)
-    tls = ob.get("tls") or {}
-    if tls.get("reality") and not tls["reality"].get("public_key"):
-        ob.pop("tls", None)
-    if ob.get("type") == "trojan" and not ob.get("password"):
+    """Drop fields sing-box 1.14 rejects, so one bad URI cannot kill the batch.
+
+    具体规则全部收在 singbox_compat 里（以前这里手写了一份 flow 判断，和解析层、
+    TUN 生成层各写一遍，漏一处就是整份配置 check 失败）。返回 False 表示这条节点
+    怎么修都过不了 check，调用方直接丢掉。
+    """
+    fixed, _ = singbox_compat.normalize_outbound(n.get("outbound"))
+    if fixed is None:
         return False
+    n["outbound"] = fixed
     return True
 
 

@@ -32,6 +32,7 @@ import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
 import app_paths as A
+from singbox_compat import normalize_outbound
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "bin", "sing-box.exe")
@@ -51,6 +52,23 @@ YT_URL = "https://www.youtube.com/?hl=en"
 GL_RE = re.compile(rb'"GL"\s*:\s*"([A-Z]{2})"')
 # Gemini / AI Studio 不开放的地区（Google 官方可用地区列表之外、且免费节点常见的）
 UNSUPPORTED = {"CN", "HK", "MO", "IR", "KP", "SY", "CU", "RU", "BY"}
+
+# 2026-12-01 实测（10 颗 g* 节点逐颗起 sing-box 直连）：Gate 把 g1 / g5 判成 ok，
+# 但 https://gemini.google.com/app 在这两颗上是 TLS 握手直接断开（SSL EOF）或超时。
+# 原因是 GL 只回答「Google 认为这个出口在哪个国家」，不回答「这个出口能不能真的把
+# Gemini 页面送回来」——两台机器可以同属 US，一台被 Google 边缘拒绝、一台正常。
+# 用户看到的「Gemini 进不去」正是群里挑中了这种「地区合格但链路不通」的节点。
+# 所以：页面可达性是硬门槛，GL 只是地区判据，两者都要过才算 ok。
+REACH_URL = "https://gemini.google.com/app"
+# 拿到 200 但内容不是 Gemini（运营商拦截页、CF 阻断页、错误页）也算不通。
+REACH_MARKERS = (b"gemini",)
+REGION_MARKERS = (b"isn't currently supported in your country",
+                  b"is not currently supported in your country",
+                  b"not available in your country", b"unavailable in your country",
+                  b"not available in your region", b"unavailable in your region",
+                  b"available-regions", b"location=unsupported", b"unsupported_country")
+# 结论口径版本：判据变过就必须让旧结论失效，否则 6 小时内还在用「只看 GL」的错判。
+VERDICT_METHOD = 2
 
 
 def node_key(ob):
@@ -119,6 +137,24 @@ def _fetch_gl(port, timeout):
         return None
 
 
+def _fetch_page(url, port, timeout, limit=400000):
+    """经代理取一个页面，返回 (status, body)。任何异常返回 (0, b"")。"""
+    op = urllib.request.build_opener(urllib.request.ProxyHandler(
+        {"http": "http://127.0.0.1:%d" % port, "https": "http://127.0.0.1:%d" % port}))
+    req = urllib.request.Request(url, headers={"User-Agent": UA,
+                                               "Accept-Language": "en-US,en;q=0.9"})
+    try:
+        with op.open(req, timeout=timeout) as r:
+            return r.status, r.read(limit)
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, e.read(limit)
+        except Exception:
+            return e.code, b""
+    except Exception:
+        return 0, b""
+
+
 def _fetch_final(url, port, timeout):
     op = urllib.request.build_opener(urllib.request.ProxyHandler(
         {"http": "http://127.0.0.1:%d" % port, "https": "http://127.0.0.1:%d" % port}))
@@ -135,11 +171,49 @@ def _fetch_final(url, port, timeout):
         return None
 
 
+def decide(status, body, gl, probes=()):
+    """纯函数：把一次探测的原始结果翻成 ok / bad / err。
+
+    这是整个地区闸门唯一的判据来源，抽成纯函数是因为这里的每一条取舍都被实测
+    打过脸（见 REACH_URL 上方记录），必须能被单测钉住：
+
+    | status | 页面 | GL  | 结论 | 理由 |
+    |---|---|---|---|---|
+    | 0 | - | - | err | 传输层就断了（SSL EOF/超时），出口送不回 Gemini |
+    | 200 | 地区封锁文案 | - | bad | 页面自己说不支持 |
+    | 200 | 无 gemini 标记 | - | err | 200 但拿到的不是 Gemini（拦截页/门户） |
+    | 200 | 有 gemini | bad | bad | 能拿到页面，但 Google 认为出口在封锁地区 |
+    | 200 | 有 gemini | 非 bad | ok | 页面证据充分 |
+    | 429/403 | - | bad | bad | 被限流但国家不对 |
+    | 429/403 | - | ok | ok | 请求到了 Google，只是风控限流 |
+    | 429/403 | - | 判不出 | 看 probes | 证据不足才退回跳转探针 |
+    """
+    body = body or b""
+    low = body.lower()
+    if status == 0:
+        return "err"
+    if any(marker in low for marker in REGION_MARKERS):
+        return "bad"
+    page_ok = status == 200 and any(marker in low for marker in REACH_MARKERS)
+    if status == 200 and not page_ok:
+        return "err"
+    cv = country_verdict(gl)
+    if cv == "bad":
+        return "bad"
+    if page_ok or cv == "ok":
+        return "ok"
+    return classify(list(probes))
+
+
 def check_outbound(ob, timeout=12.0):
     """单个出站 -> ok / bad / err。不抛异常。"""
     if not os.path.isfile(BIN):
         return "err"
-    ob = dict(ob)
+    # 单节点配置里同样不能出现 sing-box 不认的字段：一个 xtls-rprx-vision-udp443
+    # 就让这个进程起不来，闸门把「起不来」误判成节点不通，好节点会被整批判 bad。
+    ob, _ = normalize_outbound(ob)
+    if ob is None:
+        return "err"
     ob["tag"] = "node"
     port = _free_port()
     path = A.data("logs", "gate_%d.json" % port)
@@ -157,17 +231,22 @@ def check_outbound(ob, timeout=12.0):
                                 creationflags=0x08000000)
         if not _wait_port(port, proc):
             return "err"
-        cv = country_verdict(_fetch_gl(port, timeout))
-        if cv:
-            return cv
-        results = []
-        for url, marks in PROBES:
-            final = _fetch_final(url, port, timeout)
-            hit = bool(final) and any(m in final.lower() for m in marks)
-            results.append((final, hit))
-            if hit:
-                break
-        return classify(results)
+        # 第一步：这个出口能不能把请求送到 Gemini。
+        # 判据要区分「传输层断了」和「HTTP 层被限流」：
+        #   * SSL EOF / 握手超时 / 连接重置 -> status=0，出口真的送不回来，判 err；
+        #   * 429 / 403 / 503 -> 请求到了 Google，只是被风控/限流（实测 datacenter IP
+        #     访问 /app 十次有七八次是 429）。这不能当「不通」，否则又是一轮假阴性。
+        status, body = _fetch_page(REACH_URL, port, timeout)
+        # 第二步：Google 的地理库怎么看这个出口（GL）。页面通了但国家不对，
+        # 换一台机器还是会看到「不支持你所在的地区」。判据顺序见 decide() 的表格。
+        gl = _fetch_gl(port, timeout) if status else None
+        probes = []
+        if status and status != 200 or (status == 200 and not gl):
+            # 只有「页面证据不足」时才去问那两个跳转探针，别白烧请求。
+            for url, marks in PROBES:
+                final = _fetch_final(url, port, timeout)
+                probes.append((final, bool(final) and any(m in final.lower() for m in marks)))
+        return decide(status, body, gl, probes)
     except Exception:
         return "err"
     finally:
@@ -184,7 +263,11 @@ def check_outbound(ob, timeout=12.0):
 
 
 def load(now=None):
-    """{key: verdict}，只返回 FRESH 内的结论。"""
+    """{key: verdict}，只返回 FRESH 内、且判据版本一致的结论。
+
+    判据版本不一致的旧结论必须当场作废：2026-12-01 之前只看 YouTube GL，
+    把「地区合格但 Gemini 页面根本打不开」的节点判成了 ok，正是那次故障的源头。
+    """
     now = now or time.time()
     try:
         with io.open(STORE, encoding="utf-8") as f:
@@ -192,7 +275,8 @@ def load(now=None):
     except Exception:
         return {}
     return {k: v.get("verdict") for k, v in raw.items()
-            if isinstance(v, dict) and now - float(v.get("at") or 0) <= FRESH}
+            if isinstance(v, dict) and v.get("m") == VERDICT_METHOD
+            and now - float(v.get("at") or 0) <= FRESH}
 
 
 def save(verdicts, now=None):
@@ -203,8 +287,13 @@ def save(verdicts, now=None):
     except Exception:
         raw = {}
     for k, v in verdicts.items():
-        if v in ("ok", "bad"):           # err 不覆盖已有结论：节点一时不通不代表地区变了
-            raw[k] = {"verdict": v, "at": now}
+        # 2026-12-01：err 也要落盘。旧策略是「err 不覆盖已有结论」，理由是
+        # 「节点一时不通不代表地区变了」—— 那是只看国家时的说法。现在闸门同时
+        # 测「能不能把 Gemini 页面送回来」，一次刚测出的 err 就是最新的能力证据；
+        # 不写就会留下一个 6 小时前的 ok，让 AI 组继续收进一颗送不回页面的节点。
+        # err 的 TTL 与 ok/bad 相同（FRESH=6 小时），下一轮闸门会自动纠正。
+        if v in ("ok", "bad", "err"):
+            raw[k] = {"verdict": v, "at": now, "m": VERDICT_METHOD}
     # 只留最近 3 天，避免无限增长
     raw = {k: v for k, v in raw.items() if now - float(v.get("at") or 0) <= 3 * 86400}
     tmp = STORE + ".tmp"

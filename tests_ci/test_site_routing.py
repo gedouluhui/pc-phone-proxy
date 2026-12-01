@@ -49,5 +49,55 @@ class SiteRoutingTests(unittest.TestCase):
         self.assertEqual(len(flattened), len(set(flattened)))
 
 
+class SiteSelectorDefaults(unittest.TestCase):
+    """selector 默认值只信「浏览器实测验证过」，其余交给组自愈。
+
+    2026-12-01 事故：`preferred` 里写着的 maint-000000 对 claude/grok 是 TLS 握手
+    就断，站点被钉死在它上面，`failures` 涨到 100 都不换 —— 用户侧就是「Claude 没网」。
+    """
+
+    def setUp(self):
+        import tun_mode
+        self.T = tun_mode
+
+    def test_group_is_the_default_without_verification(self):
+        groups = self.T.site_selectors(["g0", "g1"], {"claude": "g1"}, verified=set())
+        claude = next(item for item in groups if item["tag"] == "site-claude")
+        self.assertEqual(claude["default"], "grp-any")
+        self.assertEqual(claude["outbounds"][0], "grp-any")
+        self.assertIn("g1", claude["outbounds"])
+
+    def test_verified_node_wins_over_group(self):
+        groups = self.T.site_selectors(["g0", "g1"], {"claude": "g1"}, verified={"g1"})
+        claude = next(item for item in groups if item["tag"] == "site-claude")
+        self.assertEqual(claude["default"], "g1")
+
+    def test_google_site_falls_back_to_google_group(self):
+        groups = self.T.site_selectors(["g0"], {}, verified=set())
+        gemini = next(item for item in groups if item["tag"] == "site-gemini-aistudio")
+        self.assertEqual(gemini["default"], "grp-google")
+
+    def test_no_google_group_falls_back_to_any(self):
+        groups = self.T.site_selectors(["g0"], {}, verified=set(), have_google_group=False)
+        gemini = next(item for item in groups if item["tag"] == "site-gemini-aistudio")
+        self.assertEqual(gemini["default"], "grp-any")
+
+    def test_stale_verification_expires(self):
+        import json
+        import tempfile
+        import time
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "route-state.json"
+            path.write_text(json.dumps({"browser_verified": {
+                "g1": time.time() - 7 * 3600, "g2": time.time() - 60}}), encoding="utf-8")
+            old = self.T.A.data
+            try:
+                self.T.A.data = lambda *parts: str(path) if parts == ("route-state.json",) \
+                    else old(*parts)
+                self.assertEqual(self.T.browser_verified_tags(), {"g2"})
+            finally:
+                self.T.A.data = old
+
+
 if __name__ == "__main__":
     unittest.main()

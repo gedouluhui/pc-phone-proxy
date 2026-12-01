@@ -23,11 +23,8 @@ public final class SecureEnvelope {
             throw new IllegalArgumentException("invalid encryption input");
         }
         checkAad(associatedData);
-        byte[] iv = new byte[IV_LENGTH];
-        java.security.SecureRandom random = new java.security.SecureRandom();
-        random.nextBytes(iv);
         Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
-        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+        byte[] iv = initForEncrypt(cipher, key);
         cipher.updateAAD(associatedData);
         byte[] sealed = cipher.doFinal(plaintext);
         byte[] envelope = new byte[1 + IV_LENGTH + sealed.length];
@@ -35,6 +32,29 @@ public final class SecureEnvelope {
         System.arraycopy(iv, 0, envelope, 1, IV_LENGTH);
         System.arraycopy(sealed, 0, envelope, 1 + IV_LENGTH, sealed.length);
         return envelope;
+    }
+
+    /**
+     * 初始化加密并返回本次使用的 IV。
+     *
+     * <p>Android Keystore 的 AES/GCM 密钥默认 {@code setRandomizedEncryptionRequired(true)}：
+     * 加密时 nonce 必须由 Keystore 生成，调用方自己传 GCMParameterSpec 会被 keystore2
+     * 拒绝（API 36 实机日志：{@code Error::Km(CALLER_NONCE_PROHIBITED)}，
+     * 表现为 SecureStore.put 恒失败、导入池一条都存不下）。
+     * 所以先让实现自己生成 IV；只有在拿不到 IV 时（软件 SecretKey 的测试环境）才显式传。
+     */
+    private static byte[] initForEncrypt(Cipher cipher, SecretKey key) throws GeneralSecurityException {
+        try {
+            cipher.init(Cipher.ENCRYPT_MODE, key);
+            byte[] generated = cipher.getIV();
+            if (generated != null && generated.length == IV_LENGTH) return generated;
+        } catch (GeneralSecurityException | RuntimeException ignored) {
+            // 落到下面的显式 IV 路径
+        }
+        byte[] iv = new byte[IV_LENGTH];
+        new java.security.SecureRandom().nextBytes(iv);
+        cipher.init(Cipher.ENCRYPT_MODE, key, new GCMParameterSpec(TAG_BITS, iv));
+        return iv;
     }
 
     public static byte[] decrypt(SecretKey key, byte[] envelope, byte[] associatedData)

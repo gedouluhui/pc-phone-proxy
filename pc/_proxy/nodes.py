@@ -21,6 +21,7 @@ import urllib.parse as up
 import app_paths as A
 import control_api
 import control_secret
+import singbox_compat
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "bin", "sing-box.exe")
@@ -309,6 +310,34 @@ def parse_hysteria2(uri):
 def is_udp_outbound(ob):
     """走 UDP 的出站（Hysteria2 / TUIC）：TCP 预筛对它们没有意义。"""
     return (ob or {}).get("type") in ("hysteria2", "hysteria", "tuic")
+
+
+_parse_uri_raw = parse_uri
+
+
+def parse_uri(uri):
+    """对外的解析入口：先按订阅写法解析，再交给兼容层翻成 sing-box 认识的字段。
+
+    订阅里混着 Xray / v2rayN / Clash 的写法（`flow=xtls-rprx-vision-udp443`、
+    `encryption=none`、`mux` …），而 sing-box 的 check 以整份配置为单位失败：一条
+    节点写错，TUN 全局模式就整份起不来（2026-11 实测）。所以在唯一的入口处收敛成
+    「解析即可用」，后面所有生成路径拿到的都是能过 check 的出站。
+
+    tls.insecure 故意留在这里：解析层保留订阅原样，「公开节点一律校验证书」是
+    load_nodes 里的加载策略（sanitize_public_outbound），两者分开才能各自测试。
+    救不回来的节点返回 (None, None)，与解析失败同等对待。
+    """
+    ob, meta = _parse_uri_raw(uri)
+    if ob is None:
+        return None, None
+    try:
+        fixed, _ = singbox_compat.normalize_outbound(ob, strip_insecure=False)
+    except Exception:
+        # 订阅是不可信输入：兼容层出任何意外都只丢这一条，不许冒泡打断整批解析
+        return None, None
+    if fixed is None:
+        return None, None
+    return fixed, meta
 
 
 def build_inbounds():

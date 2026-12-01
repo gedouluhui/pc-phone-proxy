@@ -5,6 +5,7 @@ import re
 from pathlib import Path
 
 from site_health import SITE_SPECS, site_spec
+from singbox_compat import normalize_outbound
 
 
 def load_candidate_outbounds(path):
@@ -23,6 +24,11 @@ def load_candidate_outbounds(path):
         if not isinstance(row, dict):
             continue
         outbound = row.get("outbound")
+        if not isinstance(outbound, dict):
+            continue
+        # 这些候选会直接拼进 TUN 主配置：一条字段写错就整份 check 不过，
+        # 用户当场断网。这里逐个过兼容层，救不了的整条跳过。
+        outbound, _ = normalize_outbound(outbound)
         if not isinstance(outbound, dict):
             continue
         tag = outbound.get("tag")

@@ -31,6 +31,29 @@ Offline builds and CI checks pass; real-device VPN/Keystore/network tests and re
 acceptance remain required. The local Windows installer is unsigned and the APK uses the existing test key;
 production publishing still requires production signing and legal/compliance review.
 
+**v4.0 maintenance fixes (2026-12-01)** — see [`docs/INCIDENT-2026-12-01.md`](docs/INCIDENT-2026-12-01.md).
+
+- **TUN refused to start** after a restart with `unsupported flow: xtls-rprx-vision-udp443`: one Xray-only
+  field in one subscription node invalidated the whole sing-box config (sing-box validates configs as a unit).
+  New `singbox_compat` layer translates/normalises every egress before it reaches the core, and `start_admin`
+  now drops the offending egress by the index sing-box reports instead of failing the tunnel.
+- **Per-site selectors never applied.** `GOOGLE_APP` / `GOOGLE_FAMILY` were matched first, so the `site-*`
+  rules were dead code; selector defaults also trusted an unproven `preferred` history and could pin a site to
+  a dead node forever. Site rules now precede family rules, and defaults fall back to a self-healing group
+  unless the node has passed a **real browser** check.
+- **Region gate lied.** It only read YouTube's `GL` country and never fetched Gemini itself; nodes whose
+  `gemini.google.com` page cannot even complete a TLS handshake were still marked `ok`. The gate now requires
+  a real 200 Gemini page first, then the country check, and stamps verdicts with a method version so stale
+  wrong verdicts expire immediately.
+- **"Doctor" reported all-green while nothing worked**: it probed `ipinfo.io`, which is force-routed direct,
+  and it could not recognise region-block pages (HTTP 200 with normal HTML). Exit probing now uses IP-echo
+  services with an explicit proxy rule, and region/challenge detection is shared with `site_health`.
+- **Android crashed on any button** (`SecurityException: Starting FGS with type specialUse ... requires
+  FOREGROUND_SERVICE_SPECIAL_USE`). Permission added, foreground start made non-throwing with graded
+  degradation.
+- **Android could not persist imported nodes**: Keystore GCM keys forbid caller-supplied nonces
+  (`CALLER_NONCE_PROHIBITED`); `SecureEnvelope` now lets the Keystore generate the IV.
+
 ![Android app](docs/phone-connected.png)
 
 ## What it does

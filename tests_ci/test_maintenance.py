@@ -77,7 +77,13 @@ class MaintenanceTests(unittest.TestCase):
                     return failed
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"site marker", 10.0)
-            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+            # 这里模拟「站点真的坏了」：浏览器复核也判负面，才允许把这一次计入 failures
+            # （claude 是 needs_browser_confirmation 站点，复核结果为未知时不计失败）
+            # 这两条用例要连跑 5 轮，关掉浏览器复核限频，否则第 2 轮起会判「未知」
+            with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
+                    mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner, "_browser_recheck",
+                                      return_value="negative"), \
                     mock.patch.object(runner.route, "current", return_value="verified"), \
                     mock.patch.object(runner.pool, "load_snapshot",
                                       return_value=(candidate,)), \
@@ -105,7 +111,13 @@ class MaintenanceTests(unittest.TestCase):
                     return failed
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"site marker", 10.0)
-            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+            # 这里模拟「站点真的坏了」：浏览器复核也判负面，才允许把这一次计入 failures
+            # （claude 是 needs_browser_confirmation 站点，复核结果为未知时不计失败）
+            # 这两条用例要连跑 5 轮，关掉浏览器复核限频，否则第 2 轮起会判「未知」
+            with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
+                    mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner, "_browser_recheck",
+                                      return_value="negative"), \
                     mock.patch.object(runner.route, "current", return_value="verified"), \
                     mock.patch.object(runner.pool, "load_snapshot",
                                       return_value=(candidate,)), \
@@ -248,7 +260,7 @@ class MaintenanceTests(unittest.TestCase):
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"site marker", 10.0)
             with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
-                    mock.patch.object(runner.route, "current", return_value="g0"), \
+                    mock.patch.object(runner.route, "current", return_value="verified"), \
                     mock.patch.object(runner.route, "switch", return_value=True) as switch, \
                     mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)):
                 result = runner.run_once("live")

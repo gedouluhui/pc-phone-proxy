@@ -44,21 +44,26 @@ class ControlSecretTests(unittest.TestCase):
             self.assertEqual(control_secret._unprotect(raw, control_secret._ENTROPY), secret.encode("ascii"))
 
     def test_acl_removes_inheritance_and_grants_only_current_user(self):
+        # icacls 的输出是系统本地编码（中文 Windows 是 GBK），而 Python 3.13 默认按
+        # UTF-8 解码；解码失败发生在读取线程里，异常被吞掉，stdout 直接变成 None，
+        # 于是这条测试报 `'NoneType' object has no attribute 'splitlines'` ——
+        # 看起来像 ACL 逻辑坏了，其实只是测试没声明编码。这里只关心 ASCII 的
+        # 权限标记与返回码，用 errors="replace" 就够。
+        icacls = dict(capture_output=True, text=True, errors="replace",
+                      creationflags=0x08000000, timeout=15)
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, "control-secret.bin")
             control_secret.get_or_create(path)
-            listing = subprocess.run(
-                ["icacls", path], capture_output=True, text=True,
-                creationflags=0x08000000, timeout=15)
+            listing = subprocess.run(["icacls", path], **icacls)
             self.assertEqual(listing.returncode, 0, listing.stderr)
-            entries = [line.strip() for line in listing.stdout.splitlines()
+            entries = [line.strip() for line in (listing.stdout or "").splitlines()
                        if ":" in line and "(" in line]
             self.assertTrue(entries, listing.stdout)
             for line in entries:
                 self.assertNotIn("(I)", line)
             found = subprocess.run(
                 ["icacls", path, "/findsid", "*" + control_secret._current_sid()],
-                capture_output=True, text=True, creationflags=0x08000000, timeout=15)
+                **icacls)
             self.assertEqual(found.returncode, 0, found.stderr)
 
     def test_current_sid_does_not_depend_on_whoami_path(self):

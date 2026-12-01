@@ -187,7 +187,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             appendLog("开始测速…");
             Intent i = new Intent(this, ProxyVpnService.class)
                     .setAction(ProxyVpnService.ACTION_MEASURE);
-            startService(i);
+            startServiceSafely(i);
         });
         LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -208,7 +208,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             toast("开始验证，约 1-2 分钟");
             Intent i = new Intent(this, ProxyVpnService.class)
                     .setAction(ProxyVpnService.ACTION_GATE);
-            startService(i);
+            startServiceSafely(i);
         });
         LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0,
                 LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -550,7 +550,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
                     toast("导入 " + added + " 个新节点（共 " + total + "），开始实测…");
                     appendLog("导入 " + added + " 个新节点（共 " + total + "）；自己的订阅不做筛除，只实测标注");
                     rebuildSpinner();
-                    startService(new Intent(this, ProxyVpnService.class)
+                    startServiceSafely(new Intent(this, ProxyVpnService.class)
                             .setAction(ProxyVpnService.ACTION_MEASURE));
                     if (ProxyVpnService.state == ProxyVpnService.STATE_RUNNING) {
                         applyStart(pendingNode, true); // 强制重启使新节点生效
@@ -746,7 +746,15 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
         if (ProxyVpnService.state == ProxyVpnService.STATE_RUNNING) {
             Intent i = new Intent(this, ProxyVpnService.class)
                     .setAction(ProxyVpnService.ACTION_STOP);
-            startService(i);
+            // 停止不需要前台服务，用 startService 就够；但服务可能已被系统回收，
+            // 这时 startService 会抛 IllegalStateException，兜住即可。
+            try {
+                startService(i);
+            } catch (Exception e) {
+                appendLog("无法通知服务停止：" + briefError(e));
+                ProxyVpnService.state = ProxyVpnService.STATE_IDLE;
+                refresh(ProxyVpnService.STATE_IDLE, "未连接");
+            }
             return;
         }
         if (ProxyVpnService.state == ProxyVpnService.STATE_CONNECTING) return;
@@ -807,14 +815,50 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
                 .setAction(ProxyVpnService.ACTION_START)
                 .putExtra(ProxyVpnService.EXTRA_NODE, appliedSelection)
                 .putExtra(ProxyVpnService.EXTRA_FORCE, force);
-        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
-        else startService(i);
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+        } catch (Exception e) {
+            // Android 12+ 在应用处于后台时禁止启动前台服务
+            // （ForegroundServiceStartNotAllowedException），以前会直接把进程崩掉。
+            appendLog("无法启动代理服务：" + briefError(e));
+            refresh(ProxyVpnService.STATE_IDLE, "启动失败：" + briefError(e));
+        }
+    }
+
+    /**
+     * 统一的「拉起后台服务」入口：API 26+ 用 startForegroundService，
+     * 并把启动限制（Android 12+ 后台启动前台服务）等异常就地收口成一条日志。
+     * 按钮点了没反应也比整个 App 闪退好。
+     */
+    private void startServiceSafely(Intent i) {
+        try {
+            if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+            else startService(i);
+        } catch (Exception e) {
+            appendLog("无法启动后台服务：" + briefError(e));
+        }
+    }
+
+    /** 异常摘要：类名 + 截断后的 message，避免日志里出现过长或空的内容。 */
+    private static String briefError(Throwable e) {
+        if (e == null) return "未知错误";
+        String name = e.getClass().getSimpleName();
+        if (name == null || name.isEmpty()) name = "异常";
+        String msg = e.getMessage();
+        if (msg == null || msg.trim().isEmpty()) return name;
+        msg = msg.trim();
+        if (msg.length() > 120) msg = msg.substring(0, 120) + "…";
+        return name + ": " + msg;
     }
 
     @Override
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_VPN) {
+            // 授权界面回来时 Activity 可能已经被回收/正在销毁：
+            // 这时再 refresh() 或弹 dialog 会操作已销毁的窗口而崩溃。
+            if (isFinishing()) return;
             if (resultCode == RESULT_OK) applyStart(pendingNode);
             else appendLog("VPN 授权被拒绝，无法启动");
         }

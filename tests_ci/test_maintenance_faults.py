@@ -9,16 +9,18 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "pc" / "_proxy"))
 
 from pool_manager import PoolManager
-from route_controller import RouteController
+from route_controller import ESCAPE_TAG, RouteController
 from update_manager import StagedUpdate, UpdateManager
 
 
 class MaintenanceFaultTests(unittest.TestCase):
     def test_all_grok_nodes_fail_without_touching_other_sites(self):
+        # 候选池为空时 failover 返回 ESCAPE_TAG（旧版返回 None）。None 会被调用方
+        # 当成「没换」，站点于是继续钉在坏节点上；ESCAPE_TAG 明确要求调用方释放。
         with mock.patch("route_controller.json_request") as request:
             request.return_value = {"proxies": {"site-grok": {"now": "g0"}}}
             controller = RouteController("http://127.0.0.1:19092", {})
-            self.assertIsNone(controller.failover("grok", "g0", []))
+            self.assertEqual(controller.failover("grok", "g0", []), ESCAPE_TAG)
         self.assertTrue(all(call.args[1].endswith("/proxies/site-grok")
                             for call in request.call_args_list))
 
@@ -62,7 +64,8 @@ class MaintenanceFaultTests(unittest.TestCase):
         with mock.patch("route_controller.json_request") as request:
             request.return_value = {"proxies": {"site-grok": {"now": "g0"}}}
             controller = RouteController("http://127.0.0.1:19092", {})
-            self.assertIsNone(controller.failover("grok", "g0", [candidate]))
+            # 未验证兜底节点永远不许被自动切上去；此时只能交还通用组（ESCAPE_TAG）
+            self.assertEqual(controller.failover("grok", "g0", [candidate]), ESCAPE_TAG)
             self.assertFalse(any(call.args[0] == "PUT" for call in request.call_args_list))
 
 
