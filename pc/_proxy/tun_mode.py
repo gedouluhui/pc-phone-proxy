@@ -38,6 +38,13 @@ import proxyctl as P       # noqa: E402
 
 PINNED = A.data("singbox_pinned.json")
 CFG = A.data("singbox_tun.json")
+# 「AI / Google 家族固定走哪一颗」。ai_exit_guard 写、build_config 读。
+# 为什么需要它：grp-google-auto 是 urltest，按**延迟**选；而被 Google 判地区不支持的
+# 免费节点恰恰延迟更低（离得近），于是 urltest 会稳定地选中最差的那颗 —— 2026-12-02
+# 实测组成员 ['g4','g5','g6','g7']，g6/g7 被闸门判 bad，urltest 偏偏选 g6，
+# 用户浏览器里就是「Gemini/AI Studio 地区不支持」。AI 站点要的是**稳定**而不是最快：
+# 固定一颗验证过的出口，掉线才换，账号会话也不会出现地区跳变。
+GOOGLE_PIN = A.data("google_pin.json")
 
 # 需要用 DoH 解析的域名：Google 全线（污染最严重）+ AI 站。
 # 实测吞吐从高到低（2026-11-21 12:05，2MB 上行：547 / 435 / 397 / 322 / 128 KB/s，
@@ -249,7 +256,23 @@ def browser_verified_tags(now=None):
     return out
 
 
-def site_selectors(node_tags, defaults, verified=None, have_google_group=True):
+def load_google_pin():
+    """读 google_pin.json，返回 pin 的 tag（无法判定时返回 ""）。
+
+    tag 会随重建变化，所以文件里同时存了节点身份 key；这里只做「tag 还在不在」的
+    粗校验，真正的可用性由 ai_exit_guard 的运行期实测负责。宁可回退到自动组，
+    也不要拿一个来历不明的 tag 去钉 Google 流量。
+    """
+    try:
+        with io.open(GOOGLE_PIN, encoding="utf-8") as f:
+            data = json.load(f) or {}
+    except Exception:
+        return ""
+    tag = data.get("tag")
+    return tag if isinstance(tag, str) and tag else ""
+
+
+def site_selectors(node_tags, defaults, verified=None, have_google_group=True, pins=None):
     """站点 selector：默认走「组」，只有浏览器验证过的节点才配当默认值。
 
     为什么不让 `preferred` 直接当默认：`preferred` 是 failover 写下来的历史选择，
@@ -257,6 +280,7 @@ def site_selectors(node_tags, defaults, verified=None, have_google_group=True):
     又切不走（候选全不合格时 failover 返回 None），站点就永久断网。
     """
     verified = browser_verified_tags() if verified is None else set(verified)
+    pins = pins or {}
     groups = site_routing.selector_outbounds(node_tags, defaults)
     for sel in groups:
         tag = sel.get("tag")
@@ -267,8 +291,13 @@ def site_selectors(node_tags, defaults, verified=None, have_google_group=True):
         if fallback and fallback not in members:
             members = [fallback] + members
         preferred = sel.get("default")
-        # 只有「验证过」的节点才有资格压过兜底组；否则默认交给组自愈。
-        if not (preferred in verified and preferred in members):
+        # pins 是运行期实测选出来的「就它了」，优先级高于兜底组：
+        # 有 pin 时整站（含 Gemini 与 AI Studio）都跟着同一颗出口走，
+        # 没 pin 才退回组自愈。
+        pinned = pins.get(tag)
+        if pinned and pinned in members:
+            preferred = pinned
+        elif not (preferred in verified and preferred in members):
             preferred = fallback if fallback in members else (
                 members[0] if members else preferred)
         sel["outbounds"] = members
@@ -370,6 +399,14 @@ def build_config():
         google_ranked = _gate_clean
     GATE_SUMMARY["ok"] = len(_gate_ok)
     GATE_SUMMARY["members"] = len(google_ranked)
+    # 「就用这一颗」：优先 google_pin.json 里 recorded 的那颗（必须仍在 ok 名单里才算数），
+    # 否则取 ok 里的第一颗（google_ranked 已按吞吐/优先级排过）。
+    # 一颗 ok 都没有时返回空 -> 退回 urltest 自动组，至少还有网。
+    _pin_tag = load_google_pin()
+    _ok_tags = [o.get("tag") for o in google_ranked
+                if _gate.get(google_gate.node_key(o)) == "ok" and o.get("tag")]
+    google_pick = _pin_tag if _pin_tag in _ok_tags else (_ok_tags[0] if _ok_tags else "")
+    GATE_SUMMARY["pick"] = google_pick
 
     def _usable(pool):
         """深测吞吐前 4 颗，且不低于最快那颗的 1/4（低于这个没有实用价值）。"""
@@ -402,7 +439,8 @@ def build_config():
              "interval": "60s", "tolerance": 300},
             {"type": "selector", "tag": "grp-google",
              "outbounds": ["grp-google-auto"] + all_tags,
-             "default": "grp-google-auto",
+             # 默认钉到闸门判 ok 的那一颗，而不是 urltest：见 GOOGLE_PIN 的注释。
+             "default": google_pick or "grp-google-auto",
              "interrupt_exist_connections": True}]
 
     # Amazon 单独一组，探针用 aws.amazon.com/robots.txt（13KB）。gstatic 探出来的
@@ -479,7 +517,8 @@ def build_config():
     # "duplicate outbound/endpoint tag"，整条隧道起不来（2026-12-02 实测）。
     # 先按 tag 摘掉上游那一份，再追加我们重新算过的，保证任何来源都只有一份。
     site_groups = site_selectors(site_node_tags, route_defaults,
-                                 have_google_group=bool(gmembers))
+                                 have_google_group=bool(gmembers),
+                                 pins={"site-gemini-aistudio": google_pick})
     _site_tags = {g.get("tag") for g in site_groups}
     stale = [o for o in outbounds if o.get("tag") in _site_tags]
     if stale:

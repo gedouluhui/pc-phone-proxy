@@ -358,12 +358,19 @@ class GoogleGate(unittest.TestCase):
         grp = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google-auto")
         sel = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
         self.assertEqual(sel["type"], "selector")
-        self.assertEqual(sel["default"], "grp-google-auto")
+        # 默认值钉到闸门判 ok 的那一颗，而不是 urltest。
+        # 2026-12-02 实测：urltest 按延迟选，而「被 Google 判地区不支持」的节点
+        # 恰恰延迟更低，于是它稳定地选中最差的那颗，用户看到「地区不支持」。
+        self.assertEqual(sel["default"], "g1")
         self.assertIn("g0", sel["outbounds"])      # 任何出口都能被临时钉上做浏览器验证
         # 只有 2 个 ok：ok 排最前，后面补没结论的；被判 bad 的绝不进组
         self.assertEqual(sorted(grp["outbounds"][:2]), ["g1", "g2"])
         self.assertNotIn("g0", grp["outbounds"])
         self.assertNotIn("g3", grp["outbounds"])
+        # Gemini 与 AI Studio 必须跟 Google 家族同一颗出口：跨出口会让 Google 看到
+        # 两个地区，账号会话和页面的地区判定都会跟着翻车。
+        gemini = next(o for o in cfg["outbounds"] if o.get("tag") == "site-gemini-aistudio")
+        self.assertEqual(gemini["default"], "g1")
         rules = cfg["route"]["rules"]
         fam = [r for r in rules if r.get("domain_suffix") == tun_mode.GOOGLE_FAMILY and "port" not in r]
         self.assertEqual(len(fam), 1)

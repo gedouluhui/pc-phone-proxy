@@ -44,6 +44,29 @@
 `tests_ci/test_control_secret.py::test_acl_removes_inheritance_and_grants_only_current_user`
 （icacls 输出为 None，与本项目逻辑无关）。
 
+### 追加（2026-12-02）：AI 出口必须「钉死 + 守卫」，不能再交给 urltest
+
+- **为什么**：`grp-google` 默认走 `grp-google-auto`（urltest，按**延迟**选）。
+  被 Google 判地区不支持的免费节点延迟往往更低（离得近），于是 urltest **稳定地**
+  选中最差的那颗。实测组成员 `['g4','g5','g6','g7']`，g6/g7 被判 bad，urltest 选的正是 g6，
+  用户浏览器里就是 AI Studio 跳 `available-regions`、「Gemini 地区不支持」。
+  单次探针追不上每分钟一次的重新选路，所以「探针说可用、浏览器说不行」会长期并存。
+- **配置期**：`tun_mode.build_config()` 把 `grp-google` 的默认值设成
+  **一颗闸门判 ok 的节点**（优先 `google_pin.json` 记录的），`site-gemini-aistudio`
+  跟着同一颗。**不要**把默认值改回 `grp-google-auto`。
+- **运行期**：`pc/_proxy/ai_exit_guard.py`，由 `maintenance.guard_ai_exit()` 每轮调用
+  （内部限频 90~120s）。它验两面（Gemini + AI Studio），不合格就 Clash API 热切换，
+  不重启隧道。**判定必须看最终 URL**：AI Studio 被封锁时 302 到
+  `ai.google.dev/gemini-api/docs/available-regions`，那个页面里含 "Google AI Studio"，
+  拿 "aistudio" 当成功标记会误判为可用。
+- **不要打开 `tun_supervisor.GATE_REBUILD`** 来替代守卫：那会重启 sing-box、断掉所有连接，
+  而守卫是热切换。
+- **体检**多了「AI 出口」一行；`doctor._parse_exit` 需要 `country_code`（ip.sb 回的是
+  `THE NETHERLANDS` 这种全名，直接和 ISO 码比较永远不成立）。
+- **边界**：免费节点会持续换手，单颗 pin 不可能永远活着。守卫保证「不主动把你放到坏出口」
+  与「坏了 1~2 分钟内换走」，不保证节点本身不抽风；要真稳定只能换节点源。
+
+
 ---
 
 ## 🐢 2026-11-23 20:45 「Gemini 一直转圈、网很慢」排查（V3.2.2，main be2fc60，CI 全绿，便携版已部署）

@@ -269,21 +269,46 @@ def cn_ip(timeout=8):
 # 默认代理链，测到的才是节点出口。cloudflare trace 排第一：它是唯一直接给出
 # 国家码（loc）的源，另外两个只给 IP。
 EXIT_PROBES = (
-    # 顺序有讲究：前两个是「纯 IP 回显」服务，tun_mode 里有一条显式规则把它们
-    # 钉到 grp-any，所以只要隧道是通的，这里一定拿得到代理出口 IP。
-    # cloudflare trace 放最后：它是 anycast，geoip 有时把出口判成 CN 而走直连，
-    # 那时返回的是本机 IP —— 拿它当第一判据就会把「代理正常」误判成「代理没生效」。
+    # 首选同时回 IP 与国家码的源：体检要判「出口国家是否在 Google 不支持列表里」，
+    # 只回 IP 的源等于只做了一半判据（实测只问 ipify 时显示 `出口 x.x.x.x ??`）。
+    # 它也必须在 tun_mode.EXIT_PROBE_DOMAINS 里被显式钉到代理，否则会被 geoip-cn
+    # 判成国内而直连，测到的又是本机 IP。
+    "https://api.ip.sb/geoip",
     "https://api.ipify.org/?format=json",
     "https://ifconfig.me/all.json",
-    "https://www.cloudflare.com/cdn-cgi/trace",
 )
+
+
+# 只有两个字母的才是 ISO 国家码；其余源（ip.sb 之类）回的是国家全名。
+# 这里把「AI 站点会被判不支持」的那些全名映射到码，否则 `cc in UNSUPPORTED_REGIONS`
+# 永远不成立 —— 体检会在出口真的落在中国/俄罗斯时照样报 OK（2026-12-02 实测：
+# ip.sb 返回 "THE NETHERLANDS"，只取 country 字段时地区判据完全失效）。
+_COUNTRY_NAMES = {
+    "china": "CN", "hong kong": "HK", "macao": "MO", "macau": "MO",
+    "iran": "IR", "north korea": "KP", "syria": "SY", "cuba": "CU",
+    "russia": "RU", "belarus": "BY",
+    # 常见且支持的地区，映射出来是为了让体检文案可读，不是为了判 bad
+    "netherlands": "NL", "the netherlands": "NL", "united states": "US",
+    "japan": "JP", "singapore": "SG", "germany": "DE", "united kingdom": "GB",
+    "france": "FR", "canada": "CA", "australia": "AU", "south korea": "KR",
+}
+
+
+def _norm_country(value):
+    """国家码/国家名 -> ISO-2；判不出返回 ""（宁可显示未知，也不要假装通过）。"""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if len(text) == 2:
+        return text.upper()
+    return _COUNTRY_NAMES.get(text.lower(), "")
 
 
 def _parse_exit(url, body):
     """从一个探测响应里取 (出口 IP, 国家码)；取不到返回 ("", "")。"""
     if "cdn-cgi/trace" in url:
         data = dict(line.split("=", 1) for line in body.splitlines() if "=" in line)
-        return data.get("ip", ""), (data.get("loc") or "").upper()
+        return data.get("ip", ""), _norm_country(data.get("loc"))
     try:
         data = json.loads(body)
     except ValueError:
@@ -291,8 +316,10 @@ def _parse_exit(url, body):
     if not isinstance(data, dict):
         return "", ""
     ip = data.get("ip") or data.get("ip_addr") or ""
-    cc = data.get("country") or data.get("country_code") or data.get("countryCode") or ""
-    return ip, str(cc).upper()
+    # country_code 优先：它是 ISO-2，country 可能是全名（含 The/大写变体）
+    cc = (data.get("country_code") or data.get("countryCode")
+          or data.get("country") or "")
+    return ip, _norm_country(cc)
 
 
 def probe_exit(port=None, timeout=10):
@@ -301,17 +328,24 @@ def probe_exit(port=None, timeout=10):
     port=None 表示「不加 ProxyHandler」：TUN 模式靠虚拟网卡透明接管；分流模式下
     这也是真实的直连路径。多源依次回退 —— 单一数据源被限流会返回 429，旧版因此
     把整条检查误判成红。
+
+    拿到 IP 但没拿到国家码时会继续问下一个源：ipify 只回 IP，而「出口国家是否在
+    Google 不支持列表里」是这条检查的一半判据，没有国家码等于只做了一半。
+    实测 2026-12-02：只问 ipify 时体检显示 `TUN 出口 x.x.x.x ??`，地区判据形同虚设。
     """
+    ip, cc = "", ""
     for url in EXIT_PROBES:
         try:
             with _open(url, port, timeout) as r:
                 body = r.read(4000).decode("utf-8", "replace")
         except Exception:
             continue
-        ip, cc = _parse_exit(url, body)
-        if ip:
-            return ip, cc
-    return "", ""
+        found_ip, found_cc = _parse_exit(url, body)
+        if found_ip and not ip:
+            ip = found_ip
+        if found_cc:
+            return ip or found_ip, found_cc
+    return ip, cc
 
 
 def check_exit_identity():
@@ -387,6 +421,51 @@ def check_watchdog():
     return "OK", detail + (" " + age if age else "")
 
 
+def check_ai_exit():
+    """AI / Google 家族当前钉在哪颗出口上，最近一次实测是什么时候。
+
+    为什么要单独一行：urltest 按延迟选，而「被 Google 判地区不支持」的节点延迟更低，
+    于是系统会稳定地待在最差的那颗上（2026-12-02 实测：组里混着 bad 节点，
+    urltest 偏偏选中它，AI Studio 直接跳「available regions」）。
+    现在由 ai_exit_guard 把整族钉到一颗验证过的出口；这里只做可读性输出，
+    真正的复核在维护进程里做，不在这里重复联网。
+    """
+    pin_path = A.data("google_pin.json")
+    try:
+        with io.open(pin_path, encoding="utf-8") as stream:
+            pin = json.load(stream) or {}
+    except Exception:
+        pin = {}
+    tag = pin.get("tag") or ""
+    if not tag:
+        return ("WARN",
+                "还没有固定出口（google_pin.json 不存在）；AI 站点可能被 urltest 换到坏节点",
+                None)
+    try:
+        age = time.time() - float(pin.get("at") or 0)
+    except (TypeError, ValueError):
+        age = -1
+    surfaces = pin.get("surfaces") or {}
+    verdict = ", ".join("%s=%s" % (k, v) for k, v in surfaces.items()) or "无记录"
+    detail = "钉在 %s（%s），最近复核 %s 前：%s" % (
+        tag, pin.get("key") or "?", _age_text(age), verdict)
+    if age < 0 or age > 900:
+        return ("WARN", detail + " <- 超过 15 分钟没复核，维护进程可能没在跑", None)
+    if any(v != "ok" for v in surfaces.values()):
+        return ("WARN", detail + " <- 最近一次复核不是全通过", None)
+    return ("OK", detail, None)
+
+
+def _age_text(seconds):
+    if seconds < 0:
+        return "未知"
+    if seconds < 90:
+        return "%.0f 秒" % seconds
+    if seconds < 5400:
+        return "%.0f 分钟" % (seconds / 60.0)
+    return "%.1f 小时" % (seconds / 3600.0)
+
+
 CHECKS = [
     ("TUN 模式", check_tun),
     ("出口端口", check_ports),
@@ -395,6 +474,7 @@ CHECKS = [
     ("系统静态代理", check_static),
     ("逐站实测", check_sites),
     ("出口身份", check_exit_identity),
+    ("AI 出口", check_ai_exit),
     ("看门狗", check_watchdog),
 ]
 

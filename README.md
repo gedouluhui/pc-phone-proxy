@@ -35,6 +35,14 @@
 | 手机端点「测速」「AI 闸门」「启动代理」立即闪退 | targetSdk 36 + `foregroundServiceType="specialUse"` 但漏了 `FOREGROUND_SERVICE_SPECIAL_USE` 权限，`startForeground()` 抛 `SecurityException` 直接杀进程 | 补权限；`startForegroundCompat()` 改为永不抛并分级降级；统一 `startForegroundService` 并兜住后台启动限制 |
 | 手机上导入的节点一条都存不下 | Android Keystore 的 GCM 密钥默认禁止调用方提供 nonce（`CALLER_NONCE_PROHIBITED`），而 `SecureEnvelope` 自己生成 IV | 改为让 Keystore 生成 nonce 再取回 `getIV()`，仅测试环境回退显式 IV |
 
+**AI 出口稳定性（2026-12-02 追加）**：`grp-google` 原来默认走 urltest（按**延迟**选），
+而被 Google 判「地区不支持」的免费节点恰恰延迟更低 —— 实测组里混着 2 颗被闸门判 bad 的节点，
+urltest 稳定地选中了它们，于是 AI Studio 一直跳「你所在的地区不支持」。
+现在 AI/Google 全家族**钉在一颗闸门判 ok 的出口**上（`google_pin.json`），
+由新模块 `ai_exit_guard.py` 每 90~120 秒用真实页面复核两个面（Gemini + AI Studio），
+不合格就通过 Clash API **热切换**到另一颗验证过的出口 —— 不重启隧道、不断流。
+体检新增「AI 出口」一行，直接显示钉在哪颗、什么时候复核过。
+
 电脑端 2026-11-23 下午版：**支持 Hysteria2**、新增 6 个实测可用源、**重建隧道前先校验新配置**，CI 用真 sing-box 1.14.4 校验全部生成配置。手机端 v3.2：公开源清单在大陆网络下逐条实测更新（新增 Hysteria2 富集源与国内测过的源），源清单改为从仓库远程更新，按协议均衡取样。
 
 手机端 v3.1（2026-11-23）：在 v3.0「只用实测能连上的节点」之上，**按实测带宽选线**（延迟 + 带宽综合评分，内核用 leastLoad 按评分选、出口固定不乱跳）、**支持 Hysteria2**、普通 TLS 节点被按 SNI 封锁时**自动用 ClientHello 分片重试**、连上后**自动验证 AI 出口**（每天一次）。

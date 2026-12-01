@@ -15,10 +15,13 @@ from pathlib import Path
 
 from browser_canary import find_browser, run_canary
 from config_transaction import TransactionError, write_lock
+from control_secret import get_or_create
 from pool_manager import PoolManager, _atomic_json
 from route_controller import ANY_GROUP, ESCAPE_TAG, RouteController
 from shadow_probe import _free_port, _USER_AGENT, probe_node, wait_port, write_temp_config
 from site_health import SITE_SPECS, ProbeResult, classify, load_config, site_spec
+
+import ai_exit_guard
 
 
 @dataclasses.dataclass(frozen=True)
@@ -565,6 +568,68 @@ class MaintenanceRunner:
         return MaintenanceResult("browser", ok > 0,
                                  "browser canary %d/%d" % (ok, len(results)), results)
 
+    def _tun_config(self):
+        return _read_json(self.root / "singbox_tun.json", {})
+
+    def _tun_outbounds_by_tag(self):
+        data = self._tun_config()
+        return {o.get("tag"): o for o in (data.get("outbounds") or [])
+                if isinstance(o, dict) and o.get("tag")}
+
+    def _google_members(self, by_tag):
+        for outbound in self._tun_config().get("outbounds") or []:
+            if isinstance(outbound, dict) and outbound.get("tag") == "grp-google":
+                return [tag for tag in (outbound.get("outbounds") or [])
+                        if isinstance(tag, str) and tag in by_tag]
+        return []
+
+    def _verify_ai_outbound(self, tag, outbound):
+        """用临时 sing-box 把那颗出口单独拉起来，两面实测。
+
+        为什么不直接经隧道测：隧道里测的是**当前选中**的那颗，证明不了「换过去会不会好」。
+        """
+        with self._shadow_for(outbound) as port:
+            return ai_exit_guard.verify_outbound(outbound, port)
+
+    def guard_ai_exit(self):
+        """把 AI / Google 家族钉在一颗实测可用的出口上，掉线就换。
+
+        为什么需要它：grp-google 的默认值是 urltest（按延迟选），而被 Google 判
+        「地区不支持」的免费节点延迟往往更低，于是它会稳定地待在最差的那颗上 ——
+        用户看到的就是「AI Studio 打不开 / Gemini 地区不支持」。而且 `GATE_REBUILD`
+        是关的，成员变坏后运行期没有任何纠正，只能等十几分钟的重扫。
+        这里用 Clash API 热切换（不断流、不重启隧道），每 min_interval 秒最多检查一次。
+        """
+        by_tag = self._tun_outbounds_by_tag()
+        members = self._google_members(by_tag)[:6]
+        if not members:
+            return {"action": "no-pin", "reason": "配置里没有 grp-google 成员"}
+        try:
+            secret = get_or_create()
+        except Exception:
+            return {"action": "error", "reason": "本地控制密钥不可用"}
+        guard = ai_exit_guard.Guard(
+            api_base=_api_base(self.root),
+            secret=secret,
+            members_fn=lambda: members,
+            outbound_fn=by_tag.get,
+            state_path=str(self.root / "google_pin.json"),
+            verify=self._verify_ai_outbound,
+            log=self._guard_log,
+            min_interval=int(self.config.get("limits", {}).get("ai_guard_interval", 120)),
+        )
+        return guard.run_once()
+
+    def _guard_log(self, message):
+        path = self.root / "logs" / "maintenance_auto.log"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as stream:
+                stream.write("%s [ai-guard] %s\n" % (
+                    time.strftime("%Y-%m-%d %H:%M:%S"), message))
+        except OSError:
+            pass
+
     def run_once(self, mode="auto"):
         if mode == "live":
             details = self.live_probe()
@@ -587,6 +652,12 @@ class MaintenanceRunner:
                 report = {"tun_maintain_error": type(error).__name__}
             else:
                 report = {}
+            # AI / Google 出口守卫：和隧道维护同一轮跑，但自己有限频。
+            # 放在 TUN 分支里，是因为它依赖运行中的 singbox_tun.json 与 Clash API。
+            try:
+                report["ai_exit"] = self.guard_ai_exit()
+            except Exception as error:
+                report["ai_exit_error"] = type(error).__name__
         else:
             report = {}
         results = []
