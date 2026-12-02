@@ -223,12 +223,32 @@ public final class ConfigBuilder {
             "https://claude.ai/cdn-cgi/trace",
     };
 
+    /**
+     * v4.0：Google AI 两个站点的探针。必须用能直接返回 200 的地址 ——
+     * libv2ray 的 measureOutboundDelay 只认 200/204，其它一律当失败：
+     *   - gemini.google.com/app      正常 200；被判地区不支持时是重定向/403
+     *   - aistudio.google.com/welcome 正常 200（不要用裸域名 /，它是 302，
+     *     会被 measureOutboundDelay 判成失败，把好节点全滤掉）
+     */
+    public static final String[] GOOGLE_AI_PROBES = {
+            "https://gemini.google.com/app",
+            "https://aistudio.google.com/welcome",
+    };
+
     public static final class Node {
         public final String tag;          // g3 / i0 ……（同时用于 proxy-<tag> 出站标签）
         public final String name;         // 展示名，如 "g3 · IT vless"
         public final String key;          // server:port/proto 的短哈希，跨重排/重导入稳定
         public final boolean imported;
         public boolean cg;                // 过得了 ChatGPT/Claude 地区闸门
+        /**
+         * v4.0：过得了 Google AI 地区闸门（Gemini / AI Studio）。
+         *
+         * 为什么要跟 cg 分开：Google 和 Cloudflare 用的是两套完全不同的地区库。
+         * 实测同一批节点里「ChatGPT 能过、Gemini 判不支持」和反过来都常见；
+         * 合成一个开关会让一边的结果把另一边踢出局，两个站点组一起变小。
+         */
+        public boolean gg;
         public final JSONObject outbound; // tag 已改为 proxy-<tag>
 
         Node(String tag, String name, boolean imported, boolean cg, JSONObject outbound) {
@@ -327,8 +347,10 @@ public final class ConfigBuilder {
         // 本机实测过的闸门结果优先于内置 JSON 里的静态标记：
         // 公开源导入的节点没有 cg 字段，全靠这一步才有资格进 cg-balancer。
         Set<String> gated = loadGateKeys(ctx);
+        Set<String> gatedGoogle = loadGoogleGateKeys(ctx);
         for (Node n : out) {
             if (!n.cg && gated.contains(n.key)) n.cg = true;
+            if (!n.gg && gatedGoogle.contains(n.key)) n.gg = true;
             // v3.1：本机实测发现要分片才能连通的节点（SNI 被封），运行与后续测试都带上分片
             try {
                 NodeHealth.Entry h = NodeHealth.get(ctx, n.key);
@@ -607,6 +629,8 @@ public final class ConfigBuilder {
     // -------------------------------------------------- AI 出口闸门（本机实测结果）
 
     private static final String KEY_GATE = "gate_ok";
+    /** v4.0：Google AI（Gemini / AI Studio）的独立闸门结果。 */
+    private static final String KEY_GATE_GG = "gate_gg";
 
     /** 闸门结果有效期（天）。免费节点换手很快，太久以前的结果反而误导。 */
     // 免费池里的干净 IP 几小时就可能被刷到 403，7 天等于让死节点继续背一周流量。
@@ -618,11 +642,20 @@ public final class ConfigBuilder {
 
     /** 仍有效的「过闸门」节点 key 集合（条目格式 key@epochDay）。 */
     public static Set<String> loadGateKeys(Context ctx) {
+        return loadGateKeys(ctx, KEY_GATE);
+    }
+
+    /** v4.0：Google AI 闸门（与 ChatGPT/Claude 互不影响）。 */
+    public static Set<String> loadGoogleGateKeys(Context ctx) {
+        return loadGateKeys(ctx, KEY_GATE_GG);
+    }
+
+    private static Set<String> loadGateKeys(Context ctx, String prefKey) {
         Set<String> out = new HashSet<>();
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         Set<String> raw = new HashSet<>();
         try {
-            Set<String> got = sp.getStringSet(KEY_GATE, null);
+            Set<String> got = sp.getStringSet(prefKey, null);
             if (got != null) raw.addAll(got);
         } catch (Exception ignored) {
         }
@@ -642,11 +675,20 @@ public final class ConfigBuilder {
 
     /** 记录一个节点的闸门结果；失败就把它从白名单里摘掉。 */
     public static void saveGate(Context ctx, String key, boolean ok) {
+        saveGate(ctx, key, KEY_GATE, ok);
+    }
+
+    /** v4.0：Google AI 闸门结果单独存，不会覆盖 ChatGPT/Claude 的结论。 */
+    public static void saveGoogleGate(Context ctx, String key, boolean ok) {
+        saveGate(ctx, key, KEY_GATE_GG, ok);
+    }
+
+    private static void saveGate(Context ctx, String key, String prefKey, boolean ok) {
         if (key == null || key.isEmpty()) return;
         SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
         Set<String> next = new HashSet<>();
         try {
-            Set<String> got = sp.getStringSet(KEY_GATE, null);
+            Set<String> got = sp.getStringSet(prefKey, null);
             if (got != null) {
                 for (String e : got) {
                     int at = e.lastIndexOf('@');
@@ -657,7 +699,7 @@ public final class ConfigBuilder {
         } catch (Exception ignored) {
         }
         if (ok) next.add(key + "@" + today());
-        sp.edit().putStringSet(KEY_GATE, next).apply();
+        sp.edit().putStringSet(prefKey, next).apply();
     }
 
     /** 合并导入（按 server:port/协议 去重、按健康度排序、限 {@link #MAX_IMPORTED}），返回新增条数。 */
@@ -839,11 +881,13 @@ public final class ConfigBuilder {
         if (nodes == null || nodes.isEmpty()) throw new IllegalStateException("没有可用节点");
         List<JSONObject> proxies = new ArrayList<>();
         Set<String> cgTags = new HashSet<>();
+        Set<String> ggTags = new HashSet<>();
         for (Node n : nodes) {
             proxies.add(n.outbound);
             if (n.cg) cgTags.add(n.tag);
+            if (n.gg) ggTags.add(n.tag);
         }
-        return NodeConfigCodec.fullConfig(proxies, cgTags, selected);
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, null, null, ggTags);
     }
 
     /** 同上，带 balancer 兜底出站（完整 tag，如 proxy-i3），见 NodeConfigCodec。 */
@@ -852,11 +896,13 @@ public final class ConfigBuilder {
         if (nodes == null || nodes.isEmpty()) throw new IllegalStateException("没有可用节点");
         List<JSONObject> proxies = new ArrayList<>();
         Set<String> cgTags = new HashSet<>();
+        Set<String> ggTags = new HashSet<>();
         for (Node n : nodes) {
             proxies.add(n.outbound);
             if (n.cg) cgTags.add(n.tag);
+            if (n.gg) ggTags.add(n.tag);
         }
-        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag);
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, null, ggTags);
     }
 
     /** v3.1：再带 leastLoad 代价系数（完整 tag → 系数），见 NodePool.costsFor。 */
@@ -865,11 +911,13 @@ public final class ConfigBuilder {
         if (nodes == null || nodes.isEmpty()) throw new IllegalStateException("没有可用节点");
         List<JSONObject> proxies = new ArrayList<>();
         Set<String> cgTags = new HashSet<>();
+        Set<String> ggTags = new HashSet<>();
         for (Node n : nodes) {
             proxies.add(n.outbound);
             if (n.cg) cgTags.add(n.tag);
+            if (n.gg) ggTags.add(n.tag);
         }
-        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, costs);
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, costs, ggTags);
     }
 
     // ---------------------------------------------------------- 分享链接解析

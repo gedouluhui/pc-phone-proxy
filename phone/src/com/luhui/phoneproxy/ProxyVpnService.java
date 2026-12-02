@@ -673,7 +673,8 @@ public class ProxyVpnService extends VpnService {
                 if (cand.isEmpty()) cand = NodePool.sortedForDisplay(this, nodes);
                 final int total = Math.min(cand.size(), max);
                 log("AI 出口验证：" + total + "/" + nodes.size() + " 个节点 × "
-                        + ConfigBuilder.AI_PROBES.length + " 个探针（ChatGPT / Claude）…");
+                        + (ConfigBuilder.AI_PROBES.length + ConfigBuilder.GOOGLE_AI_PROBES.length)
+                        + " 个探针（ChatGPT / Claude + Gemini / AI Studio）…");
                 final AtomicInteger done = new AtomicInteger();
                 final AtomicInteger ok = new AtomicInteger();
                 ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -682,9 +683,14 @@ public class ProxyVpnService extends VpnService {
                     final ConfigBuilder.Node n = cand.get(i);
                     pool.submit(() -> {
                         if (control.isCancelled()) return;
-                        boolean pass = probeAiGate(n, control);
+                        // ChatGPT/Claude 与 Gemini/AI Studio 是两套独立的地区库，
+                        // 必须分别验证、分别记账，合成一个开关会让一边把另一边踢出局。
+                        boolean pass = probeAiGate(n, ConfigBuilder.AI_PROBES, control);
+                        if (control.isCancelled()) return;
+                        boolean gemini = probeAiGate(n, ConfigBuilder.GOOGLE_AI_PROBES, control);
                         if (control.isCancelled()) return;
                         try { ConfigBuilder.saveGate(this, n.key, pass); } catch (Throwable ignored) {}
+                        try { ConfigBuilder.saveGoogleGate(this, n.key, gemini); } catch (Throwable ignored) {}
                         int d = done.incrementAndGet();
                         if (pass) ok.incrementAndGet();
                         Listener l = listener;
@@ -693,7 +699,7 @@ public class ProxyVpnService extends VpnService {
                             log("AI 出口验证完成：合格 " + ok.get() + "/" + total
                                     + (ok.get() == 0
                                     ? "。这批节点都过不了地区闸门，换节点源或换网络再试"
-                                    : "。ChatGPT/Claude 只会走这些节点（重连后生效）"));
+                                    : "。ChatGPT/Claude 只会走这些节点（重连后生效）；Gemini/AI Studio 另用一份合格池"));
                         }
                     });
                 }
@@ -718,12 +724,13 @@ public class ProxyVpnService extends VpnService {
         }, "ai-gate").start();
     }
 
-    /** 两个探针都返回 >0 才算过；取消发生在两次探针之间时立即失败。 */
-    private static boolean probeAiGate(ConfigBuilder.Node n, Cancellation cancellation) {
+    /** 一组探针全部返回 >0 才算过；取消发生在探针之间时立即失败。 */
+    private static boolean probeAiGate(ConfigBuilder.Node n, String[] probes,
+                                       Cancellation cancellation) {
         if (cancellation.isCancelled()) return false;
         String cfg;
         try { cfg = ConfigBuilder.measureConfig(n); } catch (Throwable t) { return false; }
-        for (String url : ConfigBuilder.AI_PROBES) {
+        for (String url : probes) {
             if (cancellation.isCancelled()) return false;
             try {
                 if (Libv2ray.measureOutboundDelay(cfg, url) <= 0) return false;

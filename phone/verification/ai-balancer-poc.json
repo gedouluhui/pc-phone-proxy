@@ -1,0 +1,12 @@
+{
+  "kind": "ai-balancer-poc",
+  "jdk": "jdk-17",
+  "sources": [
+    "src/com/luhui/phoneproxy/NodeConfigCodec.java",
+    "src/com/luhui/phoneproxy/RoutingPolicy.java",
+    "src/com/luhui/phoneproxy/SubscriptionGuard.java"
+  ],
+  "cases": 8,
+  "passed": 8,
+  "failed": 0
+}

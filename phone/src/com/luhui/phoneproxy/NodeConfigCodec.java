@@ -685,6 +685,18 @@ public final class NodeConfigCodec {
     public static String fullConfig(List<JSONObject> proxies, Set<String> cgTags,
                                     String selectedTag, String fallbackTag,
                                     Map<String, Double> costs) throws Exception {
+        return fullConfig(proxies, cgTags, selectedTag, fallbackTag, costs, null);
+    }
+
+    /**
+     * v4.0：再加 Google AI 闸门（ggTags）。Google 与 Cloudflare 的地区库完全独立，
+     * 所以 ChatGPT/Claude 与 Gemini/AI Studio 各用一份合格池、各走一个 balancer；
+     * Google 池为空时退回默认 balancer（不封），避免「闸门没跑过就整片打不开」。
+     */
+    public static String fullConfig(List<JSONObject> proxies, Set<String> cgTags,
+                                    String selectedTag, String fallbackTag,
+                                    Map<String, Double> costs, Set<String> ggTags)
+            throws Exception {
         if (proxies == null || proxies.isEmpty()) {
             throw new IllegalStateException("没有可用节点");
         }
@@ -781,6 +793,21 @@ public final class NodeConfigCodec {
                 if (cgFallback == null) cgFallback = "cg-" + base;
                 cgCount++;
             }
+            // v4.0：Google AI 单独一份合格池（Gemini / AI Studio 的地区判定与
+            // Cloudflare 那套完全独立，合成一个开关会让两边互相踢出局）。
+            int ggCount = 0;
+            String ggFallback = null;
+            for (JSONObject ob : proxies) {
+                String tag = ob.optString("tag", "");
+                if (!tag.startsWith("proxy-")) continue;
+                String base = tag.substring(6);
+                if (ggTags == null || !ggTags.contains(base)) continue;
+                JSONObject copy = new JSONObject(ob.toString());
+                copy.put("tag", "gg-" + base);
+                outbounds.put(copy);
+                if (ggFallback == null) ggFallback = "gg-" + base;
+                ggCount++;
+            }
             JSONArray subjects = new JSONArray().put("proxy-");
             JSONObject mainBalancer = new JSONObject()
                     .put("tag", "balancer")
@@ -796,6 +823,15 @@ public final class NodeConfigCodec {
                         .put("strategy", leastLoad(costs, true));
                 if (cgFallback != null) cgBalancer.put("fallbackTag", cgFallback);
                 balancers.put(cgBalancer);
+            }
+            if (ggCount > 0) {
+                subjects.put("gg-");
+                JSONObject ggBalancer = new JSONObject()
+                        .put("tag", "gg-balancer")
+                        .put("selector", new JSONArray().put("gg-"))
+                        .put("strategy", leastLoad(costs, true));
+                if (ggFallback != null) ggBalancer.put("fallbackTag", ggFallback);
+                balancers.put(ggBalancer);
             }
             // v3.1：observatory+leastPing → burstObservatory+leastLoad。
             // burst 每个节点保留最近 3 次探测，leastLoad 比较「平均延迟+抖动」再乘代价系数，
@@ -821,6 +857,13 @@ public final class NodeConfigCodec {
                         .put("domain", aiDomains)
                         .put("outboundTag", "ai-block"));
             }
+            // Gemini / AI Studio 走 Google 合格池；一颗合格的都没有时退回默认
+            // balancer 而不是封掉 —— 「闸门没跑过」不应该等于「整片打不开」。
+            JSONArray googleAiDomains = new JSONArray();
+            for (String d : RoutingPolicy.GOOGLE_AI_DOMAINS) googleAiDomains.put("domain:" + d);
+            rules.put(rule().put("network", "tcp,udp")
+                    .put("domain", googleAiDomains)
+                    .put("balancerTag", ggCount > 0 ? "gg-balancer" : "balancer"));
             rules.put(rule().put("network", "tcp,udp").put("balancerTag", "balancer"));
         } else {
             JSONArray aiDomains = new JSONArray();
