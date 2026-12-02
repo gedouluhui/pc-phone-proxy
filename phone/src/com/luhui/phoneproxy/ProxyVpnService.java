@@ -161,7 +161,9 @@ public class ProxyVpnService extends VpnService {
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            kickGate(state != STATE_RUNNING);
+            // reloadOnSuccess=true：闸门验出合格出口后自动重建配置。
+            // 以前是 false，用户必须自己断开再连一次，ChatGPT 才会生效。
+            kickGate(state != STATE_RUNNING, true, GATE_MAX);
             return START_NOT_STICKY;
         }
 
@@ -276,7 +278,7 @@ public class ProxyVpnService extends VpnService {
             int gated = 0;
             for (ConfigBuilder.Node n : members) if (n.cg) gated++;
             if (gated == 0) {
-                log("提示：AI 出口还没验证 → ChatGPT/Claude 可能 403。点「AI 闸门」验一次。");
+                log("AI 出口还没验证：ChatGPT/Claude 先走通用出口，后台验证完成后自动切换。");
             } else {
                 log("AI 出口：" + gated + " 个已验证节点，AI 域名只走它们");
             }

@@ -848,15 +848,15 @@ public final class NodeConfigCodec {
             routing.put("balancers", balancers);
             JSONArray aiDomains = new JSONArray();
             for (String d : RoutingPolicy.AI_DOMAINS) aiDomains.put("domain:" + d);
-            if (cgCount > 0) {
-                rules.put(rule().put("network", "tcp,udp")
-                        .put("domain", aiDomains)
-                        .put("balancerTag", "cg-balancer"));
-            } else {
-                rules.put(rule().put("network", "tcp,udp")
-                        .put("domain", aiDomains)
-                        .put("outboundTag", "ai-block"));
-            }
+            // 一颗合格节点都没有时，走默认 balancer 而不是 ai-block。
+            //
+            // 原来这里是 ai-block（blackhole）。后果是「装好就连 → ChatGPT/Claude 全部
+            // 转圈打不开」，而闸门要跑一两分钟才出结果、出结果还要用户自己断开重连。
+            // 首次使用的体验就是「这代理没用」。走默认出口最多是被判 403，至少页面有反应；
+            // 闸门出结果后会自动收敛到合格池（见 ProxyVpnService 的 reloadOnSuccess）。
+            rules.put(rule().put("network", "tcp,udp")
+                    .put("domain", aiDomains)
+                    .put("balancerTag", cgCount > 0 ? "cg-balancer" : "balancer"));
             // Gemini / AI Studio 走 Google 合格池；一颗合格的都没有时退回默认
             // balancer 而不是封掉 —— 「闸门没跑过」不应该等于「整片打不开」。
             JSONArray googleAiDomains = new JSONArray();

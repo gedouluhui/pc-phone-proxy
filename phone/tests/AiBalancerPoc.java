@@ -40,9 +40,11 @@ public final class AiBalancerPoc {
         check("google ai 退回默认 balancer",
                 googleRule(noGg).contains("\"balancer\"") && !googleRule(noGg).contains("gg-"));
 
-        // 3) 一颗 ChatGPT 合格节点都没有时保持原行为（ai-block），别被我改坏
+        // 3) 一颗 ChatGPT 合格节点都没有时：走默认出口，绝不能是 ai-block（blackhole）。
+        //    原来封掉的结果是「装好就连，ChatGPT 永远转圈」，而闸门要一两分钟才出结果。
         String noCg = NodeConfigCodec.fullConfig(proxies, null, "auto", null, null, null);
-        check("ChatGPT 无合格节点时仍封", aiRule(noCg).contains("ai-block"));
+        check("ChatGPT 无合格节点时退默认出口", aiRule(noCg).contains("\"balancer\""));
+        check("ChatGPT 无合格节点时不封死", !rulesTo(noCg, "ai-block"));
 
         // 4) 手动固定节点模式不受影响
         String manual = NodeConfigCodec.fullConfig(proxies, new HashSet<>(Arrays.asList("g0")),
@@ -67,6 +69,15 @@ public final class AiBalancerPoc {
 
     private static String aiRule(String cfg) {
         return ruleWithDomain(cfg, "domain:chatgpt.com");
+    }
+
+    /** 是否还有规则把流量丢给某个出站（只看 rules，不看 outbounds 定义）。 */
+    private static boolean rulesTo(String cfg, String outboundTag) {
+        JSONArray rules = new JSONObject(cfg).getJSONObject("routing").getJSONArray("rules");
+        for (int i = 0; i < rules.length(); i++) {
+            if (outboundTag.equals(rules.getJSONObject(i).optString("outboundTag"))) return true;
+        }
+        return false;
     }
 
     /** 取出 domain 列表里含某个域名的规则原文（够用即可，不做完整解析）。 */
