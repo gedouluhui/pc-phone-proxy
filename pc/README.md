@@ -1,14 +1,12 @@
 # 电脑端
 
-## 安装版与便携版
+## 便携版
 
-- 便携版保持免安装，状态默认写在 `_proxy` 内，**不会注册提权计划任务**。
-- 安装版把 broker、sing-box、wintun 和 Python 放在 `Program Files\PhoneProxy`，可变状态放在 `%LOCALAPPDATA%\PhoneProxy\data`；broker 每次启动 TUN 前核验安装清单哈希、ACL 和数据目录。
-- 托盘提供连接、断开、TUN/分流切换、体检和更新入口；更新只暂存已验签且 SHA-256 匹配的安装包，不覆盖当前安装。
-- 安装脚本是 `installer/PhoneProxy.iss`；发布前准备 `runtime/python` 与 `runtime/tray.exe`，并用 Inno Setup 7.1.1 编译。2026-11-28 已实际生成 `dist/PhoneProxy-Setup-4.0.0.exe` 并通过 `python check_release.py` 的 PE/防泄漏检查；本机包未代码签名，正式发布前必须签名。
-- 更新器从 `app/release_tools` 加载验签模块；安装清单把这些模块纳入哈希与必需文件，缺失即拒绝启动 broker/更新。
-
-一套运行在 Windows 10/11 x64 上的本地代理栈：
+- 免安装：整个目录拷走即可用，状态默认写在 `_proxy` 内，**不会注册提权计划任务**。
+- **不提供 Windows 安装版**。安装包、Inno Setup 脚本、托盘、broker/updater 已于 2026-12-02 整体移除，
+  仓库里不再保留相关代码与发布产物；需要开机自启就给 `启动代理.bat` 建一个快捷方式。
+- 打包：`python pc/build_portable.py --output <目录>`，产物附带 `build-manifest.json`（全部文件哈希）
+  与 `VERSION.txt`，拷走即用。
 
 一套运行在 Windows 10/11 x64 上的本地代理栈：
 

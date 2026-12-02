@@ -26,7 +26,7 @@ jobs:
         run: python tools/check_ci_supply_chain.py
 
       - name: 语法检查（pc/_proxy）
-        run: python -m compileall -q pc/_proxy pc/app pc/check_release.py
+        run: python -m compileall -q pc/_proxy pc/check_release.py
 
       # 与用户便携版同版本的真 sing-box：tests_ci/test_singbox_configs.py 用它校验
       # TUN / 深测 / 延迟测三套生成配置（含 Hysteria2），生成器出错会在这里拦下，

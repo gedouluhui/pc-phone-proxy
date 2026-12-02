@@ -28,7 +28,7 @@ update staging. Android adds Keystore-encrypted credentials, DNS-pinned HTTPS su
 manifests, subscription CRUD, node search/filter/favorites, per-app routing and cancellation-safe lifecycle.
 Release tooling emits CycloneDX 1.6 SBOMs, SLSA v1 provenance and signed monotonic update manifests.
 Offline builds and CI checks pass; real-device VPN/Keystore/network tests and real Windows TUN/UAC/upgrade
-acceptance remain required. The local Windows installer is unsigned and the APK uses the existing test key;
+acceptance remain required. There is no Windows installer any more; the APK uses the existing test key;
 production publishing still requires production signing and legal/compliance review.
 
 **v4.0 maintenance fixes (2026-12-01)** — see [`docs/INCIDENT-2026-12-01.md`](docs/INCIDENT-2026-12-01.md).
@@ -163,10 +163,10 @@ links and bundled nodes go through the same parser.
 - **APK**: see [`phone/README.md`](phone/README.md) — no Gradle; `build_apk.py` runs
   `javac → d8 → aapt2 → zip → zipalign → apksigner`. Needs JDK 17, Android SDK build-tools and
   `libv2ray.aar` from [AndroidLibXrayLite](https://github.com/2dust/AndroidLibXrayLite/releases).
-- **Windows**: portable mode remains plain Python. The installed product is built from `pc/app`, `pc/_proxy`
-  and `pc/installer/PhoneProxy.iss`; stage `pc/runtime/python`, `pc/runtime/tray.exe` and `pc/_proxy/bin`,
-  compile with Inno Setup 7.1.1, then run `python pc/check_release.py pc/dist/PhoneProxy-Setup-4.0.0.exe`.
-  The local installer is unsigned; production releases must be code-signed.
+- **Windows**: portable only — plain Python, no installer. `python pc/build_portable.py --output <dir>`
+  assembles `pc/_proxy`, `runtime/python`, `shared` and `_proxy/bin` into a copy-anywhere folder with
+  `build-manifest.json` (per-file hashes) and `VERSION.txt`. The Inno Setup installer, tray, broker and
+  updater were removed on 2026-12-02.
 
 ## Split-routing self-healing (2026-11-18)
 

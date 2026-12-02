@@ -295,9 +295,10 @@ python start_proxy.py
 - **手机 APK**：见 [`phone/README.md`](phone/README.md)。不需要 Gradle，`phone/build_apk.py` 走 `javac → d8 → aapt2 → zip → zipalign → apksigner`；需要 JDK 17、Android SDK build-tools 与 [AndroidLibXrayLite](https://github.com/2dust/AndroidLibXrayLite/releases) 的 `libv2ray.aar`。
   解析器回归：`python phone/tools/check_poison.py` 会编译纯 JVM 解析器，喂 333 条投毒样本，
   并把每条被接受的节点和完整配置交给真 Xray `run -test`；CI 的 `android` job 已接入，规则漂移会直接红灯。
-- **电脑端**：便携版仍为纯 Python 脚本；安装版源码在 `pc/app`、`pc/_proxy` 与 `pc/installer/PhoneProxy.iss`。
-  发布前准备 `pc/runtime/python`、`pc/runtime/tray.exe` 和 `pc/_proxy/bin`，用 Inno Setup 7.1.1 编译，再运行
-  `python pc/check_release.py pc/dist/PhoneProxy-Setup-4.0.0.exe`。本机安装包未代码签名，正式发布必须签名。
+- **电脑端**：只发便携版（纯 Python 脚本，免安装），不提供 Windows 安装包。
+  打包用 `python pc/build_portable.py --output <目录>`：它把 `pc/_proxy`、`runtime/python`、`shared`
+  和 `_proxy/bin` 组装成可直接拷走的目录，并生成 `build-manifest.json`（全文件哈希）与 `VERSION.txt`。
+  安装版（Inno Setup 脚本、托盘、broker/updater）已于 2026-12-02 整体移除。
 
 ---
 

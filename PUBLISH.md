@@ -45,29 +45,25 @@ python phone/check_release.py dist/手机代理-公版.apk
 `build_apk.py` 会完成 javac、d8、aapt2、签名、验签和 16 KiB 对齐检查，验证成功后原子替换产物。
 本机 2026-11-28 的桌面 APK 沿用既有测试 keystore，**不是**上述正式签名流程。
 
-## 2. Windows 安装包
+## 2. Windows 便携包
 
 准备以下被 `.gitignore` 排除的构建输入：
 
 - `pc/runtime/python/`：内嵌 CPython 与 `pc/_proxy/requirements.txt` 的依赖。
-- `pc/runtime/tray.exe`：由 `pc/app/tray.py` 构建的 PyInstaller 托盘，先运行 `tray.exe --version` 冒烟。
 - `pc/_proxy/bin/sing-box.exe`：sing-box 1.14.4，ZIP SHA-256
   `99185d75d314a07dbba4a130c8ad986cbeb629a07927975636b341ca61f991df`。
 - `pc/_proxy/bin/wintun.dll`：0.14.1，当前观察到的 DLL SHA-256
   `d694fa46ab4cfebcb2632d094c7aa97278eef2f8052438621766d863ae98a931`，并验证 WireGuard LLC 签名。
 
-用 Inno Setup 7.1.1 编译：
+打包：
 
 ```bash
-ISCC.exe pc/installer/PhoneProxy.iss
-python pc/check_release.py pc/dist/PhoneProxy-Setup-4.0.0.exe
+python pc/build_portable.py --output dist/PhoneProxy-portable
 ```
 
-安装版将代码放在 `Program Files\PhoneProxy`，用户数据放在 `%LOCALAPPDATA%\PhoneProxy`。
-TUN 由 broker 按需请求 UAC；便携版不得注册提权计划任务。
-
-**本机生成的安装包没有 Authenticode 签名。正式对外发布前必须用生产代码签名证书签名托盘和安装包，
-并让 `PROXY_RELEASE=1 python pc/check_release.py <installer>` 通过；不要把本地未签名包标成正式发行版。**
+产物是免安装目录，附带 `build-manifest.json`（全部文件哈希）与 `VERSION.txt`，拷走即用。
+2026-12-02 起不再提供 Inno Setup 安装包，也没有托盘/broker/updater；`python pc/check_release.py`
+只做「仓库里不含凭据/密钥库/APK/Windows 二进制」的防泄漏检查。
 
 ## 3. 长期维护与便携包
 
@@ -104,32 +100,11 @@ python pc/build_portable.py --output <staging-dir> \
 
  secret 缺失时不要绕过守卫，也不要把演示口令 `android` 改成生产口令。
 
-## 5. 更新清单与发布资产
+## 5. 发布资产
 
-Windows 更新只接受与 `pc/app/release-public.pem` 对应的私钥签名、SHA-256/大小匹配且版本递增的清单：
-
-```bash
-python tools/release_manifest.py --create <spec.json> \
-  --private-key <offline-private-key.pem> \
-  --manifest dist/release-manifest.json \
-  --signature dist/release-manifest.sig
-python tools/release_manifest.py --verify \
-  --manifest dist/release-manifest.json \
-  --signature dist/release-manifest.sig \
-  --public-key pc/app/release-public.pem
-```
-
-发布 Release 时资产名使用 ASCII（如 `PhoneProxy-public.apk`、`PhoneProxy-Setup-4.0.0.exe`），
+Release 资产名使用 ASCII（如 `手机代理-公版.apk` 已在 CI 里按 ASCII 名 `PhoneProxy-public.apk` 上传），
 上传后重新下载并核对 SHA-256。SBOM/provenance 由 `tools/generate_sbom.py` 与
 `tools/generate_provenance.py` 生成；不要把生成物里的本机绝对路径当作可复现入口。
 
-## 6. 永远不要公开
-
-`pinned.json`、`phone/assets/nodes.json`、`node_deep*.json`、订阅 URL/token、`*.keystore`、
-私钥、真实诊断数据和含节点 APK。节点 URI 含 UUID/密码，keystore 与签名私钥等于更新权。
-需要排除已误跟踪文件时用 `git rm --cached <path>` 保留本地副本，不要 `git add -f`。
-
-## 7. 合规边界
-
-代码加固不构成在中国大陆提供跨境网络服务的法律授权。商业发布前仍需专业法律、电信、App 备案、
-隐私与数据保护评审，并准备隐私政策、支持渠道、漏洞披露和真实设备验收记录。
+更新清单签名（`tools/release_manifest.py` 与 `PROXY_RELEASE` 校验）原本服务于安装版的托盘更新器；
+安装版已于 2026-12-02 移除，这套工具不再接入任何产品路径，仅作为历史工具保留。
