@@ -616,7 +616,7 @@ class MaintenanceRunner:
             state_path=str(self.root / "google_pin.json"),
             verify=self._verify_ai_outbound,
             log=self._guard_log,
-            min_interval=int(self.config.get("limits", {}).get("ai_guard_interval", 120)),
+            min_interval=int(self.config.get("limits", {}).get("ai_guard_interval", 45)),
         )
         return guard.run_once()
 

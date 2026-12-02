@@ -1,24 +1,31 @@
 {
-  "schema": 1,
-  "intervals_seconds": {
-    "live_probe": 60,
-    "candidate_probe": 900,
-    "harvest": 21600,
-    "deep_test": 43200,
-    "browser_canary": 21600
-  },
-  "limits": {
-    "min_candidates_per_site": 2,
-    "candidate_probe_batch": 6,
-    "probe_workers": 4,
-    "site_timeout": 15,
-    "deep_node_timeout": 65,
-    "failure_strikes": 2,
-    "browser_verified_failure_strikes": 5,
-    "browser_verified_ttl_seconds": 21600,
-    "lock_wait": 90,
-    "hot_switch_target": 2,
-    "long_operation_notice": 15
-  },
-  "backoff_seconds": [10, 30, 60, 120, 300]
+ "schema": 1,
+ "intervals_seconds": {
+  "live_probe": 60,
+  "candidate_probe": 900,
+  "harvest": 21600,
+  "deep_test": 43200,
+  "browser_canary": 21600
+ },
+ "limits": {
+  "min_candidates_per_site": 2,
+  "candidate_probe_batch": 6,
+  "probe_workers": 4,
+  "site_timeout": 15,
+  "deep_node_timeout": 65,
+  "failure_strikes": 2,
+  "browser_verified_failure_strikes": 5,
+  "browser_verified_ttl_seconds": 21600,
+  "lock_wait": 90,
+  "hot_switch_target": 2,
+  "long_operation_notice": 15,
+  "ai_guard_interval": 45
+ },
+ "backoff_seconds": [
+  10,
+  30,
+  60,
+  120,
+  300
+ ]
 }
