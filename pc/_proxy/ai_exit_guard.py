@@ -32,6 +32,11 @@ import control_api
 # 表现是「页面能开但一直转圈」——比直接封还难查。
 GOOGLE_GROUP = "grp-google"
 SITE_GROUP = "site-gemini-aistudio"
+# 默认出口（route.final）。以前 final 指向 urltest 组 grp-any，它按延迟选 ——
+# 选中一颗「gstatic 通、GitHub 不通」的节点时，所有没被站点规则接管的流量全挂，
+# 用户感觉就是「代理开着但网站打不开」（2026-12-02：grp-any=g2，github 直接失败）。
+# grp-main 是 selector，守卫可以把整条默认路径一起钉到验证过的出口上。
+MAIN_GROUP = "grp-main"
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -268,7 +273,11 @@ class Guard:
         """
         if not tag:
             return False
-        for group in (GOOGLE_GROUP, SITE_GROUP):
+        groups = [GOOGLE_GROUP, SITE_GROUP]
+        # grp-main 由新配置提供；老配置或测试桩里没有它，就不要往不存在的 selector 上 PUT。
+        if self._now(MAIN_GROUP):
+            groups.append(MAIN_GROUP)
+        for group in groups:
             try:
                 control_api.json_request("PUT", self._url(group), timeout=3,
                                          json_body={"name": tag})

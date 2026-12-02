@@ -462,6 +462,12 @@ def build_config():
         # 可以临时把 Google 流量钉到某一个出口上（PUT /proxies/grp-google），用真实浏览器逐个
         # 验证 Gemini 是否「不支持你所在的地区」——这是唯一与用户看到的一致的判据。
         all_tags = [o.get("tag") for o in ranked if o.get("tag")]
+        # grp-main 的成员：先放 urltest 组当退路，再放钉的那颗，再补全部节点。
+        # 必须去重 —— sing-box 对重复成员直接报 "duplicate tag"（测试已钉住）。
+        main_members = ["grp-any"]
+        for _tag in ([google_pick] if google_pick else []) + all_tags:
+            if _tag and _tag not in main_members:
+                main_members.append(_tag)
         outbounds = outbounds + [
             {"type": "urltest", "tag": "grp-google-auto",
              "outbounds": gmembers[:10],
@@ -471,6 +477,14 @@ def build_config():
              "outbounds": ["grp-google-auto"] + all_tags,
              # 默认钉到闸门判 ok 的那一颗，而不是 urltest：见 GOOGLE_PIN 的注释。
              "default": google_pick or "grp-google-auto",
+             "interrupt_exist_connections": True},
+            # 默认出口。以前 route.final 直接指向 urltest 组 grp-any，它按延迟选，
+            # 选中一颗「gstatic 通、真实站点不通」的节点时，所有没被站点规则接管的
+            # 流量会一起挂掉（2026-12-02 实测 grp-any=g2，github.com 直接失败）。
+            # 换成 selector：默认值可钉、可被 ai_exit_guard 在运行期热切换。
+            {"type": "selector", "tag": "grp-main",
+             "outbounds": main_members,
+             "default": google_pick or "grp-any",
              "interrupt_exist_connections": True}]
 
     # Amazon 单独一组，探针用 aws.amazon.com/robots.txt（13KB）。gstatic 探出来的
@@ -618,7 +632,8 @@ def build_config():
             # 能做到「能直连的一律直连，只有真出国的才走节点」。
             "rule_set": ([{"type": "local", "tag": "geoip-cn", "format": "binary",
                            "path": GEOIP_SRS}] if os.path.isfile(GEOIP_SRS) else []),
-            "final": "grp-any",
+            # 默认出口走可钉的 selector（见 grp-main 的注释），不再直接交给 urltest。
+            "final": "grp-main",
             "rules": [
                 # 2026-11-23：这里曾有 process_name: sing-box.exe/xray.exe -> direct。stack=system 时 Windows 上
                 # 所有 TUN 连接都归属 sing-box.exe 自己，这条规则等于全局直连（17:34-18:02、18:13-18:18 两次外网全断）。
