@@ -40,7 +40,7 @@
      加了一条显式 `grp-any` 规则 —— 这条规则不能删，删了体检立刻又开始撒谎。
    - 地区封锁页 = HTTP 200 + 普通 HTML，识别统一走 `site_health.looks_region_blocked()`，不要再各写一套。
 
-**回归**：`python tools/run_ci_tests.py`（428 条）。已知环境性失败
+**回归**：`python tools/run_ci_tests.py`（472 条）。已知环境性失败
 `tests_ci/test_control_secret.py::test_acl_removes_inheritance_and_grants_only_current_user`
 （icacls 输出为 None，与本项目逻辑无关）。
 
@@ -64,7 +64,38 @@
 - **体检**多了「AI 出口」一行；`doctor._parse_exit` 需要 `country_code`（ip.sb 回的是
   `THE NETHERLANDS` 这种全名，直接和 ISO 码比较永远不成立）。
 - **边界**：免费节点会持续换手，单颗 pin 不可能永远活着。守卫保证「不主动把你放到坏出口」
-  与「坏了 1~2 分钟内换走」，不保证节点本身不抽风；要真稳定只能换节点源。
+  与「坏了 1~2 分钟内换走」（间隔已调到 45s），不保证节点本身不抽风；要真稳定只能换节点源。
+
+### 追加（2026-12-02 晚）：三个必须保持的约束
+
+1. **`route.final` 必须是 `grp-main`（selector），不能是 `grp-any`（urltest）**。
+   实测 urltest 会选中「gstatic 204 通、真实站点不通」的节点，`github.com` 直接失败，
+   而所有没被站点规则接管的流量都走它 —— 表现是「代理开着，大半个互联网打不开」。
+   `ai_exit_guard.switch()` 会同时切 `grp-main` / `grp-google` / `site-gemini-aistudio`。
+2. **`google_pin.json` 必须用 `key`（server:port）反查 tag，不能只认 tag**。
+   tag 是位置编号（g0..g9），池子一重建就整套重排；只认 tag 会把 AI 钉到一颗没验证过的节点。
+3. **DNS `strategy` 保持 `ipv4_only`**。这台机器的公网 IPv6 有地址但出不去
+   （本机 v6 就是 TUN 自己的 `fdfe:`，v6 请求 SSL EOF）；返回 AAAA 只会让浏览器先撞一次必失败的连接。
+
+### 追加（2026-12-02 晚）：`stop_proxy` 的失败不再是致命的
+
+分流栈的 sing-box / PAC 从没写过身份记录，`kill_port` 原来只认记录 → 全部 skip →
+端口不释放 → 返回 2 → TUN 事务回滚，**重启多少次都是同一张报错**。
+现在按「命令行含本目录」或「端口为本工具独占（2101/8891…）」自证后清理，
+清不掉时 `stop_proxy` 自己提权重跑一次；`tun_mode` 只在端口真被占住时才失败。
+`kill_pid` 会把杀不掉的 PID 记进 `_UNKILLABLE`，别去掉——否则 `free_ports` 的重试会让「关闭」卡几分钟。
+
+### 手机端（2026-12-02）：Gemini/AI Studio 用独立闸门
+
+- `RoutingPolicy.GOOGLE_AI_DOMAINS` 原来**没有任何代码读它**，Gemini/AI Studio 走默认 balancer
+  （全节点按延迟+带宽选）—— 和 PC 同一根因。现在走 `gg-balancer`（`gate_gg` 标记的节点）。
+- 闸门探针必须选**直接返回 200** 的地址：`gemini.google.com/app`、`aistudio.google.com/welcome`。
+  裸 `aistudio.google.com/` 是 302，`Libv2ray.measureOutboundDelay` 只认 200/204，会把好节点全判死。
+- **没有 `cg` 合格节点时绝不能走 `ai-block`（blackhole）**：否则「装好就连 → ChatGPT 永远转圈」，
+  而闸门要跑一两分钟。现在退回默认 balancer，闸门验完自动重建配置（`reloadOnSuccess=true`）。
+- **不要给 Android 加「CN 出口过滤」**：每次存活判定都是经节点请求
+  `gstatic.com/generate_204`，国内出口连不通 → 永远判不成 alive，`alive.isEmpty()` 时直接拒绝建 VPN。
+  这条是 2026-12-02 我误判过一次的结论，别再重复加。
 
 
 ---
