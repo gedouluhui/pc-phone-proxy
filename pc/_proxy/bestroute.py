@@ -132,6 +132,14 @@ def ul_ok(r, min_ul):
 
 def pick(rows, need_cg, min_dl, min_ul, k, max_per_prefix=2):
     bad = health_bad()
+    # 出口在中国大陆/香港/澳门的节点不能当出口用：它们连不上被墙的站点，
+    # 只是延迟低、测速分数高，于是稳定地赢下「最快」的位子 —— 用户侧就是
+    # 「代理开着但网页打不开」（2026-12-02 实测：分流模式「网页」组出口
+    # 39.108.113.127，腾讯云深圳）。loc 未知的节点保留：宁可留着也不要凭空砍池。
+    clean = [r for r in rows
+             if str(r.get("loc") or "").upper() not in ("CN", "HK", "MO")]
+    if clean:
+        rows = clean
     cand = [r for r in rows
             if (r.get("dl_kbps") or 0) >= min_dl and ul_ok(r, min_ul)
             and r.get("github_ok")

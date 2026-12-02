@@ -147,6 +147,10 @@ class ConfigTransaction:
         self.stop_current = stop_current
         self.log = log
         self._active = None
+        # 失败原因要说人话。2026-12-02 用户看到的只有
+        # 「[失败] 候选 TUN 启动或验收失败」——真正的原因（stop_proxy returned 2）
+        # 埋在 tun.log 里，谁都得猜。这里记一条短原因，由调用方打到控制台。
+        self.last_reason = ""
 
     def _check(self, path):
         try:
@@ -217,6 +221,7 @@ class ConfigTransaction:
             with write_lock(self.final_path):
                 _atomic_write(staged, _encode(content))
                 if not self._check(staged):
+                    self.last_reason = "候选配置没过 sing-box check"
                     self.log("candidate configuration rejected; current service untouched")
                     return False
                 if have_previous:
@@ -228,19 +233,25 @@ class ConfigTransaction:
                 try:
                     self.stop_current()
                 except BaseException as exc:
+                    self.last_reason = "停不掉当前服务：%r" % (exc,)
                     self.log("stopping current service failed: %r" % (exc,))
                     self._rollback(previous, have_previous)
                     return False
                 if not self._launch(staged):
+                    self.last_reason = ("候选 sing-box 没起来（看 logs/tun_singbox.log）"
+                                        if not self.last_reason else self.last_reason)
                     self._preserve_rejected(staged, rejected)
                     self._rollback(previous, have_previous)
                     return False
                 try:
                     healthy = _verify_ok(self.verify(staged))
                 except BaseException as exc:
+                    self.last_reason = "候选隧道验收异常：%r" % (exc,)
                     self.log("candidate verification failed: %r" % (exc,))
                     healthy = False
                 if not healthy:
+                    self.last_reason = (self.last_reason
+                                        or "候选隧道起来了，但没通过外网自检")
                     self._preserve_rejected(staged, rejected)
                     self._rollback(previous, have_previous)
                     return False

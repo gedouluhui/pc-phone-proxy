@@ -239,6 +239,20 @@ async def deep_probe(rec, timeout=10.0):
     except Exception as e:
         r["loc"] = ""
         r["trace_err"] = str(e)[:40]
+    # Cloudflare 的 trace 对一部分免费节点拿不到（实测 96 条里 75 条为空），
+    # 而「出口国家」是硬判据：落在中国大陆/香港/澳门的节点延迟再低也没法翻墙，
+    # 没有 loc 就没法把它们从组里剔掉（2026-12-02：分流模式的「网页」组
+    # 出口是 39.108.113.127/CN，用户侧就是「代理开着但网站打不开」）。
+    # 所以再问一个纯 JSON 的 IP 库，两家都拿不到才留空。
+    if not r.get("loc"):
+        try:
+            fb = await get_probe(rec, "api.ip.sb", "/geoip", 4096, timeout)
+            data = json.loads(fb["body"].decode(errors="replace"))
+            cc = str(data.get("country_code") or data.get("country") or "").upper()
+            if len(cc) == 2:
+                r["loc"] = cc
+        except Exception as e:
+            r.setdefault("trace_err", str(e)[:40])
     # 1) ChatGPT gate
     try:
         cg = await get_probe(rec, "chatgpt.com", "/", 400000, timeout)

@@ -351,7 +351,40 @@ def curl_direct(url, timeout=10):
         return "000"
 
 
-def main(skip_tun=False):
+def escalate_cleanup():
+    """端口仍被**高完整性**进程占着时，提权再清一次。
+
+    为什么需要：用户从 TUN 那次控制台（已经提权）里退回来时，分流栈的子进程
+    会继承高完整性。之后在普通权限下「关闭代理」根本杀不掉它们（Access denied），
+    于是一批端口永远占着，TUN 再也起不来 —— 2026-12-02 实测就是这样卡死的。
+    只在确实清不掉时才弹一次 UAC，正常情况一次都不会弹。
+    """
+    import ctypes
+    marker = A.data("logs", "stop_result.txt")
+    try:
+        os.remove(marker)
+    except OSError:
+        pass
+    params = subprocess.list2cmdline([os.path.join(HERE, "stop_proxy.py"),
+                                      "--admin", "--skip-tun", "--result", marker])
+    rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params,
+                                             HERE, 1)
+    if rc <= 32:
+        log("[!!] 提权清理被取消（UAC 没点「是」），部分端口可能仍被占用")
+        return False
+    t0 = time.time()
+    while time.time() - t0 < 150:
+        if os.path.isfile(marker):
+            try:
+                return io.open(marker, encoding="utf-8").read().strip() == "0"
+            except OSError:
+                return False
+        time.sleep(0.5)
+    log("[!!] 提权清理超时")
+    return False
+
+
+def main(skip_tun=False, admin=False, result_path=None):
     log("=" * 68)
     log("  便携代理 · 一键关闭（恢复直连）")
     log("=" * 68)
@@ -412,6 +445,18 @@ def main(skip_tun=False):
         if P.listen_ok(p):
             pids = P.port_pids(p)
             busy.append((p, P.pid_image(pids[0]) if pids else "?"))
+    if busy and not admin:
+        log("[!] 仍有端口被占（多半是高完整性进程），尝试提权清理一次 …")
+        if escalate_cleanup():
+            # 提权子进程刚杀完，端口释放有几秒延迟；不等它就会立刻又判「仍被占用」，
+            # 于是上层把一次成功的清理当成失败（2026-12-02 实测就出现过这种误报）。
+            deadline = time.time() + 8
+            while time.time() < deadline:
+                if not any(P.listen_ok(p) for p in all_ports):
+                    break
+                time.sleep(0.5)
+            busy = [(p, P.pid_image((P.port_pids(p) or ["?"])[0]))
+                    for p in all_ports if P.listen_ok(p)]
     if busy:
         log("[!!] 仍有端口在监听: " + ", ".join("%d(%s)" % b for b in busy))
     else:
@@ -455,9 +500,20 @@ def main(skip_tun=False):
     log("")
     log("[OK] 现在已恢复为直连上网。浏览器不用重开，新请求立即走直连；")
     log("     若个别页面还走旧代理，把那个浏览器窗口完全关掉再开即可。")
-    return (0 if not busy and not procs_left and not env_left and tun_ok
-            and code == "200" else 2)
+    exit_code = 0 if (not busy and not procs_left and not env_left and tun_ok
+                      and code == "200") else 2
+    if result_path:
+        try:
+            with io.open(result_path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(str(exit_code))
+        except OSError:
+            pass
+    return exit_code
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    args = sys.argv[1:]
+    raise SystemExit(main(skip_tun="--skip-tun" in args,
+                          admin="--admin" in args,
+                          result_path=(args[args.index("--result") + 1]
+                                       if "--result" in args else None)))

@@ -342,13 +342,27 @@ def build_config():
     # 吞吐数据来自 rescan.py 的深测（node_deep.json 的 dl_kbps）。用文件而不是
     # 写死 IP：用户每跑一次「重新扫描节点」，这里就自动跟着换，不会失配。
     deep = {}
+    deep_loc = {}
     try:
         with io.open(A.data("node_deep.json"), encoding="utf-8") as f:
             for row in (json.load(f) or {}).get("rows") or []:
+                server = str(row.get("server") or "").lower()
                 if row.get("dl_status") == 200 and (row.get("dl_kbps") or 0) > 0:
-                    deep[str(row.get("server") or "").lower()] = float(row["dl_kbps"])
+                    deep[server] = float(row["dl_kbps"])
+                loc = str(row.get("loc") or "").upper()
+                if loc:
+                    deep_loc[server] = loc
     except Exception:
         deep = {}
+
+    # 出口落在中国大陆/香港/澳门的节点，对「翻墙」这件事没有任何价值：
+    # 它连不上被墙的站点，只是延迟低、测速好看。2026-12-02 实测：分流模式的
+    # 「网页」组出口是 39.108.113.127（CN），用户看到的就是「代理开着但网站打不开」。
+    # 有别的选择时一律剔除；一个都没有才退回全部（总比完全没有出口强）。
+    BLOCKED_EXIT = {"CN", "HK", "MO"}
+
+    def _blocked_exit(o):
+        return deep_loc.get((o.get("server") or "").lower(), "") in BLOCKED_EXIT
 
     def _speed(o):
         return deep.get((o.get("server") or "").lower(), 0.0)
@@ -370,6 +384,11 @@ def build_config():
     candidates = [o for o in outbounds
                   if (o.get("tag") or "").startswith("g")
                   and o.get("type") not in ("urltest", "direct")]
+    outbound_ok = [o for o in candidates if not _blocked_exit(o)]
+    if outbound_ok:
+        candidates = outbound_ok
+    else:
+        log("[!] 所有候选出口都在 CN/HK/MO（或国家未知），没有可用的境外出口")
     ranked = sorted(candidates, key=_rank)
     google_ranked = [o for o in ranked
                      if (o.get("server") or "").lower() not in google_bad]
@@ -939,7 +958,21 @@ def start_admin():
             # belongs to this phase.
             result = stop_proxy.main(skip_tun=True)
             if isinstance(result, int) and result != 0:
-                raise RuntimeError("stop_proxy returned %d" % result)
+                # 「没停干净」不等于「不能开新隧道」。真正会挡住新隧道的只有
+                # 「端口还被占着」，所以这里强制再释放一次，只有端口仍被占用才失败。
+                #
+                # 2026-12-02 实测：分流栈的 sing-box / PAC 没有写身份记录，stop_proxy
+                # 逐个 skip 后返回 2，事务把它当成致命错误回滚 —— 用户看到的是
+                # 「关掉重开还是同一张 [FAIL]」，而配置本身完全合法。
+                log("[!] 分流栈没有完全停干净（rc=%d），强制释放端口后继续" % result)
+                try:
+                    stop_proxy.free_ports()
+                except Exception as exc:
+                    log("[!] 强制释放端口异常: %r" % (exc,))
+                busy = [p for p in stop_proxy.PORTS_SING if stop_proxy.P.listen_ok(p)]
+                if busy:
+                    raise RuntimeError("端口仍被占用: %s"
+                                       % ",".join(str(p) for p in busy))
         except SystemExit as exc:
             if exc.code not in (None, 0):
                 raise RuntimeError("stop_proxy exited %s" % exc.code)
@@ -1000,14 +1033,15 @@ def start_admin():
         register_guard_task()
         return 0, "TUN 已接管全部流量 (pid=%d, %s)" % (state["process"].pid, IFACE)
 
+    reason = (getattr(tx, "last_reason", "") or "未知原因").strip()
     if old_tun:
         if alive(read_pid()):
             with io.open(ACTIVE, "w", encoding="utf-8", newline="\n") as stream:
                 stream.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
             start_supervisor()
             register_guard_task()
-            return 1, "候选 TUN 验收失败，已恢复上一份隧道配置"
-        return 1, "候选 TUN 验收失败，旧隧道回滚也未成功"
+            return 1, "候选 TUN 未提交（%s），已恢复上一份隧道配置" % reason
+        return 1, "候选 TUN 未提交（%s），旧隧道回滚也未成功" % reason
 
     if split_active:
         # A stale config may have been rolled back even though split mode was
@@ -1020,7 +1054,7 @@ def start_admin():
             result = subprocess.run([sys.executable, os.path.join(HERE, "start_proxy.py")],
                                     cwd=HERE, timeout=600, creationflags=CREATE_NO_WINDOW)
             if result.returncode == 0:
-                return 1, "候选 TUN 验收失败，已恢复分流模式"
+                return 1, "候选 TUN 未提交（%s），已恢复分流模式" % reason
             log("分流模式恢复失败 rc=%d" % result.returncode)
         except Exception as exc:
             log("分流模式恢复失败: %r" % (exc,))
@@ -1030,7 +1064,7 @@ def start_admin():
                 stop_stack()
         except Exception as exc:
             log("清理未提交 TUN 失败: %r" % (exc,))
-    return 1, "候选 TUN 启动或验收失败，未提交新配置"
+    return 1, "候选 TUN 未提交（%s），当前网络未改动" % reason
 
 
 SUP_PID = A.data("tun_supervisor.pid")

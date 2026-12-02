@@ -20,6 +20,7 @@ import ctypes
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -108,16 +109,30 @@ def pid_alive(pid):
 
 def pid_cmdline(pid):
     """Command line for a PID ('' when unavailable).  Used to prove that a
-    process is the instance this folder started, not just any same-named exe."""
+    process is the instance this folder started, not just any same-named exe.
+
+    必须强制 UTF-8 输出并做多编码回退：本目录的路径里带中文（「代理便携版-v4」），
+    PowerShell 默认按控制台代码页（cp936）输出，用 utf-8 解码会变成乱码，
+    「命令行里含本目录」这条判据就永远不成立 —— 2026-12-02 实测就是这样，
+    结果分流栈杀不掉、TUN 起不来。
+    """
     try:
         out = subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
+            ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+             "-Command",
+             "[Console]::OutputEncoding=[Text.Encoding]::UTF8;"
              "(Get-CimInstance Win32_Process -Filter 'ProcessId=%d').CommandLine" % int(pid)],
-            capture_output=True, text=True, errors="replace", timeout=15,
-            creationflags=NOWIN).stdout
-        return (out or "").strip()
+            capture_output=True, timeout=15, creationflags=NOWIN).stdout
     except Exception:
         return ""
+    if not out:
+        return ""
+    for enc in ("utf-8", "gbk", "cp936"):
+        try:
+            return out.decode(enc).strip()
+        except UnicodeDecodeError:
+            continue
+    return out.decode("utf-8", "replace").strip()
 
 
 def port_pids(port):
@@ -140,6 +155,54 @@ def port_pids(port):
     return pids
 
 
+# 本工具独占的端口。占着这些端口的同名进程只能是本工具的实例 ——
+# 没有任何别的软件会在 2101/8891 上跑 sing-box / pacroute。
+DEDICATED_PORTS = frozenset((2100, 2101, 2102, 2103, 2090, 2085, 2086, 2087,
+                             8891, 8892, 8893, 8894, 8895, 8896, 8897, 8898,
+                             8899, 8900))
+
+
+_UNKILLABLE = set()   # 本轮已经确认杀不掉的 PID（权限不够），别反复重试
+
+
+def kill_pid(pid, log=print):
+    """Terminate a PID (and its children) without needing an identity record.
+
+    只在「已确认是本目录的进程」之后调用，调用方负责那条判据。
+    os.kill(SIGTERM) 在 Windows 上就是 TerminateProcess，比拉起 taskkill 快；
+    失败再退回 taskkill /T 清子进程。
+
+    杀不掉（高完整性进程）时把 PID 记进 _UNKILLABLE：free_ports 有 6 轮重试，
+    不记住的话一个杀不掉的进程会被反复等待，一次「关闭」能拖上几分钟。
+    """
+    pid = int(pid)
+    if pid in _UNKILLABLE:
+        return False
+    if not pid_alive(pid):
+        return True
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+    deadline = time.time() + 1.2
+    while time.time() < deadline and pid_alive(pid):
+        time.sleep(0.2)
+    if not pid_alive(pid):
+        return True
+    try:
+        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                       capture_output=True, timeout=8, creationflags=NOWIN)
+    except Exception:
+        pass
+    deadline = time.time() + 1.5
+    while time.time() < deadline and pid_alive(pid):
+        time.sleep(0.2)
+    alive = pid_alive(pid)
+    if alive:
+        _UNKILLABLE.add(pid)
+    return not alive
+
+
 def kill_port(port, expect=("sing-box.exe",), expect_cmd=None, log=print):
     """Free a port we own: enumerate its listener, verify the image (and, when
     given, that its command line matches ours), then kill by PID.
@@ -154,6 +217,23 @@ def kill_port(port, expect=("sing-box.exe",), expect_cmd=None, log=print):
             continue
         record_path = I.find_record_for_pid(pid, HERE)
         if not record_path:
+            # 没有身份记录时的两级自证：
+            #   1) 命令行里带着本目录路径（最硬的证据，但跨完整性级别读不到）；
+            #   2) 端口是本工具独占的，且镜像名对得上（2101/8891 上不可能跑别人家的
+            #      sing-box）。原来只看记录，记录一缺就永远 skip，于是分流栈杀不掉、
+            #      TUN 永远停在「候选未提交」—— 2026-12-02 用户就是这么被卡住的。
+            cmd = pid_cmdline(pid) if expect_cmd else ""
+            provable = bool(expect_cmd) and expect_cmd.lower() in (cmd or "").lower()
+            dedicated = port in DEDICATED_PORTS
+            if provable or (dedicated and not cmd):
+                if kill_pid(pid, log=log):
+                    log("  killed pid=%d %s on %d (%s)"
+                        % (pid, img, port,
+                           "命令行自证" if provable else "端口为本工具独占"))
+                    killed.append(pid)
+                else:
+                    log("  kill failed pid=%d %s on %d" % (pid, img, port))
+                continue
             try:
                 log("  skip pid=%d %s on %d (no process identity record)" % (pid, img, port))
             except Exception:
