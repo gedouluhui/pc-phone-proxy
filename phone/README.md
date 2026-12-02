@@ -108,6 +108,16 @@ v3.0 解决了「能不能连上」，v3.1 解决「连上之后快不快、稳�
   `ConfigBuilder.loadNodes` 之后对该节点一律套上分片。下拉标签显示「分片」。
 - **自动 AI 闸门**：连上后如果当前出口里一个 AI 合格节点都没有，每天自动跑一次（12 个节点），
   验出合格节点就重建出口；维护线程也会在发现新的 AI 合格节点时重建。
+- **v4.0（2026-12-02）Gemini / AI Studio 单独一组**：`RoutingPolicy.GOOGLE_AI_DOMAINS` 以前
+  **没有任何代码读它**，这两个站点走的是默认 balancer（全部节点按延迟+带宽选）——和 PC 端
+  「urltest 选中被判地区不支持的节点」是同一个根因。现在闸门跑 4 个探针
+  （ChatGPT/Claude + `gemini.google.com/app` + `aistudio.google.com/welcome`），
+  结果分两份存（`gate_ok` / `gate_gg`），Google AI 走 `gg-balancer`。
+  探针必须用直接 200 的地址：裸 `aistudio.google.com/` 是 302，`measureOutboundDelay`
+  只认 200/204，会把好节点全判死。
+- **v4.0 首发不再黑洞**：没有合格节点时 AI 域名原本走 `ai-block`（blackhole），
+  表现是「装好就连 → ChatGPT 永远转圈」，而闸门要跑一两分钟、跑完还要手动重连。
+  现在退回默认 balancer（最差是站点 403，看得见），闸门验完自动重建配置。
 - 界面：节点标签多了实测带宽（如 `· 320ms · 1.2MB/s`）。
 - 验证：投毒语料 351 条（+18 Hysteria2、+1 分片出站），154 条被接受、全部过 `xray run -test`；
   `full_auto` 改走 leastLoad + costs + fallback，golden 由新增的 `Poison golden` 工作流在云端重新生成。
