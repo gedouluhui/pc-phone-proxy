@@ -314,6 +314,57 @@ class GoogleGate(unittest.TestCase):
             if os.path.exists(path):
                 os.remove(path)
 
+    def test_pin_is_resolved_by_node_key_not_by_tag(self):
+        """pin 里记录的 tag 会漂移，必须用 server:port 反查。
+
+        2026-12-02 实测：google_pin.json 里 tag=g4、key=172.236.227.60，而池子重建后
+        172.236.227.60 变成了 g6、g4 换成了另一颗服务器。只认 tag 就会把 Google
+        钉到一颗**完全没验证过**的节点上，用户看到的就是「AI Studio 地区不支持」。
+        """
+        need_singbox(self)
+        import contextlib
+        import io as _io
+        import google_gate as G
+        import tun_mode
+        nodes = []
+        for i, name in enumerate(list(GOOD)[:4]):
+            ob, _ = parsed(name)
+            nodes.append(dict(ob, tag="g%d" % i))
+        tags = [o["tag"] for o in nodes]
+        pinned = {"outbounds": nodes + [
+            {"type": "urltest", "tag": t, "outbounds": tags,
+             "url": "https://www.gstatic.com/generate_204", "interval": "60s", "tolerance": 400}
+            for t in ("grp-general", "grp-fast", "grp-any")] + [{"type": "direct", "tag": "direct"}]}
+        # 全部 ok，所以「第一颗」和「pin 指向的那颗」结果不同，能区分两种实现
+        verdicts = {G.node_key(n): "ok" for n in nodes}
+        # pin 的 tag 写错（指向 g0），key 指向 g2 的服务器
+        pin = {"tag": "g0", "key": G.node_key(nodes[2]), "at": 1.0,
+               "surfaces": {"gemini": "ok", "aistudio": "ok"}}
+        fd, ppath = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        fd, gpath = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(gpath)
+        fd, pinpath = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        old = (tun_mode.PINNED, G.STORE, tun_mode.GOOGLE_PIN)
+        try:
+            with open(ppath, "w", encoding="utf-8") as f:
+                json.dump(pinned, f)
+            with open(pinpath, "w", encoding="utf-8") as f:
+                json.dump(pin, f)
+            tun_mode.PINNED, G.STORE, tun_mode.GOOGLE_PIN = ppath, gpath, pinpath
+            G.save(verdicts)
+            with contextlib.redirect_stdout(_io.StringIO()):
+                cfg = tun_mode.build_config()
+        finally:
+            tun_mode.PINNED, G.STORE, tun_mode.GOOGLE_PIN = old
+            for x in (ppath, gpath, pinpath):
+                if os.path.exists(x):
+                    os.remove(x)
+        sel = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
+        self.assertEqual(sel["default"], "g2")   # 按 key 反查出来的那颗，不是 tag 写的 g0
+
     def test_tun_google_group_uses_only_ok(self):
         need_singbox(self)
         import contextlib

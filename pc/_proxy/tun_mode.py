@@ -257,19 +257,22 @@ def browser_verified_tags(now=None):
 
 
 def load_google_pin():
-    """读 google_pin.json，返回 pin 的 tag（无法判定时返回 ""）。
+    """读 google_pin.json，返回 (tag, key)。
 
-    tag 会随重建变化，所以文件里同时存了节点身份 key；这里只做「tag 还在不在」的
-    粗校验，真正的可用性由 ai_exit_guard 的运行期实测负责。宁可回退到自动组，
-    也不要拿一个来历不明的 tag 去钉 Google 流量。
+    **必须用 key 反查 tag**：tag 是位置编号（g0..g9），池子一重建就整套重新分配。
+    只认 tag 的话，pin 写着 g4、实际验证过的却是 172.236.227.60（重建后变成 g6），
+    就会把 Google 钉到一颗**完全没验证过**的节点上 —— 2026-12-02 实测正是这样：
+    文件里 tag=g4/key=172.236.227.60，而 g4 已经换成另一颗服务器。
+    返回 ("", "") 表示没有可用 pin。
     """
     try:
         with io.open(GOOGLE_PIN, encoding="utf-8") as f:
             data = json.load(f) or {}
     except Exception:
-        return ""
-    tag = data.get("tag")
-    return tag if isinstance(tag, str) and tag else ""
+        return "", ""
+    tag = data.get("tag") if isinstance(data.get("tag"), str) else ""
+    key = data.get("key") if isinstance(data.get("key"), str) else ""
+    return tag, key
 
 
 def site_selectors(node_tags, defaults, verified=None, have_google_group=True, pins=None):
@@ -418,13 +421,21 @@ def build_config():
         google_ranked = _gate_clean
     GATE_SUMMARY["ok"] = len(_gate_ok)
     GATE_SUMMARY["members"] = len(google_ranked)
-    # 「就用这一颗」：优先 google_pin.json 里 recorded 的那颗（必须仍在 ok 名单里才算数），
-    # 否则取 ok 里的第一颗（google_ranked 已按吞吐/优先级排过）。
-    # 一颗 ok 都没有时返回空 -> 退回 urltest 自动组，至少还有网。
-    _pin_tag = load_google_pin()
+    # 「就用这一颗」：优先那颗粒已经被运行期实测过的出口 —— 用 key（server:port）
+    # 反查当前 tag，因为 tag 会随池子重建重新分配。找不到就把 pin 当没用过。
+    _pin_tag, _pin_key = load_google_pin()
     _ok_tags = [o.get("tag") for o in google_ranked
                 if _gate.get(google_gate.node_key(o)) == "ok" and o.get("tag")]
-    google_pick = _pin_tag if _pin_tag in _ok_tags else (_ok_tags[0] if _ok_tags else "")
+    google_pick = ""
+    if _pin_key:
+        for o in google_ranked:
+            if google_gate.node_key(o) == _pin_key and o.get("tag") in _ok_tags:
+                google_pick = o.get("tag")
+                break
+    if not google_pick and _pin_tag in _ok_tags:
+        google_pick = _pin_tag
+    if not google_pick and _ok_tags:
+        google_pick = _ok_tags[0]
     GATE_SUMMARY["pick"] = google_pick
 
     def _usable(pool):
@@ -575,7 +586,11 @@ def build_config():
             # 只有上面那批被污染的域名解析不了，其余照常上网（2026-11-23 实测：
             # DoH 出口挂掉时 GitHub/B站全部打不开，根因就在这一个默认值）。
             "final": "local",
-            "strategy": "prefer_ipv4",
+            # ipv4_only 而不是 prefer_ipv4：这台机器的公网 IPv6 是「有地址但出不去」
+            # （实测本机 v6 就是 TUN 自己的 fdfe:，经隧道访问 v6 站点直接 SSL EOF）。
+            # prefer_ipv4 会把 AAAA 一起返回，浏览器做 Happy Eyeballs 时会先撞一次
+            # 必失败的 v6 连接，页面就卡住几秒甚至直接报错。只发 A 记录最稳。
+            "strategy": "ipv4_only",
         },
         "inbounds": [{
             "type": "tun",
