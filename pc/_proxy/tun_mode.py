@@ -346,6 +346,7 @@ def build_config():
     # 写死 IP：用户每跑一次「重新扫描节点」，这里就自动跟着换，不会失配。
     deep = {}
     deep_loc = {}
+    deep_github = set()
     try:
         with io.open(A.data("node_deep.json"), encoding="utf-8") as f:
             for row in (json.load(f) or {}).get("rows") or []:
@@ -355,6 +356,8 @@ def build_config():
                 loc = str(row.get("loc") or "").upper()
                 if loc:
                     deep_loc[server] = loc
+                if row.get("github_ok"):
+                    deep_github.add(server)
     except Exception:
         deep = {}
 
@@ -492,13 +495,17 @@ def build_config():
              # 默认钉到闸门判 ok 的那一颗，而不是 urltest：见 GOOGLE_PIN 的注释。
              "default": google_pick or "grp-google-auto",
              "interrupt_exist_connections": True},
-            # 默认出口。以前 route.final 直接指向 urltest 组 grp-any，它按延迟选，
-            # 选中一颗「gstatic 通、真实站点不通」的节点时，所有没被站点规则接管的
-            # 流量会一起挂掉（2026-12-02 实测 grp-any=g2，github.com 直接失败）。
-            # 换成 selector：默认值可钉、可被 ai_exit_guard 在运行期热切换。
+            # 默认出口 = 普通流量，**不跟着 AI 那颗钉**。
+            #
+            # AI 组必须钉死一颗（地区闸门跟 IP 走，换来换去会让 Gemini 会话翻车），
+            # 但普通流量恰恰相反：免费节点几分钟就死一颗，钉死一颗等于「它一死，
+            # 全网上不去」，2026-12-03 实测就卡在 41 KB/s 的那颗上。
+            # 所以这里默认指向 grp-any（urltest，60 秒重测、按延迟自动切），
+            # 但成员已经按「能上 github」筛过 —— 2026-12-02 那次 grp-any=g2 的坑
+            # 是「gstatic 通、真实站点不通」，靠成员过滤而不是靠钉死来解决。
             {"type": "selector", "tag": "grp-main",
              "outbounds": main_members,
-             "default": google_pick or "grp-any",
+             "default": "grp-any",
              "interrupt_exist_connections": True}]
 
     # Amazon 单独一组，探针用 aws.amazon.com/robots.txt（13KB）。gstatic 探出来的
@@ -582,6 +589,21 @@ def build_config():
     if stale:
         outbounds = [o for o in outbounds if o.get("tag") not in _site_tags]
         log("重建 %d 个站点选择器（pinned 里已有同名分组，按新状态覆盖）" % len(stale))
+
+    # grp-any 的探针是 gstatic 的 204，只能证明「能连 Google」，证明不了「真实站点
+    # 过不过」。deep 里逐个测过 github，有数据时按它收窄成员（至少留 2 颗），
+    # 这样普通流量既能享受 urltest 的秒级故障转移，又不会被一颗「假活」节点拖死。
+    if deep_github:
+        for _ob in outbounds:
+            if _ob.get("tag") != "grp-any" or not _ob.get("outbounds"):
+                continue
+            _by_tag = {o.get("tag"): str(o.get("server") or "").lower() for o in outbounds}
+            _keep = [t for t in _ob["outbounds"] if _by_tag.get(t) in deep_github]
+            if 2 <= len(_keep) < len(_ob["outbounds"]):
+                log("grp-any 成员按 github 可达性收窄: %d -> %d"
+                    % (len(_ob["outbounds"]), len(_keep)))
+                _ob["outbounds"] = _keep
+            break
 
     cfg = {
         "log": {"level": "warn", "timestamp": True},

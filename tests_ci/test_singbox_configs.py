@@ -427,6 +427,77 @@ class GoogleGate(unittest.TestCase):
         sel = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
         self.assertEqual(sel["default"], "g1")   # 900 KB/s 那颗，而不是 pin 写的 g0
 
+    def test_general_traffic_is_not_pinned_to_the_ai_node(self):
+        """AI 钉一颗（地区门槛跟 IP 走），普通流量必须回到 urltest。
+
+        2026-12-03 实测：两者都钉在同一颗上，那颗掉到 41 KB/s 之后，AI 之外的
+        所有站点一起变慢，而池里还有能上 github 的节点没人用。
+        同时锁住成员过滤：gstatic 通但 github 不通的节点不许进 grp-any。
+        """
+        need_singbox(self)
+        import contextlib
+        import io as _io
+        import google_gate as G
+        import tun_mode
+        nodes = []
+        for i, name in enumerate(list(GOOD)[:3]):
+            ob, _ = parsed(name)
+            nodes.append(dict(ob, tag="g%d" % i))
+        tags = [o["tag"] for o in nodes]
+        pinned = {"outbounds": nodes + [
+            {"type": "urltest", "tag": t, "outbounds": tags,
+             "url": "https://www.gstatic.com/generate_204", "interval": "60s", "tolerance": 400}
+            for t in ("grp-general", "grp-fast", "grp-any")] + [{"type": "direct", "tag": "direct"}]}
+        verdicts = {G.node_key(n): "ok" for n in nodes}
+        pin = {"tag": "g0", "key": G.node_key(nodes[0]), "at": 1.0,
+               "surfaces": {"gemini": "ok", "aistudio": "ok"}}
+        # g2 的 github 不通（模拟「gstatic 能过、真实站点过不去」）
+        deep = {"rows": [
+            {"server": nodes[0]["server"], "port": nodes[0]["server_port"],
+             "dl_status": 200, "dl_kbps": 300, "github_ok": True},
+            {"server": nodes[1]["server"], "port": nodes[1]["server_port"],
+             "dl_status": 200, "dl_kbps": 200, "github_ok": True},
+            {"server": nodes[2]["server"], "port": nodes[2]["server_port"],
+             "dl_status": 200, "dl_kbps": 900, "github_ok": False},
+        ]}
+        paths = []
+        for payload in (pinned, pin, deep):
+            fd, tmp = tempfile.mkstemp(suffix=".json")
+            os.close(fd)
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(payload, f)
+            paths.append(tmp)
+        ppath, pinpath, deeppath = paths
+        fd, gpath = tempfile.mkstemp(suffix=".json")
+        os.close(fd)
+        os.remove(gpath)
+        old = (tun_mode.PINNED, G.STORE, tun_mode.GOOGLE_PIN, tun_mode.A.data)
+        old_data = tun_mode.A.data
+
+        def data_path(*parts):
+            if parts == ("node_deep.json",):
+                return deeppath
+            return old_data(*parts)
+
+        try:
+            tun_mode.PINNED, G.STORE, tun_mode.GOOGLE_PIN = ppath, gpath, pinpath
+            G.save(verdicts)
+            with mock.patch.object(tun_mode.A, "data", side_effect=data_path), \
+                    contextlib.redirect_stdout(_io.StringIO()):
+                cfg = tun_mode.build_config()
+        finally:
+            tun_mode.PINNED, G.STORE, tun_mode.GOOGLE_PIN, tun_mode.A.data = old
+            for x in paths + [gpath]:
+                if os.path.exists(x):
+                    os.remove(x)
+        main = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-main")
+        self.assertEqual(main["default"], "grp-any")
+        anygroup = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-any")
+        self.assertNotIn("g2", anygroup["outbounds"])   # github 不通，不许进
+        self.assertIn("g0", anygroup["outbounds"])
+        ai = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
+        self.assertEqual(ai["default"], "g2")           # AI 仍挑最快的合格那颗
+
     def test_tun_google_group_uses_only_ok(self):
         need_singbox(self)
         import contextlib
