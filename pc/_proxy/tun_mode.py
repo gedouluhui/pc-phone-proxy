@@ -434,6 +434,20 @@ def build_config():
                 break
     if not google_pick and _pin_tag in _ok_tags:
         google_pick = _pin_tag
+    # 「稳定优先」不等于「钉死在一颗慢节点上」：pin 可能已经明显变慢，而池里
+    # 有同样过闸门、快得多的节点。deep 里的 dl_kbps 是实测吞吐，直接用，
+    # 不额外消耗流量。倍率定 2 倍：避免在两个差不多的节点之间来回跳。
+    if google_pick and _ok_tags:
+        _fastest = _ok_tags[0]          # google_ranked 已按深测吞吐降序
+        if _fastest != google_pick:
+            cur_kbps = _speed(next((o for o in google_ranked
+                                    if o.get("tag") == google_pick), {}))
+            fast_kbps = _speed(next((o for o in google_ranked
+                                     if o.get("tag") == _fastest), {}))
+            if fast_kbps > 0 and (cur_kbps <= 0 or fast_kbps >= 2 * cur_kbps):
+                print("[ai] %s 实测 %.0f KB/s，改用更快的 %s（%.0f KB/s）"
+                      % (google_pick, cur_kbps, _fastest, fast_kbps))
+                google_pick = _fastest
     if not google_pick and _ok_tags:
         google_pick = _ok_tags[0]
     GATE_SUMMARY["pick"] = google_pick
