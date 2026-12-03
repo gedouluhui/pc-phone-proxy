@@ -556,6 +556,14 @@ class RescanDecision(unittest.TestCase):
     def test_stale_pool_triggers(self):
         self.assertIsNotNone(self.d(deep_mtime=self.now - 25 * 3600))
 
+    def test_critical_pool_retries_on_short_gap(self):
+        # 只剩 0/1 个出口时，20 分钟就能再试一次；否则用户会在最后那颗半死节点上
+        # 干等 3 小时（2026-12-03 实测 41 KB/s）。
+        self.assertIsNotNone(self.d(google_live=1, last_rescan=self.now - 1500))
+        self.assertIsNone(self.d(google_live=1, last_rescan=self.now - 600))
+        # 池子还健康时别打扰：仍然按 3 小时走
+        self.assertIsNone(self.d(google_live=5, last_rescan=self.now - 1500))
+
     def test_gap_and_running_block(self):
         self.assertIsNone(self.d(google_live=0, last_rescan=self.now - 600))
         self.assertIsNone(self.d(google_live=0, running=True))

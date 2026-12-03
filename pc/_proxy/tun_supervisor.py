@@ -138,6 +138,10 @@ RESCAN_LOCK = A.data("rescan.lock")
 HEALTH = A.data("logs", "pool_health.json")
 HEALTH_EVERY = 15 * 60        # 每 15 分钟量一次「能上 Google 的出口还剩几个」
 RESCAN_GAP = 3 * 3600         # 两次自动重扫至少间隔 3 小时
+# 出口快死光时的重扫间隔。2026-12-03 实测：19:05 新池只剩 1 个能连上，
+# 被拒后要再等 3 小时才重试，期间整个人就卡在最后那颗半死的节点上
+# （实测 41 KB/s，TLS 握手还会超时）。这时候多试几次的成本远低于干等。
+RESCAN_GAP_URGENT = 20 * 60
 RESCAN_STALE = 24 * 3600      # 节点池超过 24 小时没刷新就重扫
 GOOGLE_MIN = 3                # 能上 Gemini 的出口少于这个数就重扫
 
@@ -204,7 +208,11 @@ def decide_rescan(now, deep_mtime, google_live, last_rescan, running, requested=
         return None
     if requested:
         return "用户/维护请求重扫"
-    if now - (last_rescan or 0) < RESCAN_GAP:
+    # 只剩 <=1 个出口能上 Gemini 时，3 小时的间隔没有意义：那颗节点随时会死，
+    # 而用户此刻就在用它。改成 20 分钟一轮，pool 一有新血就能早点换过去。
+    critical = google_live is not None and google_live <= 1
+    gap = RESCAN_GAP_URGENT if critical else RESCAN_GAP
+    if now - (last_rescan or 0) < gap:
         return None
     if google_live is not None and google_live < GOOGLE_MIN:
         return "能上 Gemini 的出口只剩 %d 个" % google_live
