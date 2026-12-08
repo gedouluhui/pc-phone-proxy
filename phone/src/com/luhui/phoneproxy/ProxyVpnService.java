@@ -120,6 +120,9 @@ public class ProxyVpnService extends VpnService {
     /** 每次 startMaintenance 自增；旧维护线程看到代号变化就退出。 */
     private final AtomicInteger maintGen = new AtomicInteger();
     private volatile long lastReloadAt = 0;
+    /** 隧道刚连通的时间点：之后 NETWORK_SETTLE_MS 内忽略网络变化重建。 */
+    private volatile long vpnUpAt = 0;
+    private static final long NETWORK_SETTLE_MS = 12000L;
     /** 本进程是否已经为「AI 出口已验证」强制重建过（只允许一次，防止闸门循环）。 */
     private volatile boolean aiReloadDone = false;
     /** 最近几次自动重建的时间戳。用来识别「重建 → 网络变化 → 再重建」的死循环。 */
@@ -391,6 +394,7 @@ public class ProxyVpnService extends VpnService {
             runningNode = sel != null ? sel.name
                     : ("自动选线（" + members.size() + " 个可用节点）");
             setState(STATE_RUNNING, "已连接 · " + runningNode);
+            vpnUpAt = System.currentTimeMillis();
             registerUnderlyingNetwork();
             log("VPN 已启动，国内外自动分流"
                     + ("auto".equals(selection)
@@ -835,7 +839,12 @@ public class ProxyVpnService extends VpnService {
                     coreRecovery.onPoll(true, now);
                 }
                 String networkChange = networkDebouncer.due(now);
-                if (networkChange != null && state == STATE_RUNNING) {
+                if (networkChange != null && state == STATE_RUNNING
+                        && now - vpnUpAt < NETWORK_SETTLE_MS) {
+                    // 刚建好隧道的那几秒，系统会补发一堆网络能力回调。
+                    // 这个窗口内一律不重建：真机上的自触发循环就是从这里进来的。
+                    log("刚连接，忽略一次网络变化");
+                } else if (networkChange != null && state == STATE_RUNNING) {
                     if (NetworkDebouncer.LOST.equals(networkChange)) {
                         log("底层网络已断开，等待网络恢复后重建…");
                     } else {
@@ -1168,7 +1177,12 @@ public class ProxyVpnService extends VpnService {
         // caps 是 null，上一版只在 caps != null 时判断，等于没判 —— 于是每次
         // startVpn 都被回调一次、算成「底层网络变化」，重建又一次把它拉起来，
         // 循环就是这么来的（2026-12-08 用户手机的日志）。
+        if (caps == null) caps = capsOf(network);   // 统一：onAvailable 也补上能力
         if (isOwnVpn(network, caps)) return;
+        // 指纹必须对同一个网络稳定。onAvailable 传 null caps、随后
+        // onCapabilitiesChanged 带 wifi —— 如果只在有 caps 时才追加 ":wifi"，
+        // 同一个网络会算出两个指纹，必然被当成「底层网络变化」，重建一次，
+        // 重建又触发一轮（2026-12-08 真机就是每 3~5 秒一轮）。
         StringBuilder fingerprint = new StringBuilder(network.toString());
         if (caps != null) {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) fingerprint.append(":wifi");
