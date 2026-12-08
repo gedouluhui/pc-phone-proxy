@@ -1107,11 +1107,30 @@ public class ProxyVpnService extends VpnService {
         }
     }
 
+    /** 拿 NetworkCapabilities。onAvailable 只给 Network，不带能力，必须自己查。 */
+    private NetworkCapabilities capsOf(Network network) {
+        try {
+            ConnectivityManager cm = (ConnectivityManager) getSystemService(CONNECTIVITY_SERVICE);
+            return cm == null ? null : cm.getNetworkCapabilities(network);
+        } catch (Throwable ignored) {
+            return null;
+        }
+    }
+
+    /** 这个 Network 是不是我们自己的隧道接口。 */
+    private boolean isOwnVpn(Network network, NetworkCapabilities caps) {
+        if (network == null) return false;
+        NetworkCapabilities c = caps != null ? caps : capsOf(network);
+        return c != null && c.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+    }
+
     private void applyUnderlying(Network network, NetworkCapabilities caps) {
         if (network == null || state != STATE_RUNNING) return;
-        // 自己的 VPN 网卡不是「底层网络」：把它当成变化会让每次启动都触发一次重建，
-        // 重建又拉起 VPN、又变化一次 —— 无限循环。
-        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
+        // 自己的 VPN 网卡不是「底层网络」。这里必须自己查能力：onAvailable 传进来的
+        // caps 是 null，上一版只在 caps != null 时判断，等于没判 —— 于是每次
+        // startVpn 都被回调一次、算成「底层网络变化」，重建又一次把它拉起来，
+        // 循环就是这么来的（2026-12-08 用户手机的日志）。
+        if (isOwnVpn(network, caps)) return;
         StringBuilder fingerprint = new StringBuilder(network.toString());
         if (caps != null) {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) fingerprint.append(":wifi");
@@ -1137,6 +1156,8 @@ public class ProxyVpnService extends VpnService {
 
     private void underlyingLost(Network network) {
         if (network == null || !network.equals(underlyingNetwork)) return;
+        // 自己隧道的 onLost 也不是「底层网络断了」。
+        if (isOwnVpn(network, null)) return;
         underlyingNetwork = null;
         fingerprintedNetwork = null;
         underlyingDown = true;
