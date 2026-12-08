@@ -716,6 +716,10 @@ public final class NodeConfigCodec {
                 .put("domains", cnDomains)
                 .put("skipFallback", true));
         servers.put("https://1.1.1.1/dns-query");
+        // 兜底：DoH 走的是当前出口，出口连不上 1.1.1.1 时（免费节点常见）所有非国内
+        // 域名都解析不出来，表现是「页面一直转圈」。电脑端的做法是 final=local
+        // （DoH 失败就退回系统 DNS），Xray 里等价于追加一个 localhost。
+        servers.put("localhost");
         cfg.put("dns", new JSONObject()
                 .put("servers", servers)
                 .put("queryStrategy", "UseIPv4"));
@@ -724,7 +728,9 @@ public final class NodeConfigCodec {
         JSONObject tun = new JSONObject()
                 .put("tag", "tun-in")
                 .put("protocol", "tun")
-                .put("settings", new JSONObject().put("name", "xray0").put("mtu", 1500))
+                // 必须和 VpnService.Builder.setMtu 一致（1400）。两处不一致时以小的为准，
+                // 但只改一处会让人以后误以为还是 1500 —— 见 ProxyVpnService 里的说明。
+                .put("settings", new JSONObject().put("name", "xray0").put("mtu", 1400))
                 .put("sniffing", new JSONObject()
                         .put("enabled", true)
                         // 不嗅探 quic 的话，走 UDP/443 的流量拿不到域名，
@@ -842,9 +848,12 @@ public final class NodeConfigCodec {
                     .put("subjectSelector", subjects)
                     .put("pingConfig", new JSONObject()
                             .put("destination", "https://www.gstatic.com/generate_204")
-                            .put("interval", "3m")
-                            .put("sampling", 3)
-                            .put("timeout", "6s")));
+                            // 60 秒一轮，跟电脑端的 urltest 对齐。免费节点几分钟就死一颗，
+                            // 3 分钟一轮意味着坏节点最多还能被选中 3 分钟 —— 用户感知就是
+                            // 「刚连上还行，过一会儿网页全卡」。sampling 2 把探测量压回来。
+                            .put("interval", "60s")
+                            .put("sampling", 2)
+                            .put("timeout", "4s")));
             routing.put("balancers", balancers);
             JSONArray aiDomains = new JSONArray();
             for (String d : RoutingPolicy.AI_DOMAINS) aiDomains.put("domain:" + d);

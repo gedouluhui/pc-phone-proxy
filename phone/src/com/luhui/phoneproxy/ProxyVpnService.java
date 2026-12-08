@@ -956,7 +956,10 @@ public class ProxyVpnService extends VpnService {
                 .addRoute("::", 0)
                 .addDnsServer("8.8.8.8")
                 .addDnsServer("1.1.1.1")
-                .setMtu(1500)
+                // 1400 不是随便定的：电脑端 TUN 就是 1400。VPN 要在每个 1500 字节的
+                // 包里再套一层协议头，出口路径 MTU 只有 1400~1492 时大包会被黑洞，
+                // 表现就是「握手成功、小页面能开、大响应一直转圈」。
+                .setMtu(1400)
                 .addDisallowedApplication(getPackageName());  // 内核出站与测速绕过 TUN，防回环
         String raw = SecureStore.get(this, "allowed_apps");
         if (raw != null) {
