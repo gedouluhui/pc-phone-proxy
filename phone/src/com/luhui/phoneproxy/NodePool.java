@@ -87,15 +87,29 @@ public final class NodePool {
     }
 
     private static final String KEY_LAST_AUTO_GATE = "last_auto_gate";
+    private static final String KEY_LAST_AUTO_OK = "last_auto_gate_ok";
     private static final long AUTO_GATE_GAP_MS = 24L * 3600 * 1000;
+    /** 上次一个合格节点都没验出来时的重试间隔。 */
+    private static final long AUTO_GATE_RETRY_MS = 30L * 60 * 1000;
 
-    /** 自动 AI 闸门一天最多一次（每次约 12 节点 × 2 个探针）。 */
+    /**
+     * 自动 AI 闸门：验出过合格节点就 24 小时一次；一个都没验出来则 30 分钟重试。
+     *
+     * 原来不分结果一律 24 小时。免费节点几小时就换一批，早上验出 0 个合格，
+     * 当天就再也不会试了 —— 用户看到的是「AI 一直走通用出口」。
+     */
     public static boolean autoGateDue(Context ctx) {
-        return System.currentTimeMillis() - prefs(ctx).getLong(KEY_LAST_AUTO_GATE, 0) >= AUTO_GATE_GAP_MS;
+        long gap = prefs(ctx).getLong(KEY_LAST_AUTO_OK, 1) > 0 ? AUTO_GATE_GAP_MS : AUTO_GATE_RETRY_MS;
+        return System.currentTimeMillis() - prefs(ctx).getLong(KEY_LAST_AUTO_GATE, 0) >= gap;
     }
 
     public static void markAutoGate(Context ctx) {
         prefs(ctx).edit().putLong(KEY_LAST_AUTO_GATE, System.currentTimeMillis()).apply();
+    }
+
+    /** 记录这次闸门的合格数量，决定下一次的间隔。 */
+    public static void markAutoGateResult(Context ctx, int okCount) {
+        prefs(ctx).edit().putLong(KEY_LAST_AUTO_OK, Math.max(0, okCount)).apply();
     }
 
     /** 30 分钟内实测可用的节点，按综合评分升序（延迟 + 带宽，见 {@link #score}）。 */

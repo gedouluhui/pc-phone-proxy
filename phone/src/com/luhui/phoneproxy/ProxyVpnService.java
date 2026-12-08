@@ -760,6 +760,7 @@ public class ProxyVpnService extends VpnService {
                 }
                 boolean terminated = TaskControl.shutdownAndAwait(control, 15 * 60_000, pool);
                 if (!terminated || control.isCancelled()) return;
+                NodePool.markAutoGateResult(this, ok.get());
                 if (ok.get() > 0 && state == STATE_RUNNING && !configHasCg
                         && "auto".equals(currentSelection)) {
                     // 一次进程只允许为「AI 刚刚验证通过」强制重建一次。
