@@ -118,6 +118,10 @@ public class ProxyVpnService extends VpnService {
     /** 每次 startMaintenance 自增；旧维护线程看到代号变化就退出。 */
     private final AtomicInteger maintGen = new AtomicInteger();
     private volatile long lastReloadAt = 0;
+    /** 最近几次自动重建的时间戳。用来识别「重建 → 网络变化 → 再重建」的死循环。 */
+    private final java.util.ArrayDeque<Long> reloadTimes = new java.util.ArrayDeque<>();
+    private static final long LOOP_WINDOW_MS = 90L * 1000;
+    private static final int LOOP_MAX_RELOADS = 3;
     /** 当前内核里的出口（Node.key），维护线程据此判断要不要重建。 */
     private final Set<String> memberKeys = Collections.synchronizedSet(new HashSet<String>());
     /** 当前配置的兜底出口（Node.key）与它当时的评分，测速后据此判断要不要换。 */
@@ -134,6 +138,9 @@ public class ProxyVpnService extends VpnService {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent != null ? intent.getAction() : ACTION_START;
+        // 用户主动启动 = 重置熔断计数：上一轮可能是「循环被暂停」的状态，
+        // 不清掉的话用户再点启动也重建不了。
+        if (ACTION_START.equals(action)) reloadTimes.clear();
 
         if (ACTION_STOP.equals(action)) {
             int session = lifecycle.stop();
@@ -590,6 +597,19 @@ public class ProxyVpnService extends VpnService {
             if (starting || state != STATE_RUNNING) return;
             long now = System.currentTimeMillis();
             if (!force && now - lastReloadAt < RELOAD_MIN_GAP_MS) return;
+            // 熔断：force 会绕过上面的最小间隔，而「自己的 VPN 网卡被当成底层网络变化」
+            // 会让 startVpn -> onChange -> force reload -> startVpn 变成无限循环
+            // （2026-12-08 用户手机就是一直「已连接 → 重建出口」）。
+            // 90 秒内已经重建 3 次就不再自动重建，宁可停在当前出口也不要转圈。
+            while (!reloadTimes.isEmpty() && now - reloadTimes.peekFirst() > LOOP_WINDOW_MS) {
+                reloadTimes.pollFirst();
+            }
+            if (reloadTimes.size() >= LOOP_MAX_RELOADS) {
+                log("检测到重建循环（90 秒内已重建 " + reloadTimes.size()
+                        + " 次），暂停自动重建，保持当前出口");
+                return;
+            }
+            reloadTimes.addLast(now);
             int expected = lifecycle.currentId();
             final LifecycleState.Session session = lifecycle.begin(expected);
             if (session == null) return; // STOP or a newer session won the race
@@ -1089,6 +1109,9 @@ public class ProxyVpnService extends VpnService {
 
     private void applyUnderlying(Network network, NetworkCapabilities caps) {
         if (network == null || state != STATE_RUNNING) return;
+        // 自己的 VPN 网卡不是「底层网络」：把它当成变化会让每次启动都触发一次重建，
+        // 重建又拉起 VPN、又变化一次 —— 无限循环。
+        if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return;
         StringBuilder fingerprint = new StringBuilder(network.toString());
         if (caps != null) {
             if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) fingerprint.append(":wifi");
