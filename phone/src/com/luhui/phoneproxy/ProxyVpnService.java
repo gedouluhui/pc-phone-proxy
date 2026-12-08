@@ -118,6 +118,8 @@ public class ProxyVpnService extends VpnService {
     /** 每次 startMaintenance 自增；旧维护线程看到代号变化就退出。 */
     private final AtomicInteger maintGen = new AtomicInteger();
     private volatile long lastReloadAt = 0;
+    /** 本进程是否已经为「AI 出口已验证」强制重建过（只允许一次，防止闸门循环）。 */
+    private volatile boolean aiReloadDone = false;
     /** 最近几次自动重建的时间戳。用来识别「重建 → 网络变化 → 再重建」的死循环。 */
     private final java.util.ArrayDeque<Long> reloadTimes = new java.util.ArrayDeque<>();
     private static final long LOOP_WINDOW_MS = 90L * 1000;
@@ -140,7 +142,10 @@ public class ProxyVpnService extends VpnService {
         String action = intent != null ? intent.getAction() : ACTION_START;
         // 用户主动启动 = 重置熔断计数：上一轮可能是「循环被暂停」的状态，
         // 不清掉的话用户再点启动也重建不了。
-        if (ACTION_START.equals(action)) reloadTimes.clear();
+        if (ACTION_START.equals(action)) {
+            reloadTimes.clear();
+            aiReloadDone = false;
+        }
 
         if (ACTION_STOP.equals(action)) {
             int session = lifecycle.stop();
@@ -729,10 +734,14 @@ public class ProxyVpnService extends VpnService {
                 if (!terminated || control.isCancelled()) return;
                 if (ok.get() > 0 && state == STATE_RUNNING && !configHasCg
                         && "auto".equals(currentSelection)) {
-                    if (reloadOnSuccess) {
-                        lastReloadAt = 0;
-                        requestReload("AI 出口已验证");
-                    } else {
+                    // 一次进程只允许为「AI 刚刚验证通过」强制重建一次。
+                    // 原来这里把 lastReloadAt 清零再重建，等于每次闸门成功都绕过 8 分钟
+                    // 防抖；只要重建后的配置里仍然没有 cg 节点（configHasCg=false），
+                    // 下一轮闸门又会成功、又清一次 —— 第二个无限循环。
+                    if (reloadOnSuccess && !aiReloadDone) {
+                        aiReloadDone = true;
+                        requestReload("AI 出口已验证", true);
+                    } else if (!reloadOnSuccess) {
                         log("点「断开」再「启动」或等后台维护，AI 合格出口就会生效");
                     }
                 }
