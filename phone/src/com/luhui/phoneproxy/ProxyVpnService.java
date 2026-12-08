@@ -83,6 +83,8 @@ public class ProxyVpnService extends VpnService {
 
     /** 启动时至少要有这么多新鲜可用节点才跳过实测；实测时找到这么多就先连上。 */
     private static final int START_ENOUGH = 6;
+    /** 上次成功连接用的节点 key，断开再启动时先直接探它。 */
+    private static final String KEY_LAST_GOOD = "last_good_node";
     private static final long START_TEST_BUDGET_MS = 45000L;
     private static final long START_REFRESH_BUDGET_MS = 120000L;
     private static final long MEASURE_BUDGET_MS = 240000L;
@@ -248,9 +250,33 @@ public class ProxyVpnService extends VpnService {
             List<ConfigBuilder.Node> nodes = ConfigBuilder.loadNodes(this);
             logPool(nodes);
 
-            // 1) 只信本机实测。新鲜可用的不够就先测（够 START_ENOUGH 个就先连，其余后台测完）
+            // 1) 只信本机实测。**只要有一颗新鲜可用就先连上**，不再要求凑够 START_ENOUGH。
+            //    2026-12-08 实测：断开再启动时这里要求 6 颗，凑不够就阻塞测 45 秒，
+            //    测完还是 0 颗（网络刚切换时的抖动把整池判死）→ 又去公开源抓 1~3 分钟。
+            //    用户看到的就是「重启要等两分钟」。先连上再后台补，才是对的顺序。
             List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, nodes);
-            if (alive.size() < START_ENOUGH && !nodes.isEmpty()) {
+
+            // 0) 一颗都不剩：先沿用上次连成功的那颗直接探一次（一次探测，几百毫秒），
+            //    通了就不必重测整池、更不必重抓。断开再启动命中的就是这个分支。
+            if (alive.isEmpty() && !nodes.isEmpty()) {
+                String lastKey = getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE)
+                        .getString(KEY_LAST_GOOD, "");
+                if (!lastKey.isEmpty()) {
+                    for (ConfigBuilder.Node n : nodes) {
+                        if (!n.key.equals(lastKey)) continue;
+                        long ms = NodeTester.coreProbe(n.outbound, session.control);
+                        ensureCurrent(session);
+                        if (ms > 0) {
+                            NodeHealth.record(this, n.key, ms);
+                            alive = NodePool.aliveFresh(this, nodes);
+                            log("沿用上次连接的节点 " + n.name + "（" + ms + "ms）");
+                        }
+                        break;
+                    }
+                }
+            }
+
+            if (alive.isEmpty() && !nodes.isEmpty()) {
                 setState(STATE_CONNECTING, "正在本机实测 " + nodes.size() + " 个节点…");
                 log("在当前网络下实测节点（直连测，不经过代理）；找到 " + START_ENOUGH
                         + " 个可用就先连上，其余后台继续测…");
@@ -285,6 +311,8 @@ public class ProxyVpnService extends VpnService {
 
             List<ConfigBuilder.Node> members = NodePool.runtimeMembers(alive, nodes, selection);
             ConfigBuilder.Node best = alive.get(0);
+            getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_LAST_GOOD, best.key).apply();
             String fallback = "proxy-" + best.tag;
 
             int gated = 0;
