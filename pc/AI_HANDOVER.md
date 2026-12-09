@@ -450,3 +450,24 @@ aws.amazon.com/quick/download/）：
 成员是全部节点 + gai；`AMAZON_DL`（amazon.com / amazonaws.com / awsstatic.com
 等）走这个组。改完首页从 30s/12 KB/s 变成 5.3s/79 KB/s，但池子本身对 AWS
 只有 10~80 KB/s，大文件依旧慢 —— 这是免费节点的上限。
+
+### 追加（2026-12-08）：便携包的四条新约束
+
+1. **进程归属不能只看身份记录**。`config_transaction` 提交时会原子重命名配置、回滚时又改回内容，
+   身份记录里的 `config_sha256` 必然过期。`matches()` 现在只要**完整命令行逐字一致**就认；
+   TUN 侧再加一条「管理员 + 可执行文件在本安装目录」的兜底。别把这两条当冗余删掉 ——
+   删了就回到「关闭代理关不掉、端口被占死、TUN 再也起不来」。
+2. **出口进程必须 DETACHED_PROCESS**（`0x00000008 | 0x00000200`）。用 `CREATE_NO_WINDOW`
+   会挂在启动它的控制台上，用户关掉黑窗口代理就没了，而 PAC 还指着它。
+3. **切换模式不要杀维护进程**：`stop_proxy.main(skip_tun=True, keep_maintenance=True)`。
+   一轮 harvest+深测 10~40 分钟，被杀就白跑，节点池会一直停在几天前。
+4. **池子刷新不等于要重建**。`_after_pool_refresh()` 在出口健康时只落盘，不重建；
+   TUN 模式下改写成重建请求，由 supervisor 决定。状态写在 `_proxy/logs/maintenance_status.json`。
+
+### 追加（2026-12-08）：速度与地区闸门是两件事
+
+实测同一批节点：`g0` 1026 kB/s 但 Google 判 err，`g1` 722 kB/s 但 bad，`g7` 很慢却 ok。
+所以 **普通流量按速度选、Google 家族按闸门选**，两条路必须分开：
+电脑端 `grp-main → grp-any`（快）+ `grp-google → 过闸门那颗`；
+手机端同理 —— `balancer`（leastLoad 按实测带宽加权）管普通流量，
+`cg-balancer` / `gg-balancer` 管 ChatGPT 与 Gemini/AI Studio。不要把两边合成一个组。
