@@ -471,3 +471,18 @@ aws.amazon.com/quick/download/）：
 电脑端 `grp-main → grp-any`（快）+ `grp-google → 过闸门那颗`；
 手机端同理 —— `balancer`（leastLoad 按实测带宽加权）管普通流量，
 `cg-balancer` / `gg-balancer` 管 ChatGPT 与 Gemini/AI Studio。不要把两边合成一个组。
+
+### 追加（2026-12-10）：Gemini 的 1060 不是出口问题
+
+现象：Gemini 网页能打开、旧对话能看、图片能传，但**一点发送就弹「尚未在你所在的地区推出 (1060)」**。
+
+同一条出口上实测：`www.google.com/generate_204` 204、`aistudio.google.com` 200、`gemini.google.com/robots.txt` 200
+—— 出口到 Google 完全正常，被拒的是 **Gemini 对登录会话的地区判定**。退出登录再登录即可恢复（2026-12-10 验证）。
+
+三个坑，别再踩：
+
+1. **不要用「页面里有没有 1060」判断地区**。`gemini.google.com/app` 的 HTML 里有 21 处 `1060`，
+   全是功能开关编号（`45810605` 之类），据此判「全部节点 1060」是纯误判。
+2. `google_gate` 的 ok 只代表「出口到 Google 通」（它探 notebooklm 跳转 + AI Studio），
+   **不代表 Gemini 网页可用** —— 1060 是登录后才由前端弹的，匿名探测拿不到。
+3. 用「AI Studio 返回 200」当「Google 出口健康」的判据是可靠的；用它当「Gemini 可用」的判据则不是。
