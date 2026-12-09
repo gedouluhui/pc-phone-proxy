@@ -60,11 +60,17 @@ class SiteSelectorDefaults(unittest.TestCase):
         import tun_mode
         self.T = tun_mode
 
-    def test_group_is_the_default_without_verification(self):
+    def test_site_group_is_the_default_without_verification(self):
+        """没验证过的节点不配当默认值，退回**这个站自己的**探测组。
+
+        2026-12-09：Claude 曾默认走 grp-any（探针是 gstatic），urltest 只看延迟，
+        必然挑中 131.123.13.211 —— 它对 gstatic 是 200、对 claude.ai 是 000。
+        现在每个 AI 站有按自己地址探测的专用组。
+        """
         groups = self.T.site_selectors(["g0", "g1"], {"claude": "g1"}, verified=set())
         claude = next(item for item in groups if item["tag"] == "site-claude")
-        self.assertEqual(claude["default"], "grp-any")
-        self.assertEqual(claude["outbounds"][0], "grp-any")
+        self.assertEqual(claude["default"], "grp-claude")
+        self.assertEqual(claude["outbounds"][0], "grp-claude")
         self.assertIn("g1", claude["outbounds"])
 
     def test_verified_node_wins_over_group(self):

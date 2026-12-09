@@ -276,6 +276,27 @@ def build_config(gen, fast):
             outbounds.append(outbound)
             anytags.append(tag)
             existing_tags.add(tag)
+    # AI 站专用组：分流模式的站点选择器默认取 tags[0]，而那颗节点对某些站可能是
+    # 000 直接超时（实测 131.123.13.211 对 chatgpt/claude/grok/x 全都不通），
+    # 用户看到「某个站打不开」。urltest 用站点自己的地址探测，连不上的自动跳过。
+    # 详见 site_routing.AI_SITE_PROBES 的注释。
+    site_groups = site_routing.selector_outbounds(anytags, {})
+    ai_groups = []
+    if anytags:
+        for _g in site_groups:
+            _site = _g.get("tag")
+            _grp = {"site-chatgpt-codex": "grp-chatgpt",
+                    "site-claude": "grp-claude",
+                    "site-grok": "grp-grok",
+                    "site-x": "grp-x"}.get(_site)
+            if _grp:
+                _g["outbounds"] = [_grp] + [
+                    t for t in (_g.get("outbounds") or []) if t != _grp]
+                _g["default"] = _grp
+        ai_groups = [{"type": "urltest", "tag": _tag,
+                      "outbounds": anytags[:8],
+                      "url": _url, "interval": "120s", "tolerance": 300}
+                     for _tag, _url in site_routing.AI_SITE_PROBES.items()]
     cfg = {
         "log": {"level": "error"},
         # 注意：不要在这里加 dns 段。本机 sing-box 是 1.12+，
@@ -308,7 +329,7 @@ def build_config(gen, fast):
                        # 命令行/快速门仍能挑到两组里当前可用的最快成员（避免整路超时）。
                        {"type": "urltest", "tag": "grp-any", "outbounds": anytags,
                         "url": HEALTH_URL, "interval": "60s", "tolerance": 400}]
-                      + site_routing.selector_outbounds(anytags, {})
+                      + site_groups + ai_groups
                       + outbounds + [{"type": "direct", "tag": "direct"}]),
         "route": {
             # 直连优先（同 TUN）：国内 IP 段一律 direct，域名列表只负责那些

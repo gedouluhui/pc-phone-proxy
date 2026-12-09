@@ -187,6 +187,13 @@ STEAM = [
     "platform.openai.com", "oaistatic.com", "oaiusercontent.com",
     "auth.openai.com", "auth0.openai.com",
 ]
+# 2026-12-09：TUN 的路由规则里 Steam 那条排在最前面（必须在直连判定之前拦下
+# Steam 商店），但它上面把 OpenAI 的域也一起收进了 STEAM —— 那是分流模式时代
+# 「ChatGPT 走 2096 美国出口」的遗留。在 TUN 里这条规则指向的是 grp-any，于是
+# chatgpt.com 在到达 site-chatgpt-codex 之前就被劫走，落到一颗连不上它的节点上
+# （实测 g0 对 chatgpt.com 是 000），用户看到的就是「ChatGPT 打不开」。
+# TUN 用这份「纯 Steam」清单，OpenAI 的域交回站点选择器处理。
+STEAM_TUN = [d for d in STEAM if d not in set(GENERAL)]
 # 必须走「支持 Gemini 的地区」的服务主体。香港 IP 不在支持列表，一旦落到
 # 2086 会被强制跳到 "Available regions" 文档页，连对话都开不了。
 # 优先级最高（仅次于内网/国内直连），不受任何动态/静态组覆盖。

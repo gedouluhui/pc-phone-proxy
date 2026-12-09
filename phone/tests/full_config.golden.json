@@ -4498,11 +4498,23 @@
             "domain:oaiusercontent.com",
             "domain:chatgpt.livekit.cloud",
             "domain:sora.chatgpt.com",
-            "domain:platform.openai.com",
+            "domain:platform.openai.com"
+          ],
+          "network": "tcp,udp"
+        },
+        {
+          "balancerTag": "balancer",
+          "domain": [
             "domain:claude.ai",
             "domain:claude.com",
             "domain:anthropic.com",
-            "domain:claudeusercontent.com",
+            "domain:claudeusercontent.com"
+          ],
+          "network": "tcp,udp"
+        },
+        {
+          "balancerTag": "balancer",
+          "domain": [
             "domain:grok.com",
             "domain:x.com",
             "domain:twitter.com",

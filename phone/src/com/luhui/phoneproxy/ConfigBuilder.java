@@ -218,9 +218,22 @@ public final class ConfigBuilder {
      * 机房 IP 被 Cloudflare 判定不支持地区时是 403 → 判失败。
      * 用 /cdn-cgi/trace 而不是首页：首页对无 UA 的 Go 客户端会走挑战页。
      */
+    /**
+     * 每个 AI 站一组探针（2026-12-09）。原来 ChatGPT 和 Claude 合成一组，要求
+     * 两颗都过才进 AI 池 —— 一颗只过 ChatGPT 的节点因此两边都用不上；
+     * 更要命的是反过来：只过 ChatGPT 的节点不该被派去跑 Claude（会 000/挑战页）。
+     */
     public static final String[] AI_PROBES = {
             "https://chatgpt.com/cdn-cgi/trace",
-            "https://claude.ai/cdn-cgi/trace",
+    };
+
+    public static final String[] CLAUDE_PROBES = {
+            "https://claude.ai/robots.txt",
+    };
+
+    public static final String[] GROK_PROBES = {
+            "https://grok.com/robots.txt",
+            "https://x.com/robots.txt",
     };
 
     /**
@@ -249,6 +262,10 @@ public final class ConfigBuilder {
          * 合成一个开关会让一边的结果把另一边踢出局，两个站点组一起变小。
          */
         public boolean gg;
+        /** 过得了 claude.ai 闸门（2026-12-09：与 ChatGPT 分开，见 cc 的用途）。 */
+        public boolean cc;
+        /** 过得了 grok / x 闸门。 */
+        public boolean cr;
         public final JSONObject outbound; // tag 已改为 proxy-<tag>
 
         Node(String tag, String name, boolean imported, boolean cg, JSONObject outbound) {
@@ -348,9 +365,13 @@ public final class ConfigBuilder {
         // 公开源导入的节点没有 cg 字段，全靠这一步才有资格进 cg-balancer。
         Set<String> gated = loadGateKeys(ctx);
         Set<String> gatedGoogle = loadGoogleGateKeys(ctx);
+        Set<String> gatedClaude = loadClaudeGateKeys(ctx);
+        Set<String> gatedGrok = loadGrokGateKeys(ctx);
         for (Node n : out) {
             if (!n.cg && gated.contains(n.key)) n.cg = true;
             if (!n.gg && gatedGoogle.contains(n.key)) n.gg = true;
+            if (!n.cc && gatedClaude.contains(n.key)) n.cc = true;
+            if (!n.cr && gatedGrok.contains(n.key)) n.cr = true;
             // v3.1：本机实测发现要分片才能连通的节点（SNI 被封），运行与后续测试都带上分片
             try {
                 NodeHealth.Entry h = NodeHealth.get(ctx, n.key);
@@ -631,6 +652,8 @@ public final class ConfigBuilder {
     private static final String KEY_GATE = "gate_ok";
     /** v4.0：Google AI（Gemini / AI Studio）的独立闸门结果。 */
     private static final String KEY_GATE_GG = "gate_gg";
+    private static final String KEY_GATE_CLAUDE = "gate_claude";
+    private static final String KEY_GATE_GROK = "gate_grok";
 
     /** 闸门结果有效期（天）。免费节点换手很快，太久以前的结果反而误导。 */
     // 免费池里的干净 IP 几小时就可能被刷到 403，7 天等于让死节点继续背一周流量。
@@ -648,6 +671,15 @@ public final class ConfigBuilder {
     /** v4.0：Google AI 闸门（与 ChatGPT/Claude 互不影响）。 */
     public static Set<String> loadGoogleGateKeys(Context ctx) {
         return loadGateKeys(ctx, KEY_GATE_GG);
+    }
+
+    /** 2026-12-09：Claude 单独一份；一颗只过 ChatGPT 的节点不该被送去跑 Claude。 */
+    public static Set<String> loadClaudeGateKeys(Context ctx) {
+        return loadGateKeys(ctx, KEY_GATE_CLAUDE);
+    }
+
+    public static Set<String> loadGrokGateKeys(Context ctx) {
+        return loadGateKeys(ctx, KEY_GATE_GROK);
     }
 
     private static Set<String> loadGateKeys(Context ctx, String prefKey) {
@@ -681,6 +713,14 @@ public final class ConfigBuilder {
     /** v4.0：Google AI 闸门结果单独存，不会覆盖 ChatGPT/Claude 的结论。 */
     public static void saveGoogleGate(Context ctx, String key, boolean ok) {
         saveGate(ctx, key, KEY_GATE_GG, ok);
+    }
+
+    public static void saveClaudeGate(Context ctx, String key, boolean ok) {
+        saveGate(ctx, key, KEY_GATE_CLAUDE, ok);
+    }
+
+    public static void saveGrokGate(Context ctx, String key, boolean ok) {
+        saveGate(ctx, key, KEY_GATE_GROK, ok);
     }
 
     private static void saveGate(Context ctx, String key, String prefKey, boolean ok) {
@@ -882,12 +922,17 @@ public final class ConfigBuilder {
         List<JSONObject> proxies = new ArrayList<>();
         Set<String> cgTags = new HashSet<>();
         Set<String> ggTags = new HashSet<>();
+        Set<String> ccTags = new HashSet<>();
+        Set<String> crTags = new HashSet<>();
         for (Node n : nodes) {
             proxies.add(n.outbound);
             if (n.cg) cgTags.add(n.tag);
             if (n.gg) ggTags.add(n.tag);
+            if (n.cc) ccTags.add(n.tag);
+            if (n.cr) crTags.add(n.tag);
         }
-        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, null, null, ggTags);
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, null, null, ggTags,
+                ccTags, crTags);
     }
 
     /** 同上，带 balancer 兜底出站（完整 tag，如 proxy-i3），见 NodeConfigCodec。 */
@@ -897,12 +942,17 @@ public final class ConfigBuilder {
         List<JSONObject> proxies = new ArrayList<>();
         Set<String> cgTags = new HashSet<>();
         Set<String> ggTags = new HashSet<>();
+        Set<String> ccTags = new HashSet<>();
+        Set<String> crTags = new HashSet<>();
         for (Node n : nodes) {
             proxies.add(n.outbound);
             if (n.cg) cgTags.add(n.tag);
             if (n.gg) ggTags.add(n.tag);
+            if (n.cc) ccTags.add(n.tag);
+            if (n.cr) crTags.add(n.tag);
         }
-        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, null, ggTags);
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, null, ggTags,
+                ccTags, crTags);
     }
 
     /** v3.1：再带 leastLoad 代价系数（完整 tag → 系数），见 NodePool.costsFor。 */
@@ -912,12 +962,17 @@ public final class ConfigBuilder {
         List<JSONObject> proxies = new ArrayList<>();
         Set<String> cgTags = new HashSet<>();
         Set<String> ggTags = new HashSet<>();
+        Set<String> ccTags = new HashSet<>();
+        Set<String> crTags = new HashSet<>();
         for (Node n : nodes) {
             proxies.add(n.outbound);
             if (n.cg) cgTags.add(n.tag);
             if (n.gg) ggTags.add(n.tag);
+            if (n.cc) ccTags.add(n.tag);
+            if (n.cr) crTags.add(n.tag);
         }
-        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, costs, ggTags);
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, costs, ggTags,
+                ccTags, crTags);
     }
 
     // ---------------------------------------------------------- 分享链接解析

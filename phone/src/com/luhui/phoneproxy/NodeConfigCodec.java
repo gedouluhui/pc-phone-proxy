@@ -685,7 +685,7 @@ public final class NodeConfigCodec {
     public static String fullConfig(List<JSONObject> proxies, Set<String> cgTags,
                                     String selectedTag, String fallbackTag,
                                     Map<String, Double> costs) throws Exception {
-        return fullConfig(proxies, cgTags, selectedTag, fallbackTag, costs, null);
+        return fullConfig(proxies, cgTags, selectedTag, fallbackTag, costs, null, null, null);
     }
 
     /**
@@ -693,9 +693,18 @@ public final class NodeConfigCodec {
      * 所以 ChatGPT/Claude 与 Gemini/AI Studio 各用一份合格池、各走一个 balancer；
      * Google 池为空时退回默认 balancer（不封），避免「闸门没跑过就整片打不开」。
      */
+    /** 只给 ChatGPT / Google 两组的旧入口：Claude、Grok 按「没有合格节点」处理。 */
     public static String fullConfig(List<JSONObject> proxies, Set<String> cgTags,
                                     String selectedTag, String fallbackTag,
                                     Map<String, Double> costs, Set<String> ggTags)
+            throws Exception {
+        return fullConfig(proxies, cgTags, selectedTag, fallbackTag, costs, ggTags, null, null);
+    }
+
+    public static String fullConfig(List<JSONObject> proxies, Set<String> cgTags,
+                                    String selectedTag, String fallbackTag,
+                                    Map<String, Double> costs, Set<String> ggTags,
+                                    Set<String> claudeTags, Set<String> grokTags)
             throws Exception {
         if (proxies == null || proxies.isEmpty()) {
             throw new IllegalStateException("没有可用节点");
@@ -786,18 +795,34 @@ public final class NodeConfigCodec {
             // ChatGPT / Claude 需要地区合格出口：cgTags 里的节点各复制一份到
             // cg-* 前缀，单独组成 cg-balancer。普通流量用全部节点求最快，
             // AI 域名只用合格池，两者都由 observatory 探活。
-            int cgCount = 0;
-            String cgFallback = null;
-            for (JSONObject ob : proxies) {
-                String tag = ob.optString("tag", "");
-                if (!tag.startsWith("proxy-")) continue;
-                String base = tag.substring(6);
-                if (cgTags == null || !cgTags.contains(base)) continue;
-                JSONObject copy = new JSONObject(ob.toString());
-                copy.put("tag", "cg-" + base);
-                outbounds.put(copy);
-                if (cgFallback == null) cgFallback = "cg-" + base;
-                cgCount++;
+            // 2026-12-09：每个 AI 站一份自己的合格池。
+            // 合成一份的代价是双向的：节点只要缺一个站的资格就整组进不来（可用节点变少），
+            // 而进来之后又会被派去跑它没验证过的站（Claude 落到只过 ChatGPT 的节点 → 000）。
+            String[][] AI_SITES = {{"cg", "chatgpt"}, {"cc", "claude"}, {"cr", "grok"}};
+            Map<String, Set<String>> siteTags = new HashMap<>();
+            siteTags.put("chatgpt", cgTags);
+            siteTags.put("claude", claudeTags);
+            siteTags.put("grok", grokTags);
+            Map<String, Integer> siteCount = new HashMap<>();
+            Map<String, String> siteFallback = new HashMap<>();
+            for (String[] site : AI_SITES) {
+                String prefix = site[0];
+                Set<String> want = siteTags.get(site[1]);
+                int n = 0;
+                String fb = null;
+                for (JSONObject ob : proxies) {
+                    String tag = ob.optString("tag", "");
+                    if (!tag.startsWith("proxy-")) continue;
+                    String base = tag.substring(6);
+                    if (want == null || !want.contains(base)) continue;
+                    JSONObject copy = new JSONObject(ob.toString());
+                    copy.put("tag", prefix + "-" + base);
+                    outbounds.put(copy);
+                    if (fb == null) fb = prefix + "-" + base;
+                    n++;
+                }
+                siteCount.put(prefix, n);
+                siteFallback.put(prefix, fb);
             }
             // v4.0：Google AI 单独一份合格池（Gemini / AI Studio 的地区判定与
             // Cloudflare 那套完全独立，合成一个开关会让两边互相踢出局）。
@@ -821,14 +846,17 @@ public final class NodeConfigCodec {
                     .put("strategy", leastLoad(costs, false));
             if (hasFallback) mainBalancer.put("fallbackTag", fallbackTag);
             JSONArray balancers = new JSONArray().put(mainBalancer);
-            if (cgCount > 0) {
-                subjects.put("cg-");
-                JSONObject cgBalancer = new JSONObject()
-                        .put("tag", "cg-balancer")
-                        .put("selector", new JSONArray().put("cg-"))
+            for (String[] site : AI_SITES) {
+                String prefix = site[0];
+                if (siteCount.get(prefix) == null || siteCount.get(prefix) == 0) continue;
+                subjects.put(prefix + "-");
+                JSONObject siteBalancer = new JSONObject()
+                        .put("tag", prefix + "-balancer")
+                        .put("selector", new JSONArray().put(prefix + "-"))
                         .put("strategy", leastLoad(costs, true));
-                if (cgFallback != null) cgBalancer.put("fallbackTag", cgFallback);
-                balancers.put(cgBalancer);
+                String fb = siteFallback.get(prefix);
+                if (fb != null) siteBalancer.put("fallbackTag", fb);
+                balancers.put(siteBalancer);
             }
             if (ggCount > 0) {
                 subjects.put("gg-");
@@ -855,17 +883,22 @@ public final class NodeConfigCodec {
                             .put("sampling", 2)
                             .put("timeout", "4s")));
             routing.put("balancers", balancers);
-            JSONArray aiDomains = new JSONArray();
-            for (String d : RoutingPolicy.AI_DOMAINS) aiDomains.put("domain:" + d);
-            // 一颗合格节点都没有时，走默认 balancer 而不是 ai-block。
-            //
-            // 原来这里是 ai-block（blackhole）。后果是「装好就连 → ChatGPT/Claude 全部
-            // 转圈打不开」，而闸门要跑一两分钟才出结果、出结果还要用户自己断开重连。
-            // 首次使用的体验就是「这代理没用」。走默认出口最多是被判 403，至少页面有反应；
-            // 闸门出结果后会自动收敛到合格池（见 ProxyVpnService 的 reloadOnSuccess）。
-            rules.put(rule().put("network", "tcp,udp")
-                    .put("domain", aiDomains)
-                    .put("balancerTag", cgCount > 0 ? "cg-balancer" : "balancer"));
+            // 每个站的域名走自己的合格池；没有合格节点时退回默认 balancer，绝不封死
+            // （2026-12-02 的教训：ai-block 会让「装好就连」直接变成「AI 永远转圈」）。
+            String[][] AI_SITE_DOMAINS = {
+                    {"cg", "chatgpt"}, {"cc", "claude"}, {"cr", "grok"}};
+            for (String[] site : AI_SITE_DOMAINS) {
+                String prefix = site[0];
+                String[] list = "cg".equals(prefix) ? RoutingPolicy.AI_CHATGPT_DOMAINS
+                        : "cc".equals(prefix) ? RoutingPolicy.AI_CLAUDE_DOMAINS
+                        : RoutingPolicy.AI_GROK_DOMAINS;
+                JSONArray doms = new JSONArray();
+                for (String d : list) doms.put("domain:" + d);
+                Integer n = siteCount.get(prefix);
+                rules.put(rule().put("network", "tcp,udp")
+                        .put("domain", doms)
+                        .put("balancerTag", n != null && n > 0 ? prefix + "-balancer" : "balancer"));
+            }
             // Gemini / AI Studio 走 Google 合格池；一颗合格的都没有时退回默认
             // balancer 而不是封掉 —— 「闸门没跑过」不应该等于「整片打不开」。
             JSONArray googleAiDomains = new JSONArray();

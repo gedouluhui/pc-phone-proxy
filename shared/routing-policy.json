@@ -275,5 +275,27 @@
     ],
     "dot": "reject",
     "ipv6": "proxy"
-  }
+  },
+  "ai_chatgpt": [
+    "chatgpt.com",
+    "openai.com",
+    "oaistatic.com",
+    "oaiusercontent.com",
+    "chatgpt.livekit.cloud",
+    "sora.chatgpt.com",
+    "platform.openai.com"
+  ],
+  "ai_claude": [
+    "claude.ai",
+    "claude.com",
+    "anthropic.com",
+    "claudeusercontent.com"
+  ],
+  "ai_grok": [
+    "grok.com",
+    "x.com",
+    "twitter.com",
+    "t.co",
+    "twimg.com"
+  ]
 }

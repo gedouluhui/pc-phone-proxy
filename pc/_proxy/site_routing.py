@@ -7,6 +7,18 @@ from pathlib import Path
 from site_health import SITE_SPECS, site_spec
 from singbox_compat import normalize_outbound
 
+# 每个 AI 站一条专用 urltest 的探针地址。为什么不能用通用的 gstatic：
+# urltest 只按延迟挑人，会选中「延迟低但根本连不上这个站」的节点
+# （2026-12-09 实测：131.123.13.211 对 chatgpt.com / claude.ai / grok.com / x.com
+# 全是 000 直接超时，对 gstatic 却是 200），用户看到的就是「某个站打不开」。
+# 探针地址必须满足：能通时返回 2xx，否则 urltest 会把整组判死、退回第一个成员。
+AI_SITE_PROBES = {
+    "grp-chatgpt": "https://chatgpt.com/cdn-cgi/trace",
+    "grp-claude": "https://claude.ai/robots.txt",
+    "grp-grok": "https://grok.com/robots.txt",
+    "grp-x": "https://x.com/robots.txt",
+}
+
 
 def load_candidate_outbounds(path):
     try:

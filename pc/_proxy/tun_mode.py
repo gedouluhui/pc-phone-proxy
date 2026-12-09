@@ -224,11 +224,18 @@ def elevate(args, wait=90):
 # 就是「CLAUDE 没网」。组是自愈的（urltest 会在成员里挑活的），钉死单节点不是。
 SITE_FALLBACK = {
     "site-gemini-aistudio": "grp-google",
-    "site-chatgpt-codex": "grp-any",
-    "site-claude": "grp-any",
-    "site-grok": "grp-any",
-    "site-x": "grp-any",
+    # 2026-12-09：Claude 不能用 grp-any。urltest 的探针是 gstatic，它只看延迟，
+    # 会挑中「延迟低但根本连不上 claude.ai」的节点（实测 g0 131.123.13.211 对
+    # claude.ai 是 000 直接超时），用户看到的就是「CLAUDE 打不开」。
+    # 改成按 claude.ai 自己的地址探测的专用组，连不上的节点会被 urltest 跳过。
+    "site-claude": "grp-claude",
+    "site-chatgpt-codex": "grp-chatgpt",
+    "site-grok": "grp-grok",
+    "site-x": "grp-x",
 }
+
+# 每个 AI 站一条专用 urltest 的探针地址，定义在 site_routing 里（分流模式共用）。
+AI_SITE_PROBES = site_routing.AI_SITE_PROBES
 # 浏览器真实验证过的出口有效期。与 route_controller 的
 # limits.browser_verified_ttl_seconds 保持一致（6 小时），免费节点换手快，
 # 两天前的「能用」比没有结论更误导。
@@ -437,6 +444,17 @@ def build_config():
                 break
     if not google_pick and _pin_tag in _ok_tags:
         google_pick = _pin_tag
+    if not google_pick and _pin_key and not _gate:
+        # 2026-12-09：闸门结论只有 6 小时有效期。过期后原来会得到 google_pick=""，
+        # grp-google 于是退回「没验证过」的 urltest —— 等于把 Gemini / AI Studio
+        # 悄悄丢到一颗可能被判「不支持你所在的地区」的节点上，用户只看到转圈。
+        # 过期时沿用上次真正验证过的那一颗，等下一轮闸门刷新再纠正。
+        for o in google_ranked:
+            if google_gate.node_key(o) == _pin_key and o.get("tag"):
+                google_pick = o.get("tag")
+                print("[ai] Google 闸门结论已过期，沿用上次验证过的 %s（%s）"
+                      % (google_pick, _pin_key))
+                break
     # 「稳定优先」不等于「钉死在一颗慢节点上」：pin 可能已经明显变慢，而池里
     # 有同样过闸门、快得多的节点。deep 里的 dl_kbps 是实测吞吐，直接用，
     # 不额外消耗流量。倍率定 2 倍：避免在两个差不多的节点之间来回跳。
@@ -506,7 +524,21 @@ def build_config():
             {"type": "selector", "tag": "grp-main",
              "outbounds": main_members,
              "default": "grp-any",
-             "interrupt_exist_connections": True}]
+             "interrupt_exist_connections": True},
+            # 每个 AI 站一条专用 urltest：探针必须打在站点自己身上。用 gstatic
+            # 探出来的「最快」节点很可能连站点的 TLS 都建不起来，用户看到的就是
+            # 「某个站打不开」。连不上的成员由 urltest 自动跳过（见 AI_SITE_PROBES）。
+            #
+            # 成员顺序有讲究：把已验证过 Google 闸门的那一颗放在第一位。urltest
+            # 刚启动、还没跑完第一轮探测时是没有「当前成员」的，此时指向它的
+            # selector 会锁死在成员表的第一个上（2026-12-09 实测：锁在 g0 上，
+            # 而 g0 对 chatgpt/claude/grok/x 全是 000，页面直接打不开）。
+            *[{"type": "urltest", "tag": _tag,
+               "outbounds": ([google_pick] if google_pick else []) + [
+                   t for t in (o.get("tag") for o in ranked)
+                   if t and t != google_pick][:7],
+               "url": _url, "interval": "120s", "tolerance": 300}
+              for _tag, _url in AI_SITE_PROBES.items()]]
 
     # Amazon 单独一组，探针用 aws.amazon.com/robots.txt（13KB）。gstatic 探出来的
     # “最快”节点对 AWS 可能只有 10~17 KB/s，而同一时刻另一颗有 118 KB/s
@@ -584,6 +616,25 @@ def build_config():
     site_groups = site_selectors(site_node_tags, route_defaults,
                                  have_google_group=bool(gmembers),
                                  pins={"site-gemini-aistudio": google_pick})
+    # selector 的成员表顺序是「兜底组，然后按 ranked 排的节点」，也就是
+    # [grp-chatgpt, g0, g1, g4, ...]。urltest 刚启动、还没选出成员的那几秒里，
+    # selector 会退到表里的下一个成员 —— 也就是 g0，而 g0 对 chatgpt/claude/
+    # grok/x 全是 000（2026-12-09 实测），页面直接打不开，且之后不再跟随组切换。
+    # 把已验证过闸门的那一颗紧跟在组后面，退路就变成一颗真能用的节点。
+    if google_pick:
+        for _g in site_groups:
+            _grp = SITE_FALLBACK.get(_g.get("tag"))
+            if not _grp:
+                continue
+            _mem = _g.get("outbounds") or []
+            _rest = [t for t in _mem if t not in (_grp, google_pick)]
+            _g["outbounds"] = ([_grp] if _grp in _mem else []) + [google_pick] + _rest
+            # 默认值直接钉到这一颗，而不是指向组：sing-box 在组还没选出成员的那几秒
+            # 会把 selector 落到成员表里的某个具体节点上（实测落到 g0，一个对
+            # chatgpt/claude/grok/x 全 000 的节点），而且之后不再跟随组的变化。
+            # 钉死一颗已验证的节点，启动即可用；组仍排在成员表第一位，需要时可由
+            # 维护线程 / Clash API 切过去，自愈能力不丢。
+            _g["default"] = google_pick
     _site_tags = {g.get("tag") for g in site_groups}
     stale = [o for o in outbounds if o.get("tag") in _site_tags]
     if stale:
@@ -681,7 +732,7 @@ def build_config():
                 # Steam / 壁纸引擎要外区商店与创意工坊，必须在直连判定之前
                 # 显式拦下来走代理（steamcontent 等下载 CDN 已在 DIRECT 里，
                 # 命中上一条，不受影响）。
-                {"domain_suffix": pacroute.STEAM, "outbound": "grp-any"},
+                {"domain_suffix": pacroute.STEAM_TUN, "outbound": "grp-any"},
                 # 出口回显服务必须有确定的出口，否则体检测到的是本机 IP。
                 {"domain_suffix": EXIT_PROBE_DOMAINS, "outbound": "grp-any"},
                 {"domain_suffix": pacroute.DOMESTIC, "outbound": "direct"},

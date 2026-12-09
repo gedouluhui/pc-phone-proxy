@@ -318,12 +318,17 @@ public class ProxyVpnService extends VpnService {
                     .putString(KEY_LAST_GOOD, best.key).apply();
             String fallback = "proxy-" + best.tag;
 
-            int gated = 0;
-            for (ConfigBuilder.Node n : members) if (n.cg) gated++;
+            int gated = 0, chatgptN = 0, claudeN = 0, grokN = 0;
+            for (ConfigBuilder.Node n : members) {
+                if (n.cg) { gated++; chatgptN++; }
+                if (n.cc) { gated++; claudeN++; }
+                if (n.cr) { gated++; grokN++; }
+            }
             if (gated == 0) {
                 log("AI 出口还没验证：ChatGPT/Claude 先走通用出口，后台验证完成后自动切换。");
             } else {
-                log("AI 出口：" + gated + " 个已验证节点，AI 域名只走它们");
+                log("AI 出口：" + chatgptN + " 个 ChatGPT / " + claudeN + " 个 Claude / "
+                        + grokN + " 个 Grok+X 已验证节点，各站只走自己的池");
             }
 
             String config = ConfigBuilder.fullConfig(members, selection, fallback,
@@ -380,8 +385,8 @@ public class ProxyVpnService extends VpnService {
                 for (ConfigBuilder.Node n : members) memberKeys.add(n.key);
             }
             boolean anyCg = false;
-            for (ConfigBuilder.Node n : members) if (n.cg) anyCg = true;
-            configHasCg = anyCg;
+            for (ConfigBuilder.Node n : members) if (n.cg || n.cc || n.cr) anyCg = true;
+            configHasCg = anyCg;   // 任一 AI 站有合格出口即视为「配置里已有 AI 分组」
             fallbackKey = best.key;
             fallbackScore = NodePool.score(NodeHealth.get(this, best.key), System.currentTimeMillis());
             ConfigBuilder.Node sel = ConfigBuilder.find(members, selection);
@@ -732,8 +737,10 @@ public class ProxyVpnService extends VpnService {
                 if (cand.isEmpty()) cand = NodePool.sortedForDisplay(this, nodes);
                 final int total = Math.min(cand.size(), max);
                 log("AI 出口验证：" + total + "/" + nodes.size() + " 个节点 × "
-                        + (ConfigBuilder.AI_PROBES.length + ConfigBuilder.GOOGLE_AI_PROBES.length)
-                        + " 个探针（ChatGPT / Claude + Gemini / AI Studio）…");
+                        + (ConfigBuilder.AI_PROBES.length + ConfigBuilder.CLAUDE_PROBES.length
+                                + ConfigBuilder.GROK_PROBES.length
+                                + ConfigBuilder.GOOGLE_AI_PROBES.length)
+                        + " 个探针（ChatGPT / Claude / Grok+X / Gemini+AI Studio）…");
                 final AtomicInteger done = new AtomicInteger();
                 final AtomicInteger ok = new AtomicInteger();
                 ExecutorService pool = Executors.newFixedThreadPool(4);
@@ -744,11 +751,19 @@ public class ProxyVpnService extends VpnService {
                         if (control.isCancelled()) return;
                         // ChatGPT/Claude 与 Gemini/AI Studio 是两套独立的地区库，
                         // 必须分别验证、分别记账，合成一个开关会让一边把另一边踢出局。
+                        // 每个站单独验证、单独记账（2026-12-09）：
+                        // 只过 ChatGPT 的节点不该被派去跑 Claude，也不该因为 Claude 没过就整组进不来。
                         boolean pass = probeAiGate(n, ConfigBuilder.AI_PROBES, control);
+                        if (control.isCancelled()) return;
+                        boolean claude = probeAiGate(n, ConfigBuilder.CLAUDE_PROBES, control);
+                        if (control.isCancelled()) return;
+                        boolean grok = probeAiGate(n, ConfigBuilder.GROK_PROBES, control);
                         if (control.isCancelled()) return;
                         boolean gemini = probeAiGate(n, ConfigBuilder.GOOGLE_AI_PROBES, control);
                         if (control.isCancelled()) return;
                         try { ConfigBuilder.saveGate(this, n.key, pass); } catch (Throwable ignored) {}
+                        try { ConfigBuilder.saveClaudeGate(this, n.key, claude); } catch (Throwable ignored) {}
+                        try { ConfigBuilder.saveGrokGate(this, n.key, grok); } catch (Throwable ignored) {}
                         try { ConfigBuilder.saveGoogleGate(this, n.key, gemini); } catch (Throwable ignored) {}
                         int d = done.incrementAndGet();
                         if (pass) ok.incrementAndGet();

@@ -5,12 +5,16 @@ import json
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-GROUPS = ("domestic", "sensitive", "direct", "ai", "google_ai")
+GROUPS = ("domestic", "sensitive", "direct", "ai", "ai_chatgpt", "ai_claude",
+          "ai_grok", "google_ai")
 JAVA_NAMES = {
     "domestic": "DOMESTIC",
     "sensitive": "SENSITIVE",
     "direct": "DIRECT",
     "ai": "AI_DOMAINS",
+    "ai_chatgpt": "AI_CHATGPT_DOMAINS",
+    "ai_claude": "AI_CLAUDE_DOMAINS",
+    "ai_grok": "AI_GROK_DOMAINS",
     "google_ai": "GOOGLE_AI_DOMAINS",
 }
 

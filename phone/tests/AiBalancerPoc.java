@@ -46,6 +46,15 @@ public final class AiBalancerPoc {
         check("ChatGPT 无合格节点时退默认出口", aiRule(noCg).contains("\"balancer\""));
         check("ChatGPT 无合格节点时不封死", !rulesTo(noCg, "ai-block"));
 
+        // 3.5) 2026-12-09：Claude 独立成组，只过 Claude 的节点不会被派去跑 ChatGPT，反之亦然
+        String split = NodeConfigCodec.fullConfig(proxies,
+                new HashSet<>(Arrays.asList("g0")), "auto", null, null, null,
+                new HashSet<>(Arrays.asList("g2")), new HashSet<>(Arrays.asList("g1")));
+        check("claude 独立成组", split.contains("\"cc-balancer\"") && split.contains("\"cc-g2\""));
+        check("claude 规则指向自己的组", ruleWithDomain(split, "domain:claude.ai").contains("cc-balancer"));
+        check("chatgpt 仍走自己的组", ruleWithDomain(split, "domain:chatgpt.com").contains("cg-balancer"));
+        check("grok 走自己的组", ruleWithDomain(split, "domain:grok.com").contains("cr-balancer"));
+
         // 4) 手动固定节点模式不受影响
         String manual = NodeConfigCodec.fullConfig(proxies, new HashSet<>(Arrays.asList("g0")),
                 "g2", null, null, new HashSet<>(Arrays.asList("g1")));

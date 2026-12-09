@@ -205,8 +205,11 @@ class RealSingBoxCheck(unittest.TestCase):
         # 把它当 selector 默认值，一旦那颗节点废了、候选又全不合格，站点会永久断网
         # （实测 claude 被钉在 TLS 握手就断的节点上，failures 到 100 都不换）。
         # 所以默认值交给「组」自愈，只有浏览器实测验证过的节点才配当默认值。
-        self.assertEqual(claude_selector["default"], "grp-any")
-        self.assertIn("grp-any", claude_selector["outbounds"])
+        # 站点默认值必须是这个站自己的探测组，不能再是「谁延迟低用谁」的 grp-any
+        self.assertEqual(claude_selector["default"], "grp-claude")
+        # 兜底成员是「这个站自己的探测组」，不是通用的 grp-any：
+        # grp-claude 的探针是 claude.ai 自己的地址，连不上 claude 的节点会被跳过。
+        self.assertIn("grp-claude", claude_selector["outbounds"])
         self.assertIn("g1", claude_selector["outbounds"])   # 随时可以手动/热切换钉上去
         # pinned 里那份同名 selector 必须被覆盖掉，而不是被追加成第二份
         all_tags = [item["tag"] for item in cfg["outbounds"]]
