@@ -783,6 +783,12 @@ public final class NodeConfigCodec {
         rules.put(rule().put("port", 80).put("outboundTag", "direct"));
         rules.put(rule().put("domain", new JSONArray().put("geosite:cn"))
                 .put("outboundTag", "direct"));
+        // geosite:cn 是打进去的快照，新域名（workbuddy.ai 这种）不在里面。
+        // 国内域名清单是两端共用的，这里显式再过一遍，免得「明明是腾讯云国内 IP
+        // 却从国外节点绕回来」（2026-12-09 实测：workbuddy.ai 走代理，首字节 2.26s）。
+        JSONArray domestic = new JSONArray();
+        for (String d : RoutingPolicy.DOMESTIC) domestic.put("domain:" + d);
+        rules.put(rule().put("domain", domestic).put("outboundTag", "direct"));
         rules.put(rule().put("ip", new JSONArray().put("geoip:cn"))
                 .put("outboundTag", "direct"));
 
