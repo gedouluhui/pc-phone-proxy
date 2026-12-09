@@ -82,10 +82,19 @@ def _curl_live(spec, proxy_port, body_path, timeout):
             env.pop(key, None)
     command += ["-o", str(body_path), "-w",
                 "%{http_code}|%{url_effective}|%{time_total}", spec.probe_url]
-    result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
-                            errors="replace", env=env, timeout=timeout + 6,
-                            creationflags=0x08000000 if os.name == "nt" else 0,
-                            startupinfo=_hidden_startupinfo())
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                errors="replace", env=env, timeout=timeout + 6,
+                                creationflags=0x08000000 if os.name == "nt" else 0,
+                                startupinfo=_hidden_startupinfo())
+    except subprocess.TimeoutExpired:
+        # 2026-12-10：这行以前没接住。节点掉到 2~30 KB/s 时访问 chatgpt.com
+        # 必然超过 curl 的 --max-time，TimeoutExpired 直接抛到顶层，
+        # **整轮维护当场中止**，看门狗一分钟后再拉起来、再撞一次 —— 用户看到的
+        # 就是「自动维护好像完全失效了」。单个站点测不到是数据，不是事故。
+        return 0, spec.probe_url, 0.0, b"", False, "timeout"
+    except OSError as error:  # curl 不存在/被杀，同样只算这一次失败
+        return 0, spec.probe_url, 0.0, b"", False, str(error)
     parts = (result.stdout or "").strip().split("|")
     status = int(parts[0]) if len(parts) >= 3 and parts[0].isdigit() else 0
     final_url = parts[1] if len(parts) >= 3 else spec.probe_url
