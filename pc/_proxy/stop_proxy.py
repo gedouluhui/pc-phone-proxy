@@ -41,14 +41,14 @@ def log(*a):
     print(*a, flush=True)
 
 
-def kill_tree(pid, expect_prefix=("python",), record_path=None):
+def kill_tree(pid, expect_prefix=("python",), record_path=None, tree=True):
     img = P.pid_image(pid).lower()
     if not img or not img.startswith(tuple(expect_prefix)):
         log("  [跳过] pid=%d 是 %s，不是本文件夹的进程" % (pid, img))
         return False
     if record_path is None:
         record_path = I.find_record_for_pid(pid, HERE)
-    return I.terminate_if_owned(pid, record_path=record_path, log=log)
+    return I.terminate_if_owned(pid, record_path=record_path, log=log, tree=tree)
 
 
 # ---------------------------------------------------------- process scan
@@ -134,24 +134,30 @@ def kill_foreign_copies():
     return []
 
 
-def kill_our_stack(procs=None):
+def kill_our_stack(procs=None, keep_maintenance=False):
     """Terminate only processes with complete identity records in this install."""
     killed = []
     records = []
     for path in glob.glob(A.data("*.identity.json")):
         record = I.load_record(path)
         if record:
-            records.append(record)
-    for record in records:
+            records.append((path, record))
+    for path, record in records:
         pid = int(record.get("pid") or 0)
         if pid in (os.getpid(), os.getppid()):
+            continue
+        # 2026-12-08：切换模式（启动 TUN 会先停分流栈）时不能顺手杀掉正在跑的
+        # 节点重扫 —— 一轮 harvest+深测要 10-40 分钟，被杀就白跑，而这就是
+        # 「节点池永远停在 3 天前」的原因。真正的「关闭代理」仍会清掉它。
+        if keep_maintenance and "maintenance.py" in (record.get("command_line") or ""):
+            log("  [保留] pid=%d 是正在跑的节点维护，不在这里中断" % pid)
             continue
         if I.terminate_record(record, log=log):
             killed.append(pid)
     return killed
 
 
-def stop_watchdog():
+def stop_watchdog(keep_maintenance=False):
     # Sentinel first: a live keeper that sees it exits cleanly on its next tick.
     try:
         with io.open(WATCH_STOP, "w", encoding="utf-8", newline="\n") as f:
@@ -165,7 +171,9 @@ def stop_watchdog():
         pass
     killed = False
     if pid:
-        killed = kill_tree(pid, record_path=WATCH_PID + ".identity.json")
+        # 不杀进程树时，看门狗名下的节点维护子进程能活下来跑完（见 kill_our_stack）
+        killed = kill_tree(pid, record_path=WATCH_PID + ".identity.json",
+                           tree=not keep_maintenance)
     # wait for the tree to die (a rebuild child may hold sing-box)
     t0 = time.time()
     while pid and P.pid_alive(pid) and time.time() - t0 < 6:
@@ -366,7 +374,12 @@ def escalate_cleanup():
     except OSError:
         pass
     params = subprocess.list2cmdline([os.path.join(HERE, "stop_proxy.py"),
-                                      "--admin", "--skip-tun", "--result", marker])
+                                      "--admin", "--result", marker])
+    # 2026-12-08：这里不能再传 --skip-tun。占着 2090/2100-2103 的往往正是提权跑的
+    # TUN sing-box，而普通权限的 stop_tun() 读不到它的命令行、身份校验必然失败；
+    # 提权子进程本来是唯一能收掉它的机会，却又被 --skip-tun 跳过了 —— 于是端口永远
+    # 释放不掉，1 和 2 都起不来。现在提权子进程会正常执行 stop_tun()，
+    # 由 tun_mode.stop_stack() 用「管理员 + 可执行文件在本目录」判定归属后结束它。
     rc = ctypes.windll.shell32.ShellExecuteW(None, "runas", sys.executable, params,
                                              HERE, 1)
     if rc <= 32:
@@ -384,7 +397,7 @@ def escalate_cleanup():
     return False
 
 
-def main(skip_tun=False, admin=False, result_path=None):
+def main(skip_tun=False, admin=False, result_path=None, keep_maintenance=False):
     log("=" * 68)
     log("  便携代理 · 一键关闭（恢复直连）")
     log("=" * 68)
@@ -409,14 +422,14 @@ def main(skip_tun=False, admin=False, result_path=None):
     tun_ok = tun in ("已停止", "未启用") or skip_tun
     log("[0/4] 全局 TUN 模式: " + tun)
 
-    wd = stop_watchdog()
+    wd = stop_watchdog(keep_maintenance=keep_maintenance)
     log("[1/4] 看门狗: " + ("已停止" if wd else "本来就没在跑"))
 
     pacroute.clear_pac()
     P.stop_gateway()
     log("[2/4] PAC 已撤下，PAC 服务已停止")
 
-    stack = kill_our_stack()
+    stack = kill_our_stack(keep_maintenance=keep_maintenance)
     pid_kills = stop_pinned()
     port_kills = free_ports()
     all_kills = sorted(set(stack + pid_kills + port_kills))
@@ -515,5 +528,6 @@ if __name__ == "__main__":
     args = sys.argv[1:]
     raise SystemExit(main(skip_tun="--skip-tun" in args,
                           admin="--admin" in args,
+                          keep_maintenance="--keep-maintenance" in args,
                           result_path=(args[args.index("--result") + 1]
                                        if "--result" in args else None)))

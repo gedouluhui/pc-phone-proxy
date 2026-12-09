@@ -1,0 +1,35 @@
+PhoneProxy V4.0 portable package
+
+Entry points (all in this folder):
+  启动代理.bat     choose 1 = split mode (recommended), 2 = TUN global mode
+  启动TUN.bat      go straight to TUN (no menu, no 12s auto-default)
+  关闭代理.bat     stop everything and restore direct
+  强制清理.bat     use ONLY when the normal close cannot kill a leftover
+                   (asks for admin, kills sing-box by install path, restores direct)
+  体检.bat         health check
+  重新扫描节点.bat re-harvest public nodes (10-40 min)
+
+Note: 启动代理.bat uses "choice /t 12 /d 1" -- if you press nothing for 12
+seconds it silently picks 1 (split). Use 启动TUN.bat when you want TUN.
+
+Stop with 关闭代理.bat. User state stays under _proxy and must not be shared.
+
+Automatic maintenance (no manual rescan needed):
+  live probe 60s, candidate rotation 15m, harvest 6h, deep test 12h,
+  browser canary 6h. A pool refresh no longer rebuilds the live stack while
+  it is healthy (that was the 2026-12-08 outage); it only stages the new pool
+  and lets the keeper switch under its own control.
+  Last maintenance result: _proxy\logs\maintenance_status.json
+  (event / last_ok_at / blocked_streak / last_error).
+
+Free nodes are not guaranteed to stay online forever. If every exit is dead,
+run 重新扫描节点.bat once; the automatic path needs 10-40 minutes and only
+fires when the pool is stale or the Google gate drops to <=1 usable exit.
+
+2026-12-08 notes:
+  - TUN and split exits are now started detached, so closing the black console
+    window no longer kills the proxy.
+  - A TUN started with admin can now be stopped by 关闭代理.bat: ownership is
+    re-checked by executable path when the identity record is stale.
+  - Google region: grp-google and site-gemini-aistudio are pinned to the only
+    exit that passes the Google gate; normal traffic uses the fast exits.

@@ -384,8 +384,14 @@ def start(path):
     os.makedirs(A.data("logs"), exist_ok=True)
     logp = A.data("logs", "singbox_pinned.log")
     with open(logp, "ab") as logf:
+        # DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP：不能只用 CREATE_NO_WINDOW。
+        # 用 NO_WINDOW 时这个 sing-box 挂在启动它的控制台上，用户把「启动代理」的
+        # 黑窗口一关，出口进程就跟着消失 —— 而 PAC/系统代理还指着它，表现就是
+        # 「代理开着但全网上不去」。看门狗和 PAC 服务早就改成了这个组合
+        # （见 start_proxy.ensure_watchdog 的注释），出口进程一直漏掉了。
         process = subprocess.Popen([P.SING_EXE, "run", "-c", path], stdout=logf,
-                                   stderr=subprocess.STDOUT, creationflags=0x08000000)
+                                   stderr=subprocess.STDOUT,
+                                   creationflags=0x00000008 | 0x00000200)
     for _ in range(40):
         if lok(GENERAL_HTTP) and lok(FAST_HTTP) and lok(CLI_MIXED):
             owners = set()

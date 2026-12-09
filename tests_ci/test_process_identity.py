@@ -42,8 +42,21 @@ class ProcessIdentityTests(unittest.TestCase):
         with mock.patch.object(identity, "inspect", return_value=changed):
             self.assertFalse(identity.matches(BASE))
 
-    def test_config_change_is_rejected(self):
+    def test_config_change_alone_does_not_disown_the_process(self):
+        """配置内容变了，但只要命令行逐字一致，仍然认定是自己的进程。
+
+        2026-12-08：config_transaction 提交时把暂存名原子重命名为正式名，命令行里
+        还留着已消失的暂存名；回滚时又会把正式名写回旧内容。只按 config_sha256 判定
+        的结果是「关闭代理」认不出自己启动的 sing-box，端口一直占着，之后 TUN 起不来。
+        """
         changed = dict(BASE, config_sha256="c" * 64)
+        with mock.patch.object(identity, "inspect", return_value=changed):
+            self.assertTrue(identity.matches(BASE, expected_config="config.json"))
+
+    def test_different_command_line_is_still_rejected(self):
+        # 命令行不同 = 不是我们启动的那颗；此时旧的逐项比对必须继续生效。
+        changed = dict(BASE, command_line="sing-box run -c other.json",
+                       config_sha256="c" * 64)
         with mock.patch.object(identity, "inspect", return_value=changed):
             self.assertFalse(identity.matches(BASE, expected_config="config.json"))
 

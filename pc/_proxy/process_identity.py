@@ -149,6 +149,16 @@ def matches(record, expected_config=None):
     for key in _REQUIRED:
         if current.get(key) != record.get(key):
             return False
+    # 2026-12-08：配置文件的哈希不能当作「是不是我的进程」的判据。
+    # 这个工具自己会改这份文件：config_transaction 提交时把暂存名 singbox_x.json.new-<uuid>
+    # 原子重命名成正式名（进程命令行里仍留着已消失的暂存名），失败回滚时又把正式名写回旧内容。
+    # 只要发生过其中任何一次，config_sha256 就必然对不上，于是「关闭代理」认不出自己启动的
+    # sing-box、拒绝结束它 -> 端口一直占着 -> 之后 TUN 起不来、分流也起不来（用户实测：
+    # 选 1 选 2 全失败，双击「关闭代理」也关不掉）。
+    # 创建时间 + 可执行文件哈希 + 完整命令行 + 属主 SID 全部逐字一致，已经足以证明这就是
+    # 我们启动的那个进程；命令行里那串路径本身就是所有权证据，与文件当前内容无关。
+    if current.get("command_line") and current.get("command_line") == record.get("command_line"):
+        return True
     launched_config = os.path.abspath(record.get("launched_config_path") or "")
     if record.get("config_path"):
         recorded_config = os.path.abspath(record.get("config_path"))
@@ -186,8 +196,13 @@ def matches(record, expected_config=None):
     return True
 
 
-def terminate_record(record, expected_config=None, log=print):
-    """Terminate a positively reidentified record."""
+def terminate_record(record, expected_config=None, log=print, tree=True):
+    """Terminate a positively reidentified record.
+
+    tree=False 只结束这一个 PID，不连带子进程。切换代理模式时需要它：
+    看门狗的子进程可能正在跑 10-40 分钟的节点重扫，把整棵树杀掉等于
+    让那一轮白跑 —— 而重扫被反复腰斩正是「节点池永远不更新」的原因。
+    """
     if not isinstance(record, dict) or not record.get("pid"):
         return False
     if not matches(record, expected_config=expected_config):
@@ -196,19 +211,22 @@ def terminate_record(record, expected_config=None, log=print):
         except Exception:
             pass
         return False
+    cmd = ["taskkill", "/PID", str(int(record["pid"]))]
+    if tree:
+        cmd.append("/T")
+    cmd.append("/F")
     try:
-        result = subprocess.run(["taskkill", "/PID", str(int(record["pid"])), "/T", "/F"],
-                                capture_output=True, creationflags=NOWIN)
+        result = subprocess.run(cmd, capture_output=True, creationflags=NOWIN)
     except OSError:
         return False
     return result.returncode == 0
 
 
-def terminate_if_owned(pid, record_path=None, expected_config=None, log=print):
+def terminate_if_owned(pid, record_path=None, expected_config=None, log=print, tree=True):
     """Terminate only a positively reidentified process."""
     if record_path is None:
         record_path = find_record_for_pid(pid, os.path.dirname(os.path.abspath(__file__)))
     record = load_record(record_path) if record_path else None
     if not record or int(record.get("pid") or 0) != int(pid):
         return False
-    return terminate_record(record, expected_config=expected_config, log=log)
+    return terminate_record(record, expected_config=expected_config, log=log, tree=tree)

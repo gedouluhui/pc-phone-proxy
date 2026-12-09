@@ -251,9 +251,12 @@ def _start_gai(uris):
         return False
     logp = A.data("logs", "singbox_gai.log")
     with io.open(logp, "ab") as lf:
+        # 与出口进程同样的理由：DETACHED_PROCESS 才是「脱离控制台」，
+        # CREATE_NO_WINDOW 反而会给它建一个控制台并挂在父控制台上，
+        # 用户关掉「启动代理」窗口时这个 AI 专用出口就跟着没了。
         proc = subprocess.Popen([P.SING_EXE, "run", "-c", path], cwd=HERE,
                                 stdout=lf, stderr=subprocess.STDOUT,
-                                creationflags=0x00000008 | 0x08000000)
+                                creationflags=0x00000008 | 0x00000200)
     for _ in range(24):
         if proc.poll() is not None:
             return False

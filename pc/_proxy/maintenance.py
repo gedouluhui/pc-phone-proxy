@@ -480,8 +480,36 @@ class MaintenanceRunner:
             temporary = request.with_suffix(".tmp")
             temporary.write_text("maintenance\n", encoding="utf-8")
             temporary.replace(request)
-        else:
-            self.pool._run_script("bestroute.py", ["--apply"], 600)
+            return
+        # 2026-12-08：分流模式下不再「刷新完立刻重建」。
+        #
+        # bestroute --apply 的顺序是「先停旧栈，再起候选」。这个窗口期只要本进程
+        # 被杀掉（切换模式、关掉启动窗口、看门狗重启、用户点关闭代理），就会停在
+        # 「旧栈已停、新栈没起」——而 ENABLED 和系统代理还在，用户看到的就是
+        # 「代理开着但全网上不去」。2026-12-08 22:31 实测正是这样把整台机器弄断的，
+        # 而那次重建本来毫无必要：当时的出口还能开 ChatGPT。
+        #
+        # 现在改成：当前出口确实不可用才重建；健康时只把新节点池落盘，
+        # 由看门狗在它自己的巡检里、用受控的方式切换（它会在重建前先确认必要）。
+        try:
+            import proxyctl as _P
+            healthy = bool(_P.gate_one("127.0.0.1:2101").get("general"))
+        except Exception:
+            healthy = False
+        if healthy:
+            print("[maintenance] 新节点池已落盘；当前出口健康，不在这里重建"
+                  "（避免停旧栈/起新栈之间被打断）", flush=True)
+            return
+        # 探针跑完这几秒里用户可能刚好切到 TUN：这时再 bestroute --apply 会
+        # 在旁边另起一套分流出口，和 TUN 抢端口。改成交给 TUN 的重建请求。
+        if (self.root / "TUN_ACTIVE").is_file():
+            request = self.root / "REBUILD_REQUEST"
+            temporary = request.with_suffix(".tmp")
+            temporary.write_text("maintenance\n", encoding="utf-8")
+            temporary.replace(request)
+            print("[maintenance] 已切换到 TUN，新池改为重建请求", flush=True)
+            return
+        self.pool._run_script("bestroute.py", ["--apply"], 600)
 
     def pool_refresh(self, reason="scheduled"):
         report = self.pool.refresh(reason)
@@ -682,6 +710,42 @@ class MaintenanceRunner:
                                  "; ".join(item.message for item in results), details)
 
 
+def _write_status(root, event, detail=""):
+    """把「自动维护最近一次到底干了什么」写成可读状态，别只留在日志里。
+
+    2026-12-08：maintenance_auto.log 里积了 1677 条
+    `another maintenance run is active`，而界面只显示一行 [失败]，
+    用户以为后台一直在维护，实际已经三天没成功过一次。
+    """
+    path = Path(root) / "logs" / "maintenance_status.json"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            old = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            old = {}
+        streak = int(old.get("blocked_streak") or 0)
+        if event == "blocked":
+            streak += 1
+        elif event == "ok":
+            streak = 0
+        data = {
+            "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "event": event,
+            "detail": str(detail)[:400],
+            "blocked_streak": streak,
+            "last_ok_at": (time.strftime("%Y-%m-%dT%H:%M:%S") if event == "ok"
+                           else old.get("last_ok_at")),
+            "last_error": ("" if event == "ok" else str(detail)[:400] or old.get("last_error")),
+        }
+        temporary = path.with_suffix(".tmp")
+        temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1),
+                             encoding="utf-8")
+        os.replace(temporary, path)
+    except Exception:
+        pass
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", default=str(Path(__file__).resolve().parent))
@@ -696,10 +760,15 @@ def main(argv=None):
             with write_lock(str(root / "maintenance-run.lock")):
                 result = runner.run_once(args.once)
         except TransactionError:
+            _write_status(root, "blocked", "another maintenance run is active")
             print(json.dumps({"mode": args.once, "changed": False,
                               "message": "another maintenance run is active"},
                              ensure_ascii=False))
             return 3
+        except Exception as error:
+            _write_status(root, "error", "%s: %s" % (type(error).__name__, error))
+            raise
+        _write_status(root, "ok", result.message)
         print(json.dumps({"mode": result.mode, "changed": result.changed,
                           "message": result.message}, ensure_ascii=False))
         return 0

@@ -842,10 +842,27 @@ def stop_stack():
     if pid:
         if I.terminate_if_owned(pid, record_path=IDENTITY, expected_config=CFG):
             killed.append(pid)
-        elif I.inspect(pid) is None:
-            pass
         else:
-            log("TUN 进程身份无法确认，拒绝终止 pid=%d" % pid)
+            live = I.inspect(pid)
+            if live is None:
+                pass
+            else:
+                # 2026-12-08：身份记录可能已经过期或丢失 —— 配置在提交时被原子重命名
+                # （暂存名 .new-<uuid> -> 正式名）、记录文件被别的清理流程顺手删掉、
+                # 或记录本来就不是这一颗进程的。旧逻辑只会打一句「身份无法确认」然后
+                # 放手不管，于是提权的 TUN 进程一直占着 19092 + 2090/2100-2103：
+                # 选 1 报「端口仍被占用」，选 2 报「19092 bind FATAL」，双击关闭也关不掉。
+                # 只要当前是管理员、且活进程的可执行文件就在本安装目录里，归属已经证明
+                # （sing-box.exe 是本包自带的二进制），不该因为记录对不上就把端口占死。
+                exe = os.path.abspath(live.get("exe_path") or "")
+                owned_by_path = bool(exe) and exe.lower().startswith(HERE.lower() + os.sep)
+                if is_admin() and owned_by_path:
+                    log("身份记录不可用，按可执行文件路径确认归属并结束 pid=%d（%s）"
+                        % (pid, exe))
+                    if P.kill_pid(pid, log=log):
+                        killed.append(pid)
+                else:
+                    log("TUN 进程身份无法确认，拒绝终止 pid=%d" % pid)
     # Stop the split-mode Google-AI exit only through its identity record.
     gai_pid_path = A.data("one_2098.pid")
     try:
@@ -1022,7 +1039,7 @@ def start_admin():
             # stop and, worse, treats an unkillable legacy TUN on another port
             # as a failed cleanup of this installation.  Only the split stack
             # belongs to this phase.
-            result = stop_proxy.main(skip_tun=True)
+            result = stop_proxy.main(skip_tun=True, keep_maintenance=True)
             if isinstance(result, int) and result != 0:
                 # 「没停干净」不等于「不能开新隧道」。真正会挡住新隧道的只有
                 # 「端口还被占着」，所以这里强制再释放一次，只有端口仍被占用才失败。

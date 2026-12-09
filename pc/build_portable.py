@@ -134,6 +134,42 @@ if exist "_proxy\TUN_ACTIVE" (
 echo.
 pause
 ''',
+        # 2026-12-08：菜单有 12 秒自动选 1 的坑，给一个直达 TUN 的入口。
+        "启动TUN.bat": r'''@echo off
+chcp 936 >nul
+setlocal
+title PhoneProxy V4.0 - TUN global mode (admin / UAC)
+cd /d "%~dp0"
+set "PY=%~dp0runtime\python\python.exe"
+if not exist "%PY%" set "PY=python"
+echo ================================================================
+echo   TUN global mode - all traffic goes through the pcproxy adapter
+echo   A UAC prompt will appear: click YES to continue
+echo ================================================================
+"%PY%" -u "_proxy\tun_mode.py" start
+set "RC=%ERRORLEVEL%"
+if "%RC%"=="0" echo [OK] TUN global mode is running.
+if not "%RC%"=="0" echo [FAIL] TUN exit code %RC%; see _proxy\logs\tun.log
+pause
+''',
+        # 2026-12-08：提权进程关不掉时，按安装目录强杀并恢复直连。
+        "强制清理.bat": r'''@echo off
+chcp 936 >nul
+setlocal
+title PhoneProxy V4.0 - Force clean (admin required)
+cd /d "%~dp0"
+net session >nul 2>&1
+if not "%errorlevel%"=="0" (
+  echo Requesting administrator rights...
+  powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
+  exit /b
+)
+set "PY=%~dp0runtime\python\python.exe"
+if not exist "%PY%" set "PY=python"
+"%PY%" -u "_proxy\force_clean.py"
+echo.
+pause
+''',
     }
     for name, text in bats.items():
         write_gbk_bat(root / name, text)
@@ -178,13 +214,8 @@ def build(source_root, output, *, runtime_python, sing_box, wintun, state_from=N
     write_launchers(output)
     (output / "VERSION.txt").write_text(
         "PhoneProxy portable V4.0.0\nsource branch hardening/v4\n", encoding="utf-8", newline="\n")
-    usage = """PhoneProxy V4.0 portable package
-
-Run 启动代理.bat and choose 1 (split) or 2 (TUN).
-Stop with 关闭代理.bat. User state stays under _proxy and must not be shared.
-Maintenance defaults: live 60s, candidates 15m, harvest 6h, deep test 12h,
-browser canary 6h. Free nodes are not guaranteed to stay online forever.
-"""
+    # 说明文本单独放 pc/usage.txt：它经常改，混在代码里每次都要小心转义。
+    usage = (Path(__file__).with_name("usage.txt")).read_text(encoding="utf-8")
     (output / "使用说明.txt").write_text(usage, encoding="utf-8-sig", newline="\r\n")
     hashes = {str(path.relative_to(output)).replace("\\", "/"): sha256(path)
               for path in sorted(output.rglob("*")) if path.is_file()
