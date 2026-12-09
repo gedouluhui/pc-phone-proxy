@@ -669,6 +669,34 @@ class TunBypass(unittest.TestCase):
         self.assertEqual(r.get("final"), "node")
 
 
+class SpeedSwitch(unittest.TestCase):
+    """tun_supervisor.speed_switch_ok：慢成这样才允许突破「新池不能更差」。
+
+    2026-12-09 实测：跑着的出口 2~30 KB/s，新池 2194 KB/s，只因为当时闸门
+    通过数不够就被回滚，用户整晚卡在旧池里。
+    """
+
+    def setUp(self):
+        import tun_supervisor
+        self.S = tun_supervisor
+
+    def test_slow_current_yields_to_much_faster_pool(self):
+        self.assertTrue(self.S.speed_switch_ok(30, 2194))
+        self.assertTrue(self.S.speed_switch_ok(120, 300))
+
+    def test_healthy_current_is_not_dragged_around(self):
+        # 当前不低于 300 KB/s，就不为「新池更快」而换（避免反复抖动）
+        self.assertFalse(self.S.speed_switch_ok(400, 2000))
+
+    def test_needs_a_real_multiple(self):
+        self.assertFalse(self.S.speed_switch_ok(30, 50))
+
+    def test_unknown_numbers_never_switch(self):
+        self.assertFalse(self.S.speed_switch_ok(0, 2000))
+        self.assertFalse(self.S.speed_switch_ok(30, 0))
+        self.assertFalse(self.S.speed_switch_ok(None, None))
+
+
 class RescanDecision(unittest.TestCase):
     """tun_supervisor.decide_rescan：何时自动重扫（纯函数）。"""
 

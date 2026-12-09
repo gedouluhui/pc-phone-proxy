@@ -828,6 +828,13 @@ def disable_proxy():
 
 # ---------------------------------------------------------------- report
 def render_report():
+    # 2026-12-10：自动维护挂掉时只写日志没人看，报告里顶一条横幅。
+    try:
+        alert_path = A.data("logs", "ALERT.txt")
+        alert = (io.open(alert_path, encoding="utf-8").read().strip()
+                 if os.path.isfile(alert_path) else "")
+    except Exception:
+        alert = ""
     hist = []
     if os.path.isfile(TRIALS):
         try:
@@ -1010,6 +1017,12 @@ region = 地区被封，cf = Cloudflare 人机挑战（浏览器通常能过）�
 <div class="note">判据：同一轮里必须通过 204 检查且 1&nbsp;MB 下载成功；按 速度×本地加成 - 延迟惩罚 排序，取第一。
 公开池来自 GitHub 公开列表（TheSpeedX / monosans / vakhov / proxifly / jetkai 等），每轮重测，失效即淘汰。</div>
 </div></body></html>"""
+    if alert:
+        banner = ('<div style="margin:14px 0;padding:10px 14px;border-left:4px solid #c0392b;'
+                  'background:#fdf0ee;white-space:pre-wrap;font-size:14px">'
+                  '<b>自动维护异常</b>\n' + e(alert) + '</div>')
+        html = html.replace("<h1>代理实测与选用报告</h1>",
+                            "<h1>代理实测与选用报告</h1>" + banner, 1)
     with io.open(REPORT, "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
     return REPORT

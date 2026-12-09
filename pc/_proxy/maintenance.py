@@ -751,6 +751,21 @@ def _write_status(root, event, detail=""):
         temporary.write_text(json.dumps(data, ensure_ascii=False, indent=1),
                              encoding="utf-8")
         os.replace(temporary, path)
+        # 2026-12-10：状态文件没人看就等于没有。连续失败 3 次就落一个显眼的
+        # logs/ALERT.txt，体检和报告都会把它顶到最前面；成功一次就自动清掉。
+        alert = Path(root) / "logs" / "ALERT.txt"
+        try:
+            if event == "ok":
+                if alert.exists():
+                    alert.unlink()
+            elif streak >= 3:
+                alert.write_text(
+                    "自动维护连续失败 %d 次，最近一次：%s\n时间：%s\n"
+                    "（节点池可能已经过期，先跑一次「重新扫描节点」或关闭再启动代理）\n"
+                    % (streak, str(detail)[:200] or event, data["at"]),
+                    encoding="utf-8", newline="\n")
+        except OSError:
+            pass
     except Exception:
         pass
 

@@ -696,6 +696,12 @@ public class ProxyVpnService extends VpnService {
                 NodePool.resort(this);
                 notifyNodesChanged();
                 if (stopWhenIdle && state != STATE_RUNNING) stopIdleMeasure();
+            } catch (Throwable e) {
+                // 2026-12-10：这里原来只有 finally。后台维护抛异常时只会进 logcat，
+                // 界面上什么都不显示 —— 用户看到的是「自动维护好像不存在」。
+                // 电脑端同一天就是被一个未捕获的 curl 超时整轮打死、且无人知晓。
+                log("自动维护失败：" + e.getClass().getSimpleName()
+                        + (e.getMessage() == null ? "" : "（" + e.getMessage() + "）"));
             } finally {
                 unregisterTask(control);
             }

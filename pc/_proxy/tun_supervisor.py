@@ -287,6 +287,57 @@ def pool_switch_ok(verdicts, min_live=SWITCH_MIN_LIVE, allow_unknown=False):
     return live >= min_live
 
 
+# 2026-12-10：判定「该不该换池」不能只看闸门通过数。
+# 实测：旧池 2~30 KB/s 仍在跑（闸门 8/10 ok，看起来「健康」），新池 2194 KB/s
+# 却因为当时 g0/g1 两颗 err 被判「更差」而回滚 —— 用户就卡在旧池里。
+RUNTIME_SLOW_KBPS = 300.0    # 当前出口低于这个就算被榨干了
+SPEED_SWITCH_RATIO = 2.0     # 新池至少快这么多倍，才允许突破「不许更差」
+
+
+def speed_switch_ok(cur_kbps, new_kbps, floor=RUNTIME_SLOW_KBPS, ratio=SPEED_SWITCH_RATIO):
+    """当前已经明显慢、而新池快得多 -> 允许换，哪怕闸门通过数更少。
+
+    纯函数，tests_ci 覆盖。两个数都是「该池子里最快那颗」的实测下行 KB/s；
+    任何一边没数据就不动（没有证据就不要换）。
+    """
+    try:
+        cur = float(cur_kbps or 0)
+        new = float(new_kbps or 0)
+    except (TypeError, ValueError):
+        return False
+    if cur <= 0 or new <= 0:
+        return False
+    return cur < floor and new >= ratio * cur
+
+
+def _fastest_kbps(path, tag_prefix="g"):
+    """某个配置文件里那批节点的最大实测下行（读 node_deep.json，不额外测速）。"""
+    servers = set()
+    try:
+        with io.open(path, encoding="utf-8") as f:
+            cfg = json.load(f)
+        for ob in cfg.get("outbounds") or []:
+            if not str(ob.get("tag") or "").startswith(tag_prefix):
+                continue
+            server = str(ob.get("server") or "").lower()
+            if server:
+                servers.add(server)
+    except Exception:
+        return 0.0
+    if not servers:
+        return 0.0
+    best = 0.0
+    try:
+        with io.open(A.data("node_deep.json"), encoding="utf-8") as f:
+            rows = (json.load(f) or {}).get("rows") or []
+    except Exception:
+        return 0.0
+    for row in rows:
+        if str(row.get("server") or "").lower() in servers:
+            best = max(best, float(row.get("dl_kbps") or 0))
+    return best
+
+
 def switch_min_live(prev_live):
     """新池至少要有几个能连上的出口才允许切换。"""
     try:
@@ -429,12 +480,25 @@ def maintain(now=None):
             verdicts = run_gate(h, now, source="pinned")
         except Exception as e:
             log("新节点池地区闸门出错（拒绝切换，当前隧道保持不动）: %r" % (e,))
+        speed_reason = ""
         if not pool_switch_ok(verdicts, need):
-            live = sum(1 for v in verdicts.values() if v in ("ok", "bad"))
-            log("新节点池实测只有 %d/%d 个出口能连上（需要 >= %d），拒绝切换，当前隧道保持不动"
-                % (live, len(verdicts), need))
-            restore_good_pinned()
-            return
+            cur_kbps = _fastest_kbps(tun_mode.CFG)
+            new_kbps = _fastest_kbps(tun_mode.PINNED)
+            if speed_switch_ok(cur_kbps, new_kbps):
+                speed_reason = ("当前出口最快只有 %.0f KB/s，新池 %.0f KB/s（快 %.1f 倍）"
+                                % (cur_kbps, new_kbps, new_kbps / max(cur_kbps, 1.0)))
+                log("闸门通过数不够（%d/%d，需要 >= %d），但按速度放行切换：%s"
+                    % (sum(1 for v in verdicts.values() if v in ("ok", "bad")),
+                       len(verdicts), need, speed_reason))
+            else:
+                live = sum(1 for v in verdicts.values() if v in ("ok", "bad"))
+                log("新节点池实测只有 %d/%d 个出口能连上（需要 >= %d），拒绝切换，当前隧道保持不动"
+                    % (live, len(verdicts), need))
+                log("  速度参考：当前 %.0f KB/s，新池 %.0f KB/s（未达到 %d 倍且当前不低于 %.0f，所以不换）"
+                    % (_fastest_kbps(tun_mode.CFG), _fastest_kbps(tun_mode.PINNED),
+                       SPEED_SWITCH_RATIO, RUNTIME_SLOW_KBPS))
+                restore_good_pinned()
+                return
         log("收到重建请求（新节点池就绪），按新配置重建隧道")
         if not restart():
             log("重建失败，旧隧道已保留")
