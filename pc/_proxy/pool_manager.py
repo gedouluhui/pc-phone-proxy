@@ -162,9 +162,11 @@ class PoolManager:
                 continue
         return tuple(output)
 
-    def _run_script(self, name, args, timeout):
+    def _run_script(self, name, args, timeout, extra_env=None):
         env = dict(os.environ, PHONEPROXY_DATA_DIR=str(self.root),
                    PYTHONIOENCODING="utf-8")
+        if extra_env:
+            env.update(extra_env)
         result = subprocess.run([str(self.root.parent / "runtime/python/python.exe"),
                                  str(self.root / name)] + args,
                                 cwd=str(self.root), env=env, capture_output=True,
@@ -177,7 +179,23 @@ class PoolManager:
 
     def _run_probe_pipeline(self, reason):
         import nodes
-        self._run_script("harvest.py", [], 600)
+        # TUN 开着又没有 2103：harvest 只能走节点，用精简模式（短超时/不重试），
+        # 把一轮控制在两三分钟内，而不是撞 600 秒超时让整轮失败。
+        import socket as _socket
+        tun_on = (self.root / "TUN_ACTIVE").is_file()
+        probe = _socket.socket()
+        try:
+            bootstrap = probe.connect_ex(("127.0.0.1", 2103)) == 0
+        finally:
+            probe.close()
+        self._run_script("harvest.py", [], 240 if (tun_on and not bootstrap) else 600,
+                         extra_env={"HARVEST_FAST": "1"} if (tun_on and not bootstrap) else None)
+        if tun_on and not bootstrap:
+            # 隧道里做深测等于「节点套节点」：测出来的速度是经过隧道的，不是节点本身，
+            # 而且几百颗节点要跑十几分钟。只补充候选，深测留到有直连路径时再做。
+            print("  [部分完成] 已补充候选；深测需要直连路径（先关闭代理，或用分流模式），"
+                  "本轮不产出新出口。", flush=True)
+            return ()
         self._run_script("deep_test.py", ["--stage", "all", "--deep-k", "96",
                                           "--workers", "4"], 1800)
         try:

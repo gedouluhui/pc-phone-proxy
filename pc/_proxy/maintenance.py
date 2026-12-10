@@ -532,12 +532,10 @@ class MaintenanceRunner:
             finally:
                 probe.close()
             if not reachable:
-                _write_status(self.root, "blocked",
-                              "TUN 开着且 2103 未运行：重扫会走隧道，已跳过")
-                self._guard_log("TUN 模式没有 bootstrap 代理（2103），跳过重扫："
-                                "先关闭代理恢复直连，或用分流模式")
-                return MaintenanceResult("pool", False,
-                                         "skipped: rescan needs a direct path", {})
+                # 2026-12-11：跳过等于「永远不刷新」。改成降低预期地继续跑：
+                # harvest 用精简模式（见 harvest.py），几分钟内出一部分结果。
+                self._guard_log("TUN 模式没有 bootstrap 代理（2103），本轮用精简模式刷新")
+                os.environ["HARVEST_FAST"] = "1"
         report = self.pool.refresh(reason)
         self._after_pool_refresh()
         return MaintenanceResult("pool", True, "node pool refreshed",

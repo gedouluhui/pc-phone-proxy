@@ -183,13 +183,20 @@ def main():
     os.makedirs(RAW, exist_ok=True)
     t0 = time.time()
     fresh = "--fresh" in sys.argv
+    # 2026-12-11：TUN 开着、没有分流代理时，下载只能走节点 —— 按 30 秒/源 + 60 秒重试
+    # 跑，78 个源必然撞上 600 秒上限（用户看到的 TimeoutExpired）。这时切成精简模式：
+    # 短超时、不重试，宁可这一轮少收几条，也要在一两分钟内结束，让池子能持续补充。
+    # 代价是数据不全，所以只在没有直连路径时使用。
+    fast = os.environ.get("HARVEST_FAST") == "1"
+    per_source = 10 if fast else 30
     with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(lambda s: fetch(s[0], s[2]), SOURCES))
-    # Retry every failed source once with a longer budget (big subscription
-    # blobs often miss the first 30 s window through the bootstrap proxy).
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(
-            lambda r: r if r["body"] else fetch(r["slug"], r.get("fetch_url", r["url"]), 60), results))
+        results = list(ex.map(lambda s: fetch(s[0], s[2], per_source), SOURCES))
+    if not fast:
+        # Retry every failed source once with a longer budget (big subscription
+        # blobs often miss the first 30 s window through the bootstrap proxy).
+        with ThreadPoolExecutor(max_workers=8) as ex:
+            results = list(ex.map(
+                lambda r: r if r["body"] else fetch(r["slug"], r.get("fetch_url", r["url"]), 60), results))
 
     src_rows = []
     seen = {}

@@ -304,18 +304,25 @@ class MaintenanceTests(unittest.TestCase):
             self.assertTrue(result.changed)
             refresh.assert_called_once()
 
-    def test_pool_refresh_skips_under_tun_without_bootstrap(self):
-        """TUN 开着、2103 不在：直接跳过，别让 harvest 走隧道拖到 10 分钟超时。"""
+    def test_pool_refresh_degrades_under_tun_without_bootstrap(self):
+        """TUN 开着、2103 不在：不跳过，改走精简模式。
+
+        2026-12-10 我先写成「跳过」，结果 TUN 一开就永远不刷新，池子从
+        2194 KB/s 一路干到 88 KB/s → 0，用户完全不知道发生了什么。
+        跳过等于慢性死亡，宁可这一轮只收到一部分来源。
+        """
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
+            os.environ.pop("HARVEST_FAST", None)
             with mock.patch("socket.socket.connect_ex", return_value=111), \
-                    mock.patch.object(runner.pool, "refresh") as refresh:
+                    mock.patch.object(runner.pool, "refresh",
+                                      return_value=mock.Mock(generation=3, candidates=())) as refresh:
                 result = runner.run_once("pool")
-            self.assertFalse(result.changed)
-            self.assertIn("direct path", result.message)
-            refresh.assert_not_called()
+            self.assertTrue(result.changed)
+            refresh.assert_called_once()
+            self.assertEqual(os.environ.get("HARVEST_FAST"), "1")
 
     def test_auto_runs_due_live_probe(self):
         with tempfile.TemporaryDirectory() as directory:
