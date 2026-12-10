@@ -85,6 +85,11 @@ DEFAULT_COOLDOWN = 600      # 刚失败过的节点 10 分钟内不再选（避�
 DEFAULT_MIN_INTERVAL = 90   # 两次检查之间至少隔 90s：每次验证都要起 sing-box + 两面实测
 # 一轮里最多验几颗候选。单颗实测 15~20 秒，不设上限会把维护线程堵住几分钟。
 MAX_CANDIDATES_PER_CYCLE = 3
+# 2026-12-10：当前出口是死的（不是「不够快」）时，一轮只试 3 颗不够 ——
+# 实测 10 颗里 3 颗都不通，看门狗要等好几轮（每轮 16 分钟）才换得动，
+# 用户这段时间里 Gemini / AI Studio 全打不开。停机时多试几颗，代价只是
+# 这一轮维护久一点。
+MAX_CANDIDATES_ON_OUTAGE = 6
 
 
 def _host(url):
@@ -478,7 +483,9 @@ class Guard:
             # 顺序/冷却规则和 pick() 完全一致，这里只是边验边筛的增量版本。
             # 最多试 3 颗：每颗要起一次临时 sing-box 再打两个页面，实测单颗 15~20 秒，
             # 不设上限会让一轮检查拖到几分钟，把维护线程堵住。
-            for tag in self._members()[:MAX_CANDIDATES_PER_CYCLE]:
+            limit = (MAX_CANDIDATES_PER_CYCLE if result.get("verdict") == "ok"
+                     else MAX_CANDIDATES_ON_OUTAGE)
+            for tag in self._members()[:limit]:
                 if tag == cur:
                     continue
                 if self._cooled(tag, now):

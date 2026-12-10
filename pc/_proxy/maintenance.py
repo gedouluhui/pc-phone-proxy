@@ -521,6 +521,23 @@ class MaintenanceRunner:
         self.pool._run_script("bestroute.py", ["--apply"], 600)
 
     def pool_refresh(self, reason="scheduled"):
+        # 2026-12-10：TUN 开着且没有 2103 可用时，重扫等于让 harvest 走隧道，
+        # 78 个源必然拖到 600 秒超时，然后 [失败] 抛给用户。自动维护也会撞同一个墙，
+        # 所以在这里统一拦掉并说清楚，而不是让它在超时里耗掉十分钟。
+        if (self.root / "TUN_ACTIVE").is_file():
+            import socket
+            probe = socket.socket()
+            try:
+                reachable = probe.connect_ex(("127.0.0.1", 2103)) == 0
+            finally:
+                probe.close()
+            if not reachable:
+                _write_status(self.root, "blocked",
+                              "TUN 开着且 2103 未运行：重扫会走隧道，已跳过")
+                self._guard_log("TUN 模式没有 bootstrap 代理（2103），跳过重扫："
+                                "先关闭代理恢复直连，或用分流模式")
+                return MaintenanceResult("pool", False,
+                                         "skipped: rescan needs a direct path", {})
         report = self.pool.refresh(reason)
         self._after_pool_refresh()
         return MaintenanceResult("pool", True, "node pool refreshed",

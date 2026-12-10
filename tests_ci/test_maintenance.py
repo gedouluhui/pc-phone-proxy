@@ -295,11 +295,27 @@ class MaintenanceTests(unittest.TestCase):
             root = Path(directory)
             (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
-            with mock.patch.object(runner.pool, "refresh",
-                                   return_value=mock.Mock(generation=2, candidates=())) as refresh:
+            # TUN 开着时必须有 2103 当 bootstrap，否则重扫会走隧道（2026-12-10 的
+            # 600 秒超时就是这么来的）。这里模拟分流栈在跑，保持本用例只测「单一路径刷新」。
+            with mock.patch("socket.socket.connect_ex", return_value=0), \
+                    mock.patch.object(runner.pool, "refresh",
+                                      return_value=mock.Mock(generation=2, candidates=())) as refresh:
                 result = runner.run_once("pool")
             self.assertTrue(result.changed)
             refresh.assert_called_once()
+
+    def test_pool_refresh_skips_under_tun_without_bootstrap(self):
+        """TUN 开着、2103 不在：直接跳过，别让 harvest 走隧道拖到 10 分钟超时。"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "TUN_ACTIVE").write_text("active", encoding="utf-8")
+            runner = MaintenanceRunner(root, self.config())
+            with mock.patch("socket.socket.connect_ex", return_value=111), \
+                    mock.patch.object(runner.pool, "refresh") as refresh:
+                result = runner.run_once("pool")
+            self.assertFalse(result.changed)
+            self.assertIn("direct path", result.message)
+            refresh.assert_not_called()
 
     def test_auto_runs_due_live_probe(self):
         with tempfile.TemporaryDirectory() as directory:

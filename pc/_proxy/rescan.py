@@ -82,8 +82,14 @@ def main():
     if os.path.isfile(A.data("TUN_ACTIVE")):
         bad, why = direct_path_contaminated()
         print("TUN 开着，检查测速路径是否直连：%s" % why, flush=True)
-        if bad is not False:
-            print("[中止] 测速路径无法证明为直连（污染或探测失败），本轮不扫，节点池保持不变。",
+        # 2026-12-10：canary 判定只看「是否被污染」，判不了「TUN 把全部流量接管了」。
+        # 实测 bad=False 放行，然后 78 个源全走隧道，harvest 600 秒超时（用户看到的就是
+        # 「[失败] 节点池维护失败: TimeoutExpired」）。TUN 开着又没 2103 时，
+        # 根本没有「直连」这条路可走，直接拒绝比跑 10 分钟再失败有用。
+        if bad is not False or not up(2103):
+            print("[中止] TUN 开着且没有可用的分流代理（2103）当 bootstrap：重扫会全程走隧道，"
+                  "既慢又会扫出「节点套节点」的假数据。", flush=True)
+            print("        先双击【关闭代理.bat】恢复直连再重扫，或改用分流模式（启动代理 → 1）。",
                   flush=True)
             return 3
     if up(2103):
