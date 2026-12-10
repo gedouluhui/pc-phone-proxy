@@ -453,6 +453,63 @@ def bypass_ready(now):
     return bypass_selftest()
 
 
+MAINT_WINDOW_FLAG = A.data("MAINT_WINDOW")
+MAINT_WINDOW_GAP = 3600          # 两次维护窗口至少隔 1 小时
+MAINT_WINDOW_BUDGET = 20 * 60    # 窗口内最多扫这么久，超时就按已有结果恢复
+MAINT_WINDOW_ENOUGH_LIVE = 1     # 过闸门出口 <= 这个数才值得停隧道去重扫
+
+
+def maintenance_window(reason):
+    """自己给自己开一个维护窗口：停隧道 -> 直连完整重扫 -> 恢复隧道。
+
+    2026-12-11：以前池子干涸时只会「跳过重扫」，用户必须手动关代理才能扫，
+    于是永远靠人。看门狗本来就是提权的、TUN 也是它拉的，它完全可以自己停、
+    自己扫、自己起来 —— 用户在窗口期只是走直连，能正常上网。
+    """
+    log("维护窗口：%s。暂停隧道做完整重扫（预计 6~15 分钟，期间为直连）" % reason)
+    try:
+        with io.open(MAINT_WINDOW_FLAG, "w", encoding="utf-8", newline="\n") as f:
+            f.write("started %s\nreason %s\n" % (time.strftime("%Y-%m-%dT%H:%M:%S"), reason))
+    except OSError:
+        pass
+    py = sys.executable
+    logf = io.open(A.data("logs", "rescan_auto.log"), "ab")
+    try:
+        try:
+            # 用 stop_stack 而不是 stop_admin：后者会顺手停掉 supervisor 自己，
+            # 而窗口就运行在 supervisor 进程里 —— 自杀式重启会让隧道再也起不来。
+            stopped = tun_mode.stop_stack()
+        except Exception as e:
+            log("维护窗口：停隧道失败（%r），放弃本轮" % (e,))
+            return
+        if not stopped:
+            log("维护窗口：隧道没停干净（可能需要管理员权限），放弃本轮")
+            return
+        env = dict(os.environ, PYTHONIOENCODING="utf-8")
+        env.pop("HARVEST_FAST", None)
+        try:
+            proc = subprocess.run([py, os.path.join(HERE, "rescan.py")], cwd=HERE, env=env,
+                                  stdout=logf, stderr=subprocess.STDOUT,
+                                  stdin=subprocess.DEVNULL,
+                                  timeout=MAINT_WINDOW_BUDGET,
+                                  creationflags=0x08000000 if os.name == "nt" else 0)
+            log("维护窗口：重扫结束 rc=%d" % proc.returncode)
+        except subprocess.TimeoutExpired:
+            log("维护窗口：重扫超时（%d 秒），按已有结果恢复" % MAINT_WINDOW_BUDGET)
+        except Exception as e:
+            log("维护窗口：重扫出错 %r" % (e,))
+    finally:
+        logf.close()
+    if not restart():
+        log("维护窗口：重扫后恢复隧道失败，下一轮计划任务会重试重建")
+    else:
+        log("维护窗口：隧道已恢复")
+    try:
+        os.remove(MAINT_WINDOW_FLAG)
+    except OSError:
+        pass
+
+
 def maintain(now=None):
     """计划任务每分钟调用一次：处理重建/重扫请求、Google 地区闸门、出口太少就自动重扫。"""
     now = now or time.time()
@@ -544,9 +601,27 @@ def maintain(now=None):
         log("绕开 TUN 自检出错: %r" % (e,))
         ready = False
     if not ready:
+        # 绕不开 TUN 时不再「干看着」：出口已经不够用了，就自己开维护窗口。
+        live = google_live if google_live is not None else 99
+        # 闸门说「ok」不代表用户真能用：2026-12-11 闸门 7/10 ok，实际 curl 全 000。
+        # 用一次真实 TLS 握手当第二判据，别让「闸门通过」把维护窗口挡住。
+        try:
+            if live > MAINT_WINDOW_ENOUGH_LIVE and not tls_probe("www.google.com"):
+                live = 0
+        except Exception:
+            pass
+        last_window = float(h.get("last_maint_window") or 0)
+        if (live <= MAINT_WINDOW_ENOUGH_LIVE
+                and now - last_window >= MAINT_WINDOW_GAP
+                and not rescan_running(now)):
+            h["last_maint_window"] = now
+            h["last_rescan"] = now
+            _save_health(h)
+            maintenance_window(reason)
+            return
         h["last_rescan"] = now          # 3 小时后再试，别每分钟都自检
         _save_health(h)
-        log("测速进程无法绕开 TUN，本轮不重扫，节点池保持不动")
+        log("测速进程无法绕开 TUN，且出口还没少到需要停隧道，本轮不重扫")
         return
     h["last_rescan"] = now
     _save_health(h)
