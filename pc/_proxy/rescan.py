@@ -7,6 +7,7 @@ proxy to reach the source lists: the currently running fast exit (2103) if it
 is up, otherwise direct.
 """
 import os
+import urllib.request
 import socket
 import subprocess
 import sys
@@ -78,6 +79,19 @@ def direct_path_contaminated():
                 pass
 
 
+def python_path_direct():
+    """本进程（python）能不能真的直连：被墙地址应当**打不开**。
+
+    2026-12-10：原来用临时 sing-box 探 canary，探的不是真正跑 harvest 的那个进程，
+    所以 TUN 接管时照样判「直连」。这里直接问自己。
+    """
+    try:
+        urllib.request.urlopen("https://www.google.com/generate_204", timeout=6)
+        return False          # 通了 = 还在走隧道
+    except Exception:
+        return True
+
+
 def main():
     if os.path.isfile(A.data("TUN_ACTIVE")):
         bad, why = direct_path_contaminated()
@@ -86,7 +100,14 @@ def main():
         # 实测 bad=False 放行，然后 78 个源全走隧道，harvest 600 秒超时（用户看到的就是
         # 「[失败] 节点池维护失败: TimeoutExpired」）。TUN 开着又没 2103 时，
         # 根本没有「直连」这条路可走，直接拒绝比跑 10 分钟再失败有用。
-        if bad is not False or not up(2103):
+        # 2026-12-10：判「有没有直连路径」要问真正跑 harvest 的那个进程。
+        # 原来用临时 sing-box 探 canary，探的不是同一路径，TUN 接管时照样判「直连」，
+        # 于是放行 → 78 个源全走隧道 → harvest 600 秒超时。
+        # 注：不能用 process_name 规则给 python 开后门 —— stack=system 下它等于全局直连，
+        # 2026-11-23 已经因此断网两次（tests_ci/test_singbox_configs 有守卫）。
+        if up(2103):
+            pass                      # 有分流代理当 bootstrap，可以走它
+        elif bad is not False or not python_path_direct():
             print("[中止] TUN 开着且没有可用的分流代理（2103）当 bootstrap：重扫会全程走隧道，"
                   "既慢又会扫出「节点套节点」的假数据。", flush=True)
             print("        先双击【关闭代理.bat】恢复直连再重扫，或改用分流模式（启动代理 → 1）。",
