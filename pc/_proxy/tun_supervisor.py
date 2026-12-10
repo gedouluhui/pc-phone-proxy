@@ -18,6 +18,8 @@ import io
 import json
 import os
 import socket
+import urllib.error
+import urllib.request
 import subprocess
 import sys
 import time
@@ -459,7 +461,37 @@ MAINT_WINDOW_BUDGET = 20 * 60    # 窗口内最多扫这么久，超时就按已
 MAINT_WINDOW_ENOUGH_LIVE = 1     # 过闸门出口 <= 这个数才值得停隧道去重扫
 
 
+# 2026-12-11（用户要求）：Gemini 与 AI Studio 必须**各自**有至少一颗能用的出口。
+# 只要其中一个用不了，就开维护窗口重扫，直到两个都能用为止。
+SURFACE_PROBES = {
+    # 站名 -> (URL, 可接受的状态码集合)
+    "gemini": ("https://gemini.google.com/robots.txt", (200,)),
+    "aistudio": ("https://aistudio.google.com/", (200, 301, 302, 303, 307)),
+}
 USABLE_PROBES = ["www.gstatic.com", "github.com"]
+_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
+
+
+def surfaces_ok():
+    """Gemini 与 AI Studio 是否**都**能用：各自至少一次真请求成功。
+
+    只做匿名探测：Gemini 的 1060 是登录后才弹的，探不到；但「连页面都拿不到」
+    （000/超时/5xx）是确定的失败，这就够当「这个站当前不可用」的判据了。
+    """
+    detail = {}
+    for name, (url, accept) in SURFACE_PROBES.items():
+        ok = False
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _UA})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                ok = resp.status in accept
+        except urllib.error.HTTPError as error:
+            ok = error.code in accept
+        except Exception:
+            ok = False
+        detail[name] = ok
+    return all(detail.values()), detail
 
 
 def exit_usable():
@@ -525,6 +557,22 @@ def maintenance_window(reason):
     try:
         os.remove(MAINT_WINDOW_FLAG)
     except OSError:
+        pass
+    # 这一轮到底有没有扫出「两站都可用」：决定下一轮隔多久再试（永不放弃，只拉长间隔）。
+    try:
+        both, detail = surfaces_ok()
+    except Exception:
+        both, detail = False, {}
+    try:
+        hh = _load_health()
+        hh["window_fruitless"] = 0 if both else int(hh.get("window_fruitless") or 0) + 1
+        if both:
+            hh["unusable_streak"] = 0
+        _save_health(hh)
+        log("维护窗口结果：%s（fruitless=%d）"
+            % (", ".join("%s=%s" % (k, "ok" if v else "不可用") for k, v in detail.items()) or "未知",
+               hh["window_fruitless"]))
+    except Exception:
         pass
 
 
@@ -622,9 +670,18 @@ def maintain(now=None):
     # 2026-12-11（用户要求）：只要还有一颗能用的就不动；一颗能用的都没有才开窗口。
     # 「能用」= 当前出口能打开 gstatic 或 github 里的任意一个真页面，不是闸门通过数。
     try:
-        usable = exit_usable() if os.path.isfile(tun_mode.ACTIVE) else True
+        if os.path.isfile(tun_mode.ACTIVE):
+            both, surface_detail = surfaces_ok()
+            usable = both and exit_usable()
+        else:
+            usable = True
+            surface_detail = {}
     except Exception:
         usable = True
+        surface_detail = {}
+    if surface_detail and not all(surface_detail.values()):
+        log("两站可用性：%s（缺哪一个就重扫哪一轮）"
+            % ", ".join("%s=%s" % (k, "ok" if v else "不可用") for k, v in surface_detail.items()))
     if usable:
         if h.get("unusable_streak"):
             h["unusable_streak"] = 0
@@ -632,10 +689,14 @@ def maintain(now=None):
     else:
         h["unusable_streak"] = int(h.get("unusable_streak") or 0) + 1
         _save_health(h)
-    # 连续两轮都完全打不开才算数：一次抖动不值得把隧道停掉。
+    # 连续两轮才算数：一次抖动不值得把隧道停掉。
     streak_ok = int(h.get("unusable_streak") or 0) >= 2
     last_window = float(h.get("last_maint_window") or 0)
-    window_due = streak_ok and now - last_window >= MAINT_WINDOW_GAP
+    # 重扫过但两站仍不行，就逐步拉开间隔，别整夜每半小时断一次隧道；
+    # 但永远不停手 —— 用户的要求是「直到能用」。
+    fruitless = int(h.get("window_fruitless") or 0)
+    gap = min(MAINT_WINDOW_GAP * (2 ** min(fruitless, 2)), 4 * 3600)
+    window_due = streak_ok and now - last_window >= gap
     if window_due and rescan_running(now):
         # 原来这里直接让给「后台重扫」，可后台重扫正是走隧道的精简版，几分钟就设一次
         # last_rescan，窗口永远排不上 —— 于是每轮都在起一个没用的扫描。

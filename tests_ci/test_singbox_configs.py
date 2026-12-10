@@ -699,6 +699,49 @@ class MaintenanceWindowTrigger(unittest.TestCase):
             self.assertFalse(self.S.exit_usable())
 
 
+class SurfaceAvailability(unittest.TestCase):
+    """Gemini 与 AI Studio 必须**各自**可用（2026-12-11 用户要求）。"""
+
+    def setUp(self):
+        import tun_supervisor
+        self.S = tun_supervisor
+
+    def _run(self, mapping):
+        class Resp:
+            def __init__(self, status): self.status = status
+            def read(self, *a): return b""
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+        calls = []
+
+        def fake_urlopen(req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            calls.append(url)
+            for key, status in mapping.items():
+                if key in url:
+                    if isinstance(status, Exception):
+                        raise status
+                    return Resp(status)
+            raise OSError("no route")
+
+        with mock.patch.object(self.S.urllib.request, "urlopen", fake_urlopen):
+            return self.S.surfaces_ok()
+
+    def test_both_ok(self):
+        ok, detail = self._run({"gemini.google.com": 200, "aistudio.google.com": 302})
+        self.assertTrue(ok); self.assertEqual(detail, {"gemini": True, "aistudio": True})
+
+    def test_gemini_down_blocks(self):
+        ok, detail = self._run({"gemini.google.com": OSError("reset"),
+                                "aistudio.google.com": 200})
+        self.assertFalse(ok); self.assertFalse(detail["gemini"]); self.assertTrue(detail["aistudio"])
+
+    def test_aistudio_down_blocks(self):
+        ok, detail = self._run({"gemini.google.com": 200,
+                                "aistudio.google.com": OSError("reset")})
+        self.assertFalse(ok); self.assertFalse(detail["aistudio"])
+
+
 class SpeedSwitch(unittest.TestCase):
     """tun_supervisor.speed_switch_ok：慢成这样才允许突破「新池不能更差」。
 
