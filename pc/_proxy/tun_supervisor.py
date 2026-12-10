@@ -459,6 +459,24 @@ MAINT_WINDOW_BUDGET = 20 * 60    # 窗口内最多扫这么久，超时就按已
 MAINT_WINDOW_ENOUGH_LIVE = 1     # 过闸门出口 <= 这个数才值得停隧道去重扫
 
 
+USABLE_PROBES = ["www.gstatic.com", "github.com"]
+
+
+def exit_usable():
+    """当前出口到底还能不能用：能打开**任意一个**基本目标就算能用。
+
+    2026-12-11 用户要求：只要还能用就别动它，只有一颗能用的都没有时才自动重扫。
+    所以这里不能用「闸门 ok 数」这类代理指标，必须是用户能感知的真页面。
+    """
+    for host in USABLE_PROBES:
+        try:
+            if tls_probe(host):
+                return True
+        except Exception:
+            continue
+    return False
+
+
 def maintenance_window(reason):
     """自己给自己开一个维护窗口：停隧道 -> 直连完整重扫 -> 恢复隧道。
 
@@ -586,6 +604,14 @@ def maintain(now=None):
         deep_mtime = 0
     reason = decide_rescan(now, deep_mtime, google_live, h.get("last_rescan"),
                            rescan_running(now), requested)
+    if not reason and os.path.isfile(tun_mode.ACTIVE):
+        # 闸门与实况不符时（2026-12-11：闸门 7/10 ok，curl 全 000），
+        # decide_rescan 不会给理由，维护窗口就永远不触发。这里补一次真实握手。
+        try:
+            if not tls_probe("www.google.com"):
+                reason = "实测连不上 Google（闸门与实况不符）"
+        except Exception:
+            pass
     if not reason:
         return
     if requested:
@@ -593,6 +619,40 @@ def maintain(now=None):
             os.remove(RESCAN_REQ)
         except OSError:
             pass
+    # 2026-12-11（用户要求）：只要还有一颗能用的就不动；一颗能用的都没有才开窗口。
+    # 「能用」= 当前出口能打开 gstatic 或 github 里的任意一个真页面，不是闸门通过数。
+    try:
+        usable = exit_usable() if os.path.isfile(tun_mode.ACTIVE) else True
+    except Exception:
+        usable = True
+    if usable:
+        if h.get("unusable_streak"):
+            h["unusable_streak"] = 0
+            _save_health(h)
+    else:
+        h["unusable_streak"] = int(h.get("unusable_streak") or 0) + 1
+        _save_health(h)
+    # 连续两轮都完全打不开才算数：一次抖动不值得把隧道停掉。
+    streak_ok = int(h.get("unusable_streak") or 0) >= 2
+    last_window = float(h.get("last_maint_window") or 0)
+    window_due = streak_ok and now - last_window >= MAINT_WINDOW_GAP
+    if window_due and rescan_running(now):
+        # 原来这里直接让给「后台重扫」，可后台重扫正是走隧道的精简版，几分钟就设一次
+        # last_rescan，窗口永远排不上 —— 于是每轮都在起一个没用的扫描。
+        # 出口已经不行了就等它跑完，别再起新的。
+        return
+    if window_due:
+        h["last_maint_window"] = now
+        h["last_rescan"] = now
+        _save_health(h)
+        if requested:
+            try:
+                os.remove(RESCAN_REQ)
+            except OSError:
+                pass
+        maintenance_window(reason)
+        return
+
     # 2026-11-23：以前这里检查 TUN 配置里有没有 process_name 直连规则；那条规则本身会让整机外网全断，
     # 已删除。现在改为：测速进程能自己绕开 TUN（自检通过）才重扫，否则测出的是「节点套节点」假数据。
     try:
@@ -601,24 +661,6 @@ def maintain(now=None):
         log("绕开 TUN 自检出错: %r" % (e,))
         ready = False
     if not ready:
-        # 绕不开 TUN 时不再「干看着」：出口已经不够用了，就自己开维护窗口。
-        live = google_live if google_live is not None else 99
-        # 闸门说「ok」不代表用户真能用：2026-12-11 闸门 7/10 ok，实际 curl 全 000。
-        # 用一次真实 TLS 握手当第二判据，别让「闸门通过」把维护窗口挡住。
-        try:
-            if live > MAINT_WINDOW_ENOUGH_LIVE and not tls_probe("www.google.com"):
-                live = 0
-        except Exception:
-            pass
-        last_window = float(h.get("last_maint_window") or 0)
-        if (live <= MAINT_WINDOW_ENOUGH_LIVE
-                and now - last_window >= MAINT_WINDOW_GAP
-                and not rescan_running(now)):
-            h["last_maint_window"] = now
-            h["last_rescan"] = now
-            _save_health(h)
-            maintenance_window(reason)
-            return
         h["last_rescan"] = now          # 3 小时后再试，别每分钟都自检
         _save_health(h)
         log("测速进程无法绕开 TUN，且出口还没少到需要停隧道，本轮不重扫")

@@ -669,6 +669,36 @@ class TunBypass(unittest.TestCase):
         self.assertEqual(r.get("final"), "node")
 
 
+class MaintenanceWindowTrigger(unittest.TestCase):
+    """只有一颗能用的都没有时才自动重扫；还能用就不许动（2026-12-11 用户要求）。"""
+
+    def setUp(self):
+        import tun_supervisor
+        self.S = tun_supervisor
+
+    def test_any_working_probe_counts_as_usable(self):
+        calls = []
+
+        def probe(host, port=443, timeout=5.0):
+            calls.append(host)
+            return host == "github.com"   # 只有 github 通
+
+        ok = self.S.exit_usable.__wrapped__ if hasattr(self.S.exit_usable, "__wrapped__") else None
+        with mock.patch.object(self.S, "tls_probe", probe):
+            self.assertTrue(self.S.exit_usable())
+        self.assertIn("www.gstatic.com", calls)
+
+    def test_nothing_working_is_not_usable(self):
+        with mock.patch.object(self.S, "tls_probe", lambda *a, **k: False):
+            self.assertFalse(self.S.exit_usable())
+
+    def test_probe_exception_does_not_crash(self):
+        def boom(*a, **k):
+            raise OSError("x")
+        with mock.patch.object(self.S, "tls_probe", boom):
+            self.assertFalse(self.S.exit_usable())
+
+
 class SpeedSwitch(unittest.TestCase):
     """tun_supervisor.speed_switch_ok：慢成这样才允许突破「新池不能更差」。
 
