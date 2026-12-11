@@ -108,18 +108,60 @@ def tun_on():
     return os.path.isfile(TUN_ACTIVE)
 
 
-def check_tun():
-    if not tun_on():
-        return "OK", "未启用（当前是分流模式）"
+def _port_owner(port=19092):
+    """谁在监听 19092（返回 pid）：标记、pid 文件、端口三者必须指同一个进程。"""
+    # 中文 Windows 的 netstat 输出是 GBK：直接 .read() 会 UnicodeDecodeError
+    # （2026-12-12 实测，整个体检因此崩在第一项）。
     try:
-        pid = int(io.open(TUN_PID, encoding="utf-8").read().strip())
-        import proxyctl as P
-        live = P.pid_image(pid).lower().startswith("sing-box")
+        import subprocess
+        raw = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                             capture_output=True, timeout=20).stdout
+        out = raw.decode("gbk", "replace") if raw else ""
     except Exception:
-        pid, live = 0, False
-    if not live:
-        return "FAIL", "TUN_ACTIVE 存在但 sing-box 不在了 -> 重新启动 TUN 模式"
-    return "OK", "TUN 虚拟网卡接管中 (pid=%d)" % pid
+        return None
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[1].endswith(":%d" % port) and parts[3] == "LISTENING":
+            try:
+                return int(parts[4])
+            except ValueError:
+                return None
+    return None
+
+
+def _ours(pid):
+    try:
+        import proxyctl as P
+        return P.pid_image(pid).lower().startswith("sing-box")
+    except Exception:
+        return False
+
+
+def check_tun():
+    """2026-12-12：只看「标记在不在」是不够的。
+
+    实测出现过四种不一致：标记在/进程不在、标记不在/进程还在（于是看门狗彻底
+    不干活）、两个进程抢 19092、tun.pid 与实际占用者不是同一个。这里统一判定。
+    """
+    import lifecycle
+    marker = tun_on()
+    owner = _port_owner()
+    try:
+        recorded = int(io.open(TUN_PID, encoding="utf-8").read().strip())
+    except Exception:
+        recorded = None
+    alive = bool(recorded and _ours(recorded))
+    st = lifecycle.classify(marker, owner, recorded, alive, _ours)
+    detail = "%s；标记=%s 端口持有=%s tun.pid=%s" % (st.reason, marker, owner, recorded)
+    if st.action == lifecycle.OK:
+        return "OK", "TUN 接管中 (pid=%s)；%s" % (owner, detail)
+    if st.action == lifecycle.ADOPT:
+        return "WARN", "隧道在跑但没有标记（看门狗会接管）；%s" % detail
+    if st.action == lifecycle.CLEANUP:
+        return "WARN", "标记还在但进程不在；%s" % detail
+    if st.action == lifecycle.START:
+        return "OK", "未启用（当前是分流模式）"
+    return "FAIL", "%s -> 强制清理.bat 后重新启动 TUN" % detail
 
 
 def check_ports():
@@ -478,8 +520,41 @@ def _age_text(seconds):
     return "%.1f 小时" % (seconds / 3600.0)
 
 
+def check_policy_sources():
+    """三份策略副本（policy.py / pacroute.py / RoutingPolicy.java）必须同源。
+
+    2026-12-09 踩过：policy.py 加了 workbuddy.ai，pacroute.py 还留着手抄旧表，
+    配置按旧表把请求丢给了国外节点；2026-12-10 又踩过 policy.py 生成出 `true`
+    导致 import 直接崩。
+    """
+    import pacroute
+    import policy
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    try:
+        data = json.load(io.open(os.path.join(root, "shared", "routing-policy.json"),
+                                 encoding="utf-8"))
+    except (OSError, ValueError):
+        return "FAIL", "shared/routing-policy.json 读不到"
+    src = set(data.get("domestic") or [])
+    diffs = []
+    if set(policy.DOMESTIC) != src:
+        diffs.append("policy.py 差 %d 条" % len(set(policy.DOMESTIC) ^ src))
+    if set(pacroute.DOMESTIC) != src:
+        diffs.append("pacroute.py 差 %d 条" % len(set(pacroute.DOMESTIC) ^ src))
+    java = os.path.join(root, "phone", "src", "com", "luhui", "phoneproxy", "RoutingPolicy.java")
+    if os.path.isfile(java):
+        text = io.open(java, encoding="utf-8").read()
+        missing = [d for d in src if '"%s"' % d not in text]
+        if missing:
+            diffs.append("RoutingPolicy.java 缺 %d 条" % len(missing))
+    if diffs:
+        return "FAIL", "；".join(diffs) + " -> python tools/sync_policy.py"
+    return "OK", "三端一致（%d 条国内域名）" % len(src)
+
+
 CHECKS = [
     ("TUN 模式", check_tun),
+    ("策略来源", check_policy_sources),
     ("出口端口", check_ports),
     ("PAC 内容", check_pac),
     ("系统代理", check_env),

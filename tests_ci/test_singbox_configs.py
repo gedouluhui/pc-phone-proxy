@@ -699,6 +699,47 @@ class MaintenanceWindowTrigger(unittest.TestCase):
             self.assertFalse(self.S.exit_usable())
 
 
+class TunnelLifecycle(unittest.TestCase):
+    """标记/端口/pid 三者必须指同一个进程 —— 四种不一致都要有明确动作。
+
+    2026-12-10~12 这四种全部在生产里出现过，每一种都让「自动维护」停摆，
+    而且每一种都只在日志里，没有任何一处会对用户说。
+    """
+
+    def setUp(self):
+        import lifecycle
+        self.L = lifecycle
+
+    def _c(self, marker, owner, recorded, alive):
+        return self.L.classify(marker, owner, recorded, alive,
+                               lambda pid: pid in (25808, 24344))
+
+    def test_consistent(self):
+        st = self._c(True, 25808, 25808, True)
+        self.assertEqual(st.action, self.L.OK)
+
+    def test_marker_lost_but_running_is_adopted(self):
+        st = self._c(False, 25808, 25808, True)
+        self.assertEqual(st.action, self.L.ADOPT)
+
+    def test_pid_file_points_at_wrong_process(self):
+        st = self._c(True, 25808, 24344, True)
+        self.assertEqual(st.action, self.L.REPAIR_PID)
+        self.assertEqual(st.live_pid, 25808)
+
+    def test_process_alive_but_port_free(self):
+        st = self._c(True, None, 24344, True)
+        self.assertEqual(st.action, self.L.STOP_DUP)
+
+    def test_marker_without_process(self):
+        st = self._c(True, None, 24344, False)
+        self.assertEqual(st.action, self.L.CLEANUP)
+
+    def test_nothing_running(self):
+        st = self._c(False, None, None, False)
+        self.assertEqual(st.action, self.L.START)
+
+
 class SurfaceAvailability(unittest.TestCase):
     """Gemini 与 AI Studio 必须**各自**可用（2026-12-11 用户要求）。"""
 
