@@ -447,21 +447,7 @@ def bypass_selftest():
 def bypass_ready(now):
     """TUN 开着时，重扫前必须有新鲜且通过的绕开自检。"""
     if not os.path.isfile(tun_mode.ACTIVE):
-        # 2026-12-12：重建事务失败时会顺手删掉 TUN_ACTIVE，但旧隧道可能还活着
-        # （实测：pid 25808 一直占着 19092，tun.pid 里写的却是另一次启动的 24344）。
-        # 这时标记没了、进程还在 —— 看门狗直接 return，于是「没人管」：
-        # 节点死了不换、两站挂了不扫，用户看到的就是「说好的自动维护没发生」。
-        # 只要本安装的隧道进程还在监听，就把它接管回来。
-        orphan = read_pid(tun_mode.PID)
-        if orphan and alive(orphan) and _tun_port_listening():
-            log("发现没有标记的隧道（pid=%d 仍在监听 19092），接管维护" % orphan)
-            try:
-                with io.open(tun_mode.ACTIVE, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-            except OSError:
-                return
-        else:
-            return True
+        return True
     import nodes as N
     m = N.load_bypass_mode()
     if m.get("mode") not in (None, "none") and now - float(m.get("at") or 0) <= BYPASS_EVERY:
@@ -849,6 +835,33 @@ def once():
         return
 
 
+def _port_owner_pid(port=19092):
+    """谁在监听这个端口（GBK 解码；中文 Windows 的 netstat 是 GBK）。"""
+    try:
+        raw = subprocess.run(["netstat", "-ano", "-p", "tcp"],
+                             capture_output=True, timeout=15).stdout
+    except Exception:
+        return None
+    text = raw.decode("gbk", "replace") if raw else ""
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 5 and parts[1].endswith(":%d" % port) and parts[3] == "LISTENING":
+            try:
+                return int(parts[4])
+            except ValueError:
+                return None
+    return None
+
+
+def ours(pid):
+    """这个进程是不是本安装的 sing-box。"""
+    try:
+        import proxyctl as P
+        return P.pid_image(pid).lower().startswith("sing-box")
+    except Exception:
+        return False
+
+
 def _tun_port_listening():
     probe = socket.socket()
     try:
@@ -864,9 +877,27 @@ def _once_locked():
     某些情况下会消失），改成计划任务每 2 分钟跑一次更可靠——任务本身由系统
     托管，不受启动脚本生死影响。
     """
+    orphan = None
     if not os.path.isfile(tun_mode.ACTIVE):
-        return
+        # 2026-12-12：重建事务失败时会删掉 TUN_ACTIVE，但旧隧道可能还活着
+        # （实测：tun.pid 写 24344，真正占着 19092 的是 25808）。这时标记没了、
+        # 进程还在 —— 看门狗直接 return，于是「没人管」：节点死了不换、两站挂了不扫。
+        # 只要本安装的隧道还在监听 19092，就把它接管回来，不做任何重启。
+        orphan = read_pid(tun_mode.PID)
+        if not (orphan and alive(orphan)):
+            owner = _port_owner_pid()
+            orphan = owner if (owner and ours(owner)) else None
+        if orphan and _tun_port_listening():
+            log("发现没有标记的隧道（pid=%d 仍在监听 19092），接管维护" % orphan)
+            try:
+                tun_mode.write_active()
+            except OSError:
+                return
+        else:
+            return
     pid = read_pid(tun_mode.PID)
+    if orphan and (not pid or not alive(pid)):
+        pid = orphan
     if alive(pid):
         # 隧道健在：顺带做出口健康维护（重建/重扫请求、能上 Google 的出口太少就自动重扫）。
         # 任何异常都只记日志，绝不影响正在跑的隧道。

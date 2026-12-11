@@ -887,6 +887,12 @@ def _singbox_procs():
         return []
 
 
+def write_active():
+    """标记由「谁启动谁写」：start、重建、回滚三条路径共用。"""
+    with io.open(ACTIVE, "w", encoding="utf-8", newline="\n") as stream:
+        stream.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+
+
 def stop_stack():
     pid = read_pid()
     # 2026-12-12：只按 tun.pid 杀会杀错对象。实测 04:10 那台机器上 tun.pid 写的是
@@ -947,6 +953,11 @@ def stop_stack():
     while time.time() - t0 < 8 and any(P.pid_alive(x) for x in killed):
         time.sleep(0.3)
     left = bool(pid and I.inspect(pid) is not None)
+    # 端口还在监听 = 没停干净，哪怕 pid 已经不在了（可能是别人的进程，也可能是
+    # 我们没登记上的那颗）。这里必须如实返回 False，否则上层会带着占用启动，
+    # 候选 bind 失败 -> 回滚 -> 用户没网。
+    if not left and (P.port_pids(19092) or []):
+        left = True
     if not left:
         for path in (PID, IDENTITY, ACTIVE):
             try:
@@ -1151,6 +1162,14 @@ def start_admin():
         with io.open(PID, "w", encoding="utf-8", newline="\n") as stream:
             stream.write(str(process.pid))
         I.record(process.pid, path, IDENTITY)
+        # 2026-12-12：标记必须由「谁启动谁写」。原来只在事务提交成功后写，
+        # 而回滚也会重新拉起上一份配置（launch 走的是同一个函数）—— 那条路径
+        # 不写标记，于是 04:10 留下一个「进程在跑、标记没了」的孤儿：
+        # 看门狗直接 return，从此零监管，用户看到的是一整晚没人管。
+        try:
+            write_active()
+        except OSError as exc:
+            log("[!] 写 TUN_ACTIVE 失败: %r（看门狗会按端口接管）" % (exc,))
         return process, None
 
     def verify(path):
