@@ -196,8 +196,11 @@ class PoolManager:
             print("  [部分完成] 已补充候选；深测需要直连路径（先关闭代理，或用分流模式），"
                   "本轮不产出新出口。", flush=True)
             return ()
-        self._run_script("deep_test.py", ["--stage", "all", "--deep-k", "96",
-                                          "--workers", "4"], 1800)
+        window_mode = os.environ.get("RESCAN_WINDOW") == "1"
+        self._run_script("deep_test.py",
+                         ["--stage", "all", "--deep-k", "40" if window_mode else "96",
+                          "--workers", "4"],
+                         1500 if window_mode else 1800)
         try:
             rows = json.loads((self.root / "node_deep.json").read_text(encoding="utf-8"))["rows"]
         except (OSError, ValueError, KeyError, TypeError) as error:

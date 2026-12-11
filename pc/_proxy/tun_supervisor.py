@@ -457,7 +457,7 @@ def bypass_ready(now):
 
 MAINT_WINDOW_FLAG = A.data("MAINT_WINDOW")
 MAINT_WINDOW_GAP = 3600          # 两次维护窗口至少隔 1 小时
-MAINT_WINDOW_BUDGET = 20 * 60    # 窗口内最多扫这么久，超时就按已有结果恢复
+MAINT_WINDOW_BUDGET = 45 * 60    # 2026-12-12：20 分钟跑不完 harvest+深测，实测被砍在 1200 秒
 MAINT_WINDOW_ENOUGH_LIVE = 1     # 过闸门出口 <= 这个数才值得停隧道去重扫
 
 
@@ -537,6 +537,8 @@ def maintenance_window(reason):
             return
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         env.pop("HARVEST_FAST", None)
+        # 窗口里深测缩小到 40 颗：全量 96 颗在 45 分钟预算里太紧，宁可少而完整。
+        env["RESCAN_WINDOW"] = "1"
         try:
             proc = subprocess.run([py, os.path.join(HERE, "rescan.py")], cwd=HERE, env=env,
                                   stdout=logf, stderr=subprocess.STDOUT,
