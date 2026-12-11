@@ -20,6 +20,7 @@ import io
 import json
 import os
 import re
+import socket
 import subprocess
 import sys
 import time
@@ -1042,6 +1043,42 @@ def repair_config(cfg, err, rounds=4):
     return cfg, dropped, out
 
 
+def _all_exits_dead(limit=3, timeout=3.0):
+    """配置里的出口节点是否**全部**连不上（TCP 层）。
+
+    返回空串表示「至少有一个能连」，返回文字表示全死（附带探了哪几颗）。
+    只探 TCP：TCP 都不通，隧道一定过不了外网自检；TCP 通但被墙属于另一类问题。
+    """
+    try:
+        data = json.load(io.open(CFG, encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    servers = []
+    for out in data.get("outbounds") or []:
+        tag = str(out.get("tag") or "")
+        server = out.get("server")
+        port = out.get("server_port") or out.get("port") or 443
+        if server and tag.startswith("g") and tag[1:].isdigit():
+            servers.append((tag, str(server), int(port)))
+    if not servers:
+        return ""
+    servers = servers[:limit]
+    alive = []
+    for tag, server, port in servers:
+        probe = socket.socket()
+        probe.settimeout(timeout)
+        try:
+            if probe.connect_ex((server, port)) == 0:
+                alive.append(tag)
+        except Exception:
+            pass
+        finally:
+            probe.close()
+        if alive:
+            return ""      # 有一个活着就继续走正常流程
+    return "、".join("%s=%s:%s" % s for s in servers)
+
+
 def start_admin():
     """Start TUN through a staged, verified transaction.
 
@@ -1051,6 +1088,37 @@ def start_admin():
     started only after the adapter is proven present.
     """
     old_tun = alive(read_pid())
+    # 2026-12-12：19092 被「不是自己的 pid」占着且杀不掉时，后面必然是
+    # FATAL bind -> 回滚 -> 用户看到一串看不懂的 [FAIL]。提前判定并说清楚，
+    # 而且**不动现有网络**。真实案例：提权孤儿 25808 在 强制清理 之后仍然存活。
+    try:
+        owner = (P.port_pids(19092) or [None])[0]
+        if owner and owner != read_pid():
+            P.kill_pid(owner, log=log)
+            for _ in range(20):
+                if not P.port_pids(19092):
+                    owner = None
+                    break
+                time.sleep(0.5)
+        if owner:
+            msg = ("端口 19092 被 pid=%d 占着且无法结束（提权进程，本进程没有权限）。"
+                   "重启电脑后再启动代理；重启前所有启动尝试都会在这里中止。" % owner)
+            log("[中止] " + msg)
+            return 4, msg
+    except Exception as error:
+        log("[!] 端口预检异常（继续）: %r" % (error,))
+    # 2026-12-12：先问一句「还有活着的出口吗」。池子全死的时候，新隧道起来连不上
+    # 任何节点 -> 外网自检必失败 -> 回滚，用户看到的是一串看不懂的 [FAIL]，
+    # 而真正该做的是重扫。这里提前拦住，并且**不动现有网络**。
+    try:
+        dead = _all_exits_dead()
+    except Exception:
+        dead = ""
+    if dead:
+        msg = ("出口全部不可用（%s）：现在启动 TUN 只会起来再回滚。"
+               "请先关闭代理，双击「重新扫描节点.bat」换一批节点，再启动。" % dead)
+        log("[中止] " + msg)
+        return 3, msg
     split_active = False
     try:
         status = pacroute.status()
