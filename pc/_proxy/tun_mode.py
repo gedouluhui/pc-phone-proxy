@@ -1079,15 +1079,13 @@ def _all_exits_dead(limit=3, timeout=3.0):
     return "、".join("%s=%s:%s" % s for s in servers)
 
 
-def start_admin():
-    """Start TUN through a staged, verified transaction.
+def preflight():
+    """启动前的前置检查：端口能不能腾出来、出口还有没有活的。
 
-    Static validation happens before any network change.  The old TUN and the
-    split-mode stack are stopped only after that check.  A candidate that exits
-    early or never creates the adapter is rolled back; supervisor and guard are
-    started only after the adapter is proven present.
+    放在 CLI 层而不是 start_admin 里：事务的单测用 mock 驱动 start_admin，
+    真实探测会污染它们（2026-12-12 一次改动让 4 条事务用例变红）。
+    返回 (rc, msg)；rc=0 表示可以继续启动。
     """
-    old_tun = alive(read_pid())
     # 2026-12-12：19092 被「不是自己的 pid」占着且杀不掉时，后面必然是
     # FATAL bind -> 回滚 -> 用户看到一串看不懂的 [FAIL]。提前判定并说清楚，
     # 而且**不动现有网络**。真实案例：提权孤儿 25808 在 强制清理 之后仍然存活。
@@ -1119,6 +1117,19 @@ def start_admin():
                "请先关闭代理，双击「重新扫描节点.bat」换一批节点，再启动。" % dead)
         log("[中止] " + msg)
         return 3, msg
+
+    return 0, ""
+
+
+def start_admin():
+    """Start TUN through a staged, verified transaction.
+
+    Static validation happens before any network change.  The old TUN and the
+    split-mode stack are stopped only after that check.  A candidate that exits
+    early or never creates the adapter is rolled back; supervisor and guard are
+    started only after the adapter is proven present.
+    """
+    old_tun = alive(read_pid())
     split_active = False
     try:
         status = pacroute.status()
@@ -1467,6 +1478,13 @@ def main(argv):
         print(msg)
         return 0
 
+    if cmd == "start":
+        pre_rc, pre_msg = preflight()
+        if pre_rc:
+            log(pre_msg)
+            write_result(pre_rc, pre_msg)
+            print("[中止] " + pre_msg)
+            return pre_rc
     rc, msg = (start_admin() if cmd == "start" else stop_admin())
     log(msg)
     write_result(rc, msg)
