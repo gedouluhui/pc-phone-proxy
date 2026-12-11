@@ -447,7 +447,21 @@ def bypass_selftest():
 def bypass_ready(now):
     """TUN 开着时，重扫前必须有新鲜且通过的绕开自检。"""
     if not os.path.isfile(tun_mode.ACTIVE):
-        return True
+        # 2026-12-12：重建事务失败时会顺手删掉 TUN_ACTIVE，但旧隧道可能还活着
+        # （实测：pid 25808 一直占着 19092，tun.pid 里写的却是另一次启动的 24344）。
+        # 这时标记没了、进程还在 —— 看门狗直接 return，于是「没人管」：
+        # 节点死了不换、两站挂了不扫，用户看到的就是「说好的自动维护没发生」。
+        # 只要本安装的隧道进程还在监听，就把它接管回来。
+        orphan = read_pid(tun_mode.PID)
+        if orphan and alive(orphan) and _tun_port_listening():
+            log("发现没有标记的隧道（pid=%d 仍在监听 19092），接管维护" % orphan)
+            try:
+                with io.open(tun_mode.ACTIVE, "w", encoding="utf-8", newline="\n") as f:
+                    f.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+            except OSError:
+                return
+        else:
+            return True
     import nodes as N
     m = N.load_bypass_mode()
     if m.get("mode") not in (None, "none") and now - float(m.get("at") or 0) <= BYPASS_EVERY:
@@ -833,6 +847,14 @@ def once():
             _once_locked()
     except config_transaction.TransactionError:
         return
+
+
+def _tun_port_listening():
+    probe = socket.socket()
+    try:
+        return probe.connect_ex(("127.0.0.1", 19092)) == 0
+    finally:
+        probe.close()
 
 
 def _once_locked():
