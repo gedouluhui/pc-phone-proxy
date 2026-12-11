@@ -224,15 +224,32 @@ class ProcessIdentityTests(unittest.TestCase):
                 stop_proxy.stop_tun()
             self.assertIn("--admin", run.call_args.args[0])
 
-    def test_tun_stop_stack_ignores_unrecorded_process(self):
+    def test_tun_stop_stack_kills_unrecorded_own_tunnel(self):
+        """登记表丢了也要能停干净。
+
+        2026-12-12：旧契约是「身份记录对不上就不动」，实际后果是 25808 一直占着
+        19092，新隧道 bind 失败 → 事务回滚 → 用户整晚没网。现在按端口和本目录
+        判定，属于本安装的 sing-box 一律收掉。
+        """
         import tun_mode
-        with mock.patch.object(tun_mode, "tun_pids", return_value=[123]), \
-             mock.patch.object(tun_mode, "foreign_tun_pids", return_value=[]), \
-             mock.patch.object(tun_mode.P, "port_pids", return_value=[]), \
-             mock.patch.object(tun_mode.P, "pid_alive", return_value=True), \
-             mock.patch.object(tun_mode.subprocess, "run") as run:
+        with mock.patch.object(tun_mode, "tun_pids", return_value=[25808]), \
+             mock.patch.object(tun_mode.P, "port_pids", return_value=[25808]), \
+             mock.patch.object(tun_mode.P, "pid_image", return_value="sing-box.exe"), \
+             mock.patch.object(tun_mode.P, "kill_pid", return_value=True) as kill, \
+             mock.patch.object(tun_mode.I, "inspect", return_value=None):
             tun_mode.stop_stack()
-            run.assert_not_called()
+        self.assertIn(25808, [c.args[0] for c in kill.call_args_list])
+
+    def test_tun_stop_stack_never_kills_a_stranger(self):
+        """端口被别人占着但不是 sing-box：不能杀。"""
+        import tun_mode
+        with mock.patch.object(tun_mode, "tun_pids", return_value=[]), \
+             mock.patch.object(tun_mode.P, "port_pids", return_value=[999]), \
+             mock.patch.object(tun_mode.P, "pid_image", return_value="chrome.exe"), \
+             mock.patch.object(tun_mode.P, "kill_pid", return_value=True) as kill, \
+             mock.patch.object(tun_mode.I, "inspect", return_value=None):
+            tun_mode.stop_stack()
+        self.assertNotIn(999, [c.args[0] for c in kill.call_args_list])
 
     def test_start_proxy_does_not_spawn_over_unknown_live_watchdog(self):
         import start_proxy

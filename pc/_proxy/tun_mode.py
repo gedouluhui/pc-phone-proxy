@@ -889,6 +889,24 @@ def _singbox_procs():
 
 def stop_stack():
     pid = read_pid()
+    # 2026-12-12：只按 tun.pid 杀会杀错对象。实测 04:10 那台机器上 tun.pid 写的是
+    # 24344（早就不在了），真正占着 19092 的是 25808 —— 于是「强制清理」跑完端口
+    # 仍被占，新隧道起来 3 秒就 bind FATAL 退出，事务回滚，用户全程没网。
+    # 端口持有者 + 本目录下所有 sing-box，都要一起收掉。
+    extra = []
+    for other in list(tun_pids() or []):
+        if other != pid and other not in extra:
+            extra.append(other)
+    for other in list(P.port_pids(19092) or []):
+        if other != pid and other not in extra and \
+                P.pid_image(other).lower().startswith("sing-box"):
+            extra.append(other)
+    for other in extra:
+        try:
+            if P.kill_pid(other, log=log):
+                log("结束未登记的隧道进程 pid=%d（端口持有者或本目录残留）" % other)
+        except Exception as error:
+            log("结束 pid=%d 失败: %r" % (other, error))
     killed = []
     if pid:
         if I.terminate_if_owned(pid, record_path=IDENTITY, expected_config=CFG):
