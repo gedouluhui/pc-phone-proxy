@@ -950,8 +950,11 @@ def main():
     restarts = []
     tick = 0
     dns_fails = 0
+    rebuild_fails = 0
     while True:
-        time.sleep(10)
+        # 重建连续失败就退避：2026-12-12 19:52 实测，19092 被一个内核态挂死的
+        # 进程占着时，每 10 秒重试一次、每次都必然失败，白刷两小时日志也没救回来。
+        time.sleep(10 if rebuild_fails < 3 else 120)
         if not os.path.isfile(tun_mode.ACTIVE):
             log("TUN_ACTIVE 已删除，退出")
             break
@@ -960,6 +963,12 @@ def main():
             log("隧道进程 %s 已消失，开始重建" % (pid or "?"))
             if restart():
                 restarts.append(time.time())
+                rebuild_fails = 0
+            else:
+                rebuild_fails += 1
+                if rebuild_fails == 3:
+                    log("隧道重建连续失败 3 次，改为每 2 分钟重试一次"
+                        "（多半是 19092 被挂死的进程占着，需要重启电脑）")
             continue
 
         # 进程活着，但 DNS 通道可能已经废了：每 60 秒验一次解析。

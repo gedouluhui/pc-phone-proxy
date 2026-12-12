@@ -1148,7 +1148,7 @@ def _reap_orphan_port(port):
                 log("      已清掉")
                 return True
             time.sleep(0.5)
-        log("      [警告] 仍然占着，继续尝试启动")
+        log("      [失败] 结束不掉，端口仍然占着")
     except Exception as error:  # noqa: BLE001 - 清理失败不该挡住启动
         log("[!] 清理残留端口异常: %r" % (error,))
     return False
@@ -1162,7 +1162,15 @@ def start_admin():
     early or never creates the adapter is rolled back; supervisor and guard are
     started only after the adapter is proven present.
     """
-    _reap_orphan_port(19092)
+    if not _reap_orphan_port(19092):
+        # 2026-12-12 19:52 实测：一个只剩 1 个线程、0 个句柄的 sing-box 仍然占着
+        # 19092（wintun 驱动把进程挂在了内核态，TerminateProcess 返回「拒绝访问」，
+        # 连提权都杀不掉）。这种情况下每次重建都必然 bind 失败，与其每 10 秒撞一次，
+        # 不如直接说清楚：只能重启电脑。
+        msg = ("控制端口 19092 被一个结束不掉的进程占着（wintun 驱动挂死时会这样），"
+               "重建必然失败。请重启电脑后再启动 TUN。")
+        log("[中止] " + msg)
+        return 1, msg
     old_tun = alive(read_pid())
     split_active = False
     try:
