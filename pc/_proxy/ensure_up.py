@@ -55,6 +55,34 @@ def clean_env():
     return env
 
 
+def tun_alive():
+    """TUN 标记还在，隧道进程真的活着吗？
+
+    重启之后 `TUN_ACTIVE` / `tun.pid` 会留在磁盘上，但进程早没了。2026-12-12 20:00
+    实测：这种情况下 ensure_up 直接返回，分流栈也不拉，用户看到的就是「重启之后
+    什么都打不开」。所以先验活，标记是残留就清掉，按分流模式接管。
+    """
+    try:
+        with io.open(A.data("tun.pid"), encoding="utf-8") as f:
+            pid = int(f.read().strip() or 0)
+    except (OSError, ValueError):
+        pid = 0
+    if pid:
+        try:
+            import proxyctl
+            if proxyctl.pid_alive(pid):
+                return True
+        except Exception:
+            pass
+    # pid 文件可能和实际进程对不上，控制口在听也算活着
+    s = socket.socket()
+    s.settimeout(0.4)
+    try:
+        return s.connect_ex(("127.0.0.1", 19092)) == 0
+    finally:
+        s.close()
+
+
 def main():
     # 用户点了"关闭代理"就别管了
     if not os.path.isfile(A.data("ENABLED")):
@@ -64,7 +92,14 @@ def main():
     # 如果这里不做判断，TUN 开着的时候会被误判成"端口全灭"，然后在隧道上面
     # 又拉一套分流栈，两套抢路由，直接断网。TUN 的自愈归 tun_supervisor.py。
     if os.path.isfile(A.data("TUN_ACTIVE")):
-        return 0
+        if tun_alive():
+            return 0
+        for name in ("TUN_ACTIVE", "tun.pid", "tun_supervisor.pid"):
+            try:
+                os.remove(A.data(name))
+            except OSError:
+                pass
+        log("TUN 标记是重启前的残留（隧道进程已不在），按分流模式接管")
     # TUN 正在启动的那 1~2 分钟最危险：TUN_ACTIVE 还没写，分流端口已经被它关掉了，
     # 这时候按「端口全灭」去拉分流栈，就会和正在建的隧道抢默认路由。
     # tun_started.txt 由提权子进程一开始就写，用它的时间戳当「启动中」判据。

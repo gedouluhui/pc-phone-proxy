@@ -90,6 +90,17 @@ creationflags、端口占用、文件权限、配置损坏 —— **根因没找
 
 `start_proxy.ensure_keepalive()` 会自注册这个任务（`schtasks /create`）。
 
+**10. 重启之后什么都打不开（两个独立原因）**
+
+- **开机自启指向了一个已经不存在的目录。** 启动文件夹里的 `proxy-autostart.bat` 写死
+  `C:\Users\lyj20\Desktop\代理便携版\启动代理.bat`，而那个目录后来改名成了 `代理便携版-v4`。
+  重启后脚本报路径不存在，**没有任何东西启动代理**。已改成直接调 V4 的
+  `pythonw.exe _proxy\start_proxy.py`（无窗口、不弹 UAC）。
+  **以后改目录名，记得同步这个 bat。**
+- **`ensure_up` 会把重启前残留的 `TUN_ACTIVE` 当成「TUN 还开着」。** 那个文件在磁盘上不会自己消失，
+  于是端口守护直接返回，分流栈也不拉。已加 `tun_alive()`：`tun.pid` 里的进程不在、19092 也不通，
+  就判定是残留，清掉标记后按分流模式接管。
+
 ### D. 顺带修的
 
 - `pool_manager._run_script` 失败时把子进程 stderr 末 6 行带进异常（以前只报 `rc=1`，现场全丢）。
