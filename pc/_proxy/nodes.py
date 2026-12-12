@@ -28,6 +28,19 @@ BIN = os.path.join(HERE, "bin", "sing-box.exe")
 CFG = A.data("singbox.json")
 API = "http://127.0.0.1:19090"
 
+# 公开源里混着大量「服务端填的是公共 anycast 地址」的假节点：vmess 8.8.8.8:53、
+# vless 1.1.1.1:443、trojan 9.9.9.9:443 …… 它们 TCP 握手最快（anycast 就近接入，
+# 常常 0~10ms），按延迟排序会全部排到最前面，把真正能用的节点挤出候选名单。
+# 2026-12-12 实测：28710 个 TCP 可达节点取前 600，全是这类垃圾，延迟测试 0/600 存活，
+# 看起来像「节点池全死」，实际是真节点压根没进测试。
+BOGUS_SERVERS = {
+    "8.8.8.8", "8.8.4.4", "1.1.1.1", "1.0.0.1", "9.9.9.9", "149.112.112.112",
+    "208.67.222.222", "208.67.220.220", "114.114.114.114", "223.5.5.5",
+    "223.6.6.6", "119.29.29.29", "180.76.76.76", "77.88.8.8", "76.76.2.0",
+    "94.140.14.14", "94.140.15.15", "185.228.168.9", "8.26.56.26",
+    "64.6.64.6", "156.154.70.1", "198.101.242.72", "84.200.69.80",
+}
+
 SS_CIPHERS = {
     "aes-128-gcm", "aes-192-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
     "xchacha20-ietf-poly1305", "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
@@ -624,7 +637,7 @@ async def delay_all(tags, timeout_ms=4000, conc=120):
             try:
                 async with sess.get(f"{API}/proxies/{tag}/delay",
                                     params={"timeout": timeout_ms,
-                                            "url": "http://www.gstatic.com/generate_204"},
+                                            "url": "https://www.gstatic.com/generate_204"},
                                     timeout=aiohttp.ClientTimeout(total=timeout_ms / 1000 + 3)) as r:
                     j = await r.json(content_type=None)
                     d = j.get("delay")

@@ -390,6 +390,17 @@ def main():
         from collections import Counter
         log("  " + str(dict(Counter(n["meta"]["proto"] for n in nodes))))
         nodes = asyncio.run(N.tcp_prefilter(nodes))
+        # 2026-12-12：按 TCP 延迟排序会被「假节点」霸榜。公开源里混着大量
+        # `vmess 8.8.8.8:53` / `1.1.1.1:443` 这种条目 —— 那是 Google/Cloudflare 的
+        # anycast 地址，TCP 握手当然最快（0~10ms），但它们根本不是代理。
+        # 实测：28710 个 TCP 可达节点里取前 600，全是这类垃圾，延迟测试 0/600 存活，
+        # 看着像「节点池全死」，实际是真节点压根没进候选。
+        bogus = N.BOGUS_SERVERS
+        before = len(nodes)
+        nodes = [n for n in nodes
+                 if str((n.get("outbound") or {}).get("server", "")).strip() not in bogus]
+        if before != len(nodes):
+            log(f"dropped {before - len(nodes)} bogus endpoints (8.8.8.8 / 1.1.1.1 ...)")
         nodes.sort(key=lambda n: n.get("tcp_ms") or 9999)
         if len(nodes) > args.cap:
             log(f"capping {len(nodes)} -> {args.cap} by tcp latency")
@@ -405,7 +416,7 @@ def main():
             N.API = "http://127.0.0.1:9089"
             tags = [n["outbound"]["tag"] for n in nodes]
             log(f"delay-testing {len(tags)} nodes")
-            delays = N.delay_batched(tags, 4000, 120)
+            delays = N.delay_batched(tags, 8000, 120)
             alive = []
             for n in nodes:
                 d = delays.get(n["outbound"]["tag"])

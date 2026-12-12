@@ -102,7 +102,6 @@ creationflags、端口占用、文件权限、配置损坏 —— **根因没找
   就判定是残留，清掉标记后按分流模式接管。
 
 ### D. 顺带修的
-
 - `pool_manager._run_script` 失败时把子进程 stderr 末 6 行带进异常（以前只报 `rc=1`，现场全丢）。
 - `harvest.py` 加 `HARVEST_BUDGET`：78 个源 / 8 并发，首轮最坏 292 s + 重试轮 585 s，必然撞穿
   调用方的 600 s；现在剩余不足 60 s 就跳过重试轮。
@@ -115,11 +114,29 @@ creationflags、端口占用、文件权限、配置损坏 —— **根因没找
 **`curl --noproxy '*' -x http://127.0.0.1:PORT` 会绕过代理。** `--noproxy` 优先于 `-x`，
 等于直连。第一轮据此误判「所有节点全死」，实际节点是好的。测代理只能写 `-x`，不要加 `--noproxy '*'`。
 
+**`source_fetch.fetch(..., proxy=...)` 在 DNS 被污染时会全线失败。** 它会先在本地解析目标域名、
+再把那个 IP 钉进 CONNECT —— 污染环境下钉到的是假地址，代理也救不回来。2026-12-12 20:55 实测：
+78 个源全部 `source request failed`，而同一个 URL 用 `curl -x http://127.0.0.1:2103` 是 200（244 KB）。
+绕过办法见 `pc/_proxy/fetch_via_curl.py`：让 curl 走代理（域名交给代理端解析），拿回原文自己解析。
+
+**按 TCP 延迟排序会被「假节点」霸榜。** 公开源里混着 `vmess 8.8.8.8:53`、`vless 1.1.1.1:443` 这类条目 ——
+那是 Google/Cloudflare 的 anycast 地址，握手最快（0~10ms），但根本不是代理。`nodes.BOGUS_SERVERS`
+已经把常见公共解析器列进黑名单，`deep_test` 在截断前会先剔掉它们。
+
+**延迟探测用 HTTP 还是 HTTPS 差别很大。** 原来探 `http://www.gstatic.com/generate_204`（80 端口），
+很多节点只放 443。实测同一批 8000 个节点：HTTP 版 3/500 存活，HTTPS 版 5/300 —— 已改成 HTTPS。
+
 **跑 `tests_ci` 会打死正在用的实例。** `test_bestroute_transaction.py` / `test_recovery_matrix.py` /
 `test_tun_start_transaction.py` 会调 `stop_pinned()` / `wait_port_free()` / `stop_stack()`，这些是
 **按端口**杀进程的，不看你把 `PHONEPROXY_DATA_DIR` 指到哪。本机实测：跑完整套测试后，
 正在用的分流栈被杀、`ENABLED` 没了、看门狗也没了，节点池还被压缩成一颗节点。
 **跑测试前先关掉正在用的代理**，或者至少确认 `2090/2101/2103/19090/19092` 上没有活的东西。
+
+**免费池的天花板（2026-12-12 21:10 实测，写下来省得下次重新怀疑）**：
+38 个订阅源共 8,174 个唯一节点 → TCP 可达 2,965 → 通过 8 秒 gstatic 探测 3~5 个 →
+能真正传数据的 0~1 个，而且那颗 10 分钟内就死了。
+**这不是代码问题。** 想稳定跑 Gemini + AI Studio，需要自建节点或付费订阅
+（直接把订阅链接加进 `harvest.SOURCES` 即可）。
 
 ---
 
