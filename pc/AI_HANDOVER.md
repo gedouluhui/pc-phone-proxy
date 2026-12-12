@@ -640,3 +640,37 @@ aws.amazon.com/quick/download/）：
 2. `google_gate` 的 ok 只代表「出口到 Google 通」（它探 notebooklm 跳转 + AI Studio），
    **不代表 Gemini 网页可用** —— 1060 是登录后才由前端弹的，匿名探测拿不到。
 3. 用「AI Studio 返回 200」当「Google 出口健康」的判据是可靠的；用它当「Gemini 可用」的判据则不是。
+
+### 追加（2026-12-13）：1060 的第三种成因 —— 浏览器会话，不是账号也不是 IP
+
+现象：普通窗口打开 AI Studio 直接落 `/docs/available-regions`（"your region may not be supported"），
+同一时刻**无痕窗口能正常登录使用，速度也正常**。
+
+排错顺序（按证据走，别跳）：
+
+1. **IP 层**：同一出口做匿名请求，落点是 `accounts.google.com/v3/signin`（登录页），不是地区页
+   → 出口 IP 没被 Google 判地区。此时换节点、重扫、开维护窗口都是白费。
+2. **账号层**：如果匿名也落地区页，才是账号/IP 组合被拒，需要改 Google 账号国家。
+3. **浏览器会话层**（本次）：无痕能通、普通窗口不能通 → 是那个 profile 里的 Google cookie /
+   会话被记成了不支持地区。修法：只清 google.com 的站点数据，或用无痕。
+
+给用户的判定口令（10 秒）：无痕窗口打开 `aistudio.google.com/app`——
+出现登录页/应用页 = 会话层；出现 available-regions = IP 层。
+
+**PC 探针因此改过**：`surfaces_ok()` 现在跟随跳转，落点含 `available-regions/unsupported/sorry`
+即判不可用；302 到登录页只算"不确定"，不能算健康（2026-12-13 之前就是因为把 302 当健康，
+我连续两次告诉用户"两站都通"）。
+
+### 手机端对照（2026-12-13 核查）
+
+- 全仓 `grep WebView|CookieManager` 无命中：手机端不加载网页、不持有 cookie，
+  因此**不存在**这个会话层问题；它只做 VpnService 转发。
+- 手机会话层若要复现，只可能发生在手机浏览器里，与 App 无关；同样的无痕/清 cookie 结论适用。
+- 手机端的 AI 探针本来就更严格：`GOOGLE_AI_PROBES` 用 `gemini.google.com/app` 和
+  `aistudio.google.com/welcome`，且 libv2ray 的 `measureOutboundDelay` **只认 200/204**，
+  裸域名 302 会被判失败（ConfigBuilder 注释里已写明）——比 PC 当年"302 算通"的判据正确。
+
+模拟器验证（Medium_Phone_API_36，2026-12-13 06:00）：
+`adb install -r` 成功 → `am start` 后 802ms 显示 → 进程 3782 存活 → logcat 无 AndroidRuntime/FATAL
+→ 截图确认界面正常（标题「手机代理」、节点「自动·智能选线」、测速 / AI 闸门 / 导入节点 / 启动代理）。
+未验证项：真实节点下的转发与测速（模拟器无可用节点，相关逻辑由 JVM 证明覆盖 13+20+46 条）。
