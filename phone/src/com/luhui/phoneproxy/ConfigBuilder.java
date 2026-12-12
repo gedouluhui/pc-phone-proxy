@@ -770,7 +770,7 @@ public final class ConfigBuilder {
     }
 
     public static List<String> fetchSubscription(String url, Cancellation cancellation) throws Exception {
-        byte[] raw = ValidatedHttp.fetch(url, ValidatedHttp.MAX_BYTES, 28000, cancellation);
+        byte[] raw = ValidatedHttp.fetch(url, ValidatedHttp.MAX_SUBSCRIPTION_BYTES, 28000, cancellation);
         String body = new String(raw, StandardCharsets.UTF_8).trim();
         if (!body.contains("://")) {
             String decoded = tryB64(body);

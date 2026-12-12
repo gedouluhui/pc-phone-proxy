@@ -27,6 +27,15 @@ import javax.net.ssl.SSLSocketFactory;
  */
 public final class ValidatedHttp {
     public static final int MAX_BYTES = 2 * 1024 * 1024;
+    /**
+     * 订阅源专用的体积上限（4 MiB）。
+     *
+     * 2026-12-12 模拟器实测：ALIILAPRO 那个源在 raw.githubusercontent 上只有 752 KB，
+     * 但 jsDelivr 镜像返回的是 **2,095,731 字节** —— 离 2 MiB（2,097,152）只差 1.4 KB，
+     * 于是 `body exceeds byte limit`，整条源被判失败。镜像比原站大是常态（它可能
+     * 解析到别的提交或未经压缩），把订阅源的上限放宽到 4 MiB，仍然远小于手机内存风险线。
+     */
+    public static final int MAX_SUBSCRIPTION_BYTES = 4 * 1024 * 1024;
     public static final int MAX_REDIRECTS = SubscriptionGuard.MAX_REDIRECTS;
     private static final int MAX_HEADER_BYTES = 64 * 1024;
     private static final int CONNECT_TIMEOUT_MS = 8000;
@@ -75,7 +84,7 @@ public final class ValidatedHttp {
 
     private static byte[] fetchInternal(String url, int maxBytes, int timeoutMs, Resolver resolver,
                                         boolean allowPrivateTest, Cancellation cancellation) throws Exception {
-        if (maxBytes <= 0 || maxBytes > MAX_BYTES) {
+        if (maxBytes <= 0 || maxBytes > MAX_SUBSCRIPTION_BYTES) {
             throw new FetchException("invalid byte limit");
         }
         if (timeoutMs <= 0) {
