@@ -1106,10 +1106,13 @@ def preflight():
                     break
                 time.sleep(0.5)
         if owner:
-            msg = ("端口 19092 被 pid=%d 占着且无法结束（提权进程，本进程没有权限）。"
-                   "重启电脑后再启动代理；重启前所有启动尝试都会在这里中止。" % owner)
-            log("[中止] " + msg)
-            return 4, msg
+            # 2026-12-12 实测：残留的高完整性 sing-box（pid=34936）占着 19092，
+            # preflight 跑在**非提权**的父进程里，怎么都杀不掉，于是直接中止并让
+            # 用户重启电脑 —— 而真正该做的是「让提权的子进程去杀」。
+            # 这里改成只提示，把清理交给 start_admin()（它已经是提权的）。
+            msg = ("端口 19092 被残留 pid=%d 占着，非提权进程杀不掉；"
+                   "交给提权阶段清理" % owner)
+            log("[提示] " + msg)
     except Exception as error:
         log("[!] 端口预检异常（继续）: %r" % (error,))
     # 2026-12-12：先问一句「还有活着的出口吗」。池子全死的时候，新隧道起来连不上
@@ -1128,6 +1131,29 @@ def preflight():
     return 0, ""
 
 
+def _reap_orphan_port(port):
+    """提权阶段清理占着控制端口的残留进程。
+
+    2026-12-12 实测：测试起的高完整性 sing-box 占着 19092，非提权的 preflight
+    杀不掉，旧逻辑直接让用户「重启电脑」。这里已经是提权的，再试一次就能收掉。
+    """
+    try:
+        owner = (P.port_pids(port) or [None])[0]
+        if not owner or owner == read_pid():
+            return True
+        log("[0/6] 端口 %d 被残留 pid=%s 占着，先清掉 …" % (port, owner))
+        P.kill_pid(owner, log=log)
+        for _ in range(20):
+            if not P.port_pids(port):
+                log("      已清掉")
+                return True
+            time.sleep(0.5)
+        log("      [警告] 仍然占着，继续尝试启动")
+    except Exception as error:  # noqa: BLE001 - 清理失败不该挡住启动
+        log("[!] 清理残留端口异常: %r" % (error,))
+    return False
+
+
 def start_admin():
     """Start TUN through a staged, verified transaction.
 
@@ -1136,6 +1162,7 @@ def start_admin():
     early or never creates the adapter is rolled back; supervisor and guard are
     started only after the adapter is proven present.
     """
+    _reap_orphan_port(19092)
     old_tun = alive(read_pid())
     split_active = False
     try:
