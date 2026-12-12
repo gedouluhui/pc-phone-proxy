@@ -66,7 +66,17 @@ REGION_MARKERS = (b"isn't currently supported in your country",
                   b"is not currently supported in your country",
                   b"not available in your country", b"unavailable in your country",
                   b"not available in your region", b"unavailable in your region",
-                  b"available-regions", b"location=unsupported", b"unsupported_country")
+                  b"isn't available in your country", b"is not available in your country",
+                  b"available-regions", b"location=unsupported", b"unsupported_country",
+                  # 2026-12-13：中文按「国家/地区」收全。原来只收「不支持你所在的…」，
+                  # 漏了 Google 实际的「在你所在的国家/地区不可用」语序。
+                  "在你所在的国家/地区".encode("utf-8"),
+                  "你所在的国家/地区".encode("utf-8"),
+                  "所在国家/地区".encode("utf-8"),
+                  "国家/地区不可用".encode("utf-8"),
+                  "目前不支持你所在的国家/地区".encode("utf-8"),
+                  "无法在你所在的国家/地区使用".encode("utf-8"),
+                  "在你所在的地区不可用".encode("utf-8"))
 # 结论口径版本：判据变过就必须让旧结论失效，否则 6 小时内还在用「只看 GL」的错判。
 VERDICT_METHOD = 2
 

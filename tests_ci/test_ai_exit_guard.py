@@ -36,6 +36,18 @@ class ClassifySurfaceTests(unittest.TestCase):
         body = "<html>Gemini 目前不支持你所在的国家/地区</html>".encode("utf-8")
         self.assertEqual(classify_surface(200, GEMINI, body), "bad")
 
+    def test_chinese_region_block_alternate_wording_is_bad(self):
+        # 2026-12-13 回归：Google 中文界面的实际语序是「在」你所在的国家/地区「不可用」，
+        # 不是「不支持你所在的…」。原来六条中文匹配词一条都对不上，封锁页被判 ok，
+        # 守护就把出口钉在封锁节点上 —— 用户浏览器里看到的就是「地区不支持」。
+        for text in ("Gemini 目前在你所在的国家/地区不可用",
+                     "Gemini 在你所在的国家/地区不可用",
+                     "Gemini 在你所在的国家/地区无法使用",
+                     "Gemini 无法在你所在的国家/地区使用"):
+            with self.subTest(text=text):
+                body = ("<html>" + text + "</html>").encode("utf-8")
+                self.assertEqual(classify_surface(200, GEMINI, body), "bad")
+
     def test_english_region_block_is_bad(self):
         body = b"Gemini isn't currently supported in your country"
         self.assertEqual(classify_surface(200, GEMINI, body), "bad")

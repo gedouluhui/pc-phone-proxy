@@ -73,7 +73,22 @@ BODY_REGION = (
     b"unsupported_country",
     b"unsupported region",
     b"region is not supported",
+    b"isn't available in your country",
+    b"is not available in your country",
+    b"not supported in your country",
+    # 2026-12-13：下面这批是补的。原来的中文只收了「目前不支持你所在的国家/地区」，
+    # 但 Google 中文界面的实际措辞是「**在**你所在的国家/地区**不可用**」——语序不同，
+    # 六条匹配词一条都对不上，于是封锁页被判成 ok，守护把出口钉在封锁节点上，
+    # 用户浏览器里就是「地区不支持」。凡是含「国家/地区」的地区语都收进来。
     "目前不支持你所在的国家/地区".encode("utf-8"),
+    "在你所在的国家/地区不可用".encode("utf-8"),
+    "你所在的国家/地区不可用".encode("utf-8"),
+    "在你所在的国家/地区无法使用".encode("utf-8"),
+    "在你所在的国家/地区".encode("utf-8"),
+    "你所在的国家/地区".encode("utf-8"),
+    "所在国家/地区".encode("utf-8"),
+    "国家/地区不可用".encode("utf-8"),
+    "国家/地区无法使用".encode("utf-8"),
     "目前不支持你所在的".encode("utf-8"),
     "无法在你所在的国家/地区使用".encode("utf-8"),
     "无法在你所在的".encode("utf-8"),
