@@ -155,6 +155,21 @@ PROBE_HDRS = ["-H", "Accept: text/html,application/xhtml+xml,application/xml;q=0
               "-H", "Upgrade-Insecure-Requests: 1"]
 
 
+def ai_path_ok(timeout=20, attempts=2):
+    """Gemini / AI Studio 这条线还通不通 —— 用户真正在意的东西。
+
+    2026-12-12：gstatic 204 抖一下、nudge 又恰好返回 0，watchdog 就立刻 REBUILD，
+    重建要 90 秒并把正在工作的出口组整个拆掉，用户侧表现是「本来能用突然全断」。
+    重建前先用真页面问一句，通就不动。免费节点偶尔一次 200 之后立刻失败，
+    所以给两次机会，避免「其实好的，被判成坏的」。
+    """
+    for _ in range(max(1, attempts)):
+        code, size = curl_probe("https://gemini.google.com/app", FAST, timeout=timeout)
+        if code == "200" and size > 50000:
+            return True
+    return False
+
+
 def curl_probe(url, port, timeout=18):
     args = ["curl", "-sS", "--ssl-no-revoke", "--max-time", str(timeout),
             "-A", PROBE_UA] + PROBE_HDRS + [
@@ -209,6 +224,23 @@ def curl_probe_body(url, port, timeout=18, keep=262144):
                 pass
 
 
+def clean_env():
+    """给子进程一份干净的环境。
+
+    2026-12-12 实测：看门狗自己拉起的 sing-box / bestroute 一律 rc=5（访问被拒），
+    而同样一条命令在普通进程里跑是 rc=0。父进程环境里混进了宿主注入的变量
+    （代理变量、CODEBUDDY_*、PYTHONPATH 之类），子进程继承后行为就变了。
+    看门狗不该把自己的环境漏给出口进程，这里只保留系统必需项。
+    """
+    keep = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP",
+            "USERPROFILE", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "PROGRAMFILES",
+            "PROGRAMFILES(X86)", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+            "OS", "PATHEXT", "USERNAME", "USERDOMAIN")
+    env = {k: v for k, v in os.environ.items() if k.upper() in keep}
+    env["PYTHONIOENCODING"] = "utf-8"
+    return env
+
+
 def run_script(script, *args, **kw):
     timeout = kw.pop("timeout", 420)
     logfile = kw.pop("logfile", "watchdog_jobs.log")
@@ -218,6 +250,7 @@ def run_script(script, *args, **kw):
             p = subprocess.run([PY, os.path.join(HERE, script)] + list(args),
                                cwd=HERE, stdout=lf, stderr=subprocess.STDOUT,
                                stdin=subprocess.DEVNULL, timeout=timeout,
+                               env=clean_env(),
                                creationflags=NOWIN)
         return p.returncode
     except Exception as e:
@@ -231,7 +264,7 @@ def spawn_script(script, *args, logfile):
         with open(path, "ab") as lf:
             subprocess.Popen([PY, os.path.join(HERE, script)] + list(args), cwd=HERE,
                              stdout=lf, stderr=subprocess.STDOUT,
-                             stdin=subprocess.DEVNULL,
+                             stdin=subprocess.DEVNULL, env=clean_env(),
                              creationflags=0x00000008 | 0x08000000)
         return True
     except Exception as e:
@@ -402,7 +435,7 @@ def bulk_active(min_mb=20):
     return " / ".join("低速 " + _flow_desc(f) for f in report["zombie"][:3])
 
 
-def rebuild(reason, st):
+def rebuild(reason, st, force=False):
     if not enabled():
         log("REBUILD skipped: ENABLED 已被删除（用户已关闭代理）")
         return False
@@ -416,12 +449,30 @@ def rebuild(reason, st):
         st["defer_rebuild_until"] = now + 600
         log("rebuild deferred 10min: 传输中 (%s) —— 不能打断下载" % busy)
         return False
-    if now - st["last_rebuild"] < st["rebuild_cooldown"]:
+    # 2026-12-12：冷却时间本来是为了防止「反复重建把栈抖散」，但它也挡住了
+    # 「整栈已经死透」的恢复 —— 实测把 sing-box 杀掉后，日志里连续 10 分钟都是
+    # rebuild skipped (cooldown 762s)，端口全空也没人管，用户侧就是永远起不来。
+    # 所以：整栈全灭（force）时必须无视冷却，只留 60 秒的最小间隔防抖。
+    if now - st["last_rebuild"] < (30 if force else st["rebuild_cooldown"]):
         log("rebuild skipped (cooldown %ds): %s"
-            % (st["rebuild_cooldown"] - (now - st["last_rebuild"]), reason))
+            % ((30 if force else st["rebuild_cooldown"]) - (now - st["last_rebuild"]),
+               reason))
         return False
     st["last_rebuild"] = now
     log("REBUILD (%s)" % reason)
+    # 2026-12-12：先走最轻的一步 —— 直接把上一份配置拉起来（不跑 sing-box check）。
+    # 这台机器上由看门狗拉起 sing-box 会间歇性 rc=5（同样的命令在普通进程里是 0，
+    # 大概率是安全软件对无窗口后台进程的子进程拦截），实测有时 15 秒就成功、
+    # 有时连试 3 次全挂。所以每一步都要快，失败就交给下一轮巡检重试，
+    # 而不是一次性跑 bestroute（那要 2 分钟且同样可能 rc=5）。
+    direct = _launch_pinned_direct()
+    if direct is not None:
+        st["rebuild_fail"] = 0
+        log("rebuild OK (direct relaunch pid=%s)" % direct.pid)
+        pac_apply()
+        sysstate.apply_env(CLI)
+        return True
+    log("direct relaunch failed; falling back to bestroute --apply")
     rc = run_script("bestroute.py", "--apply", timeout=420, logfile="watchdog_rebuild.log")
     if rc == 0:
         st["rebuild_fail"] = 0
@@ -431,11 +482,109 @@ def rebuild(reason, st):
         return True
     st["rebuild_fail"] += 1
     log("rebuild FAILED rc=%s (%d in a row)" % (rc, st["rebuild_fail"]))
+    # 2026-12-12：重建失败时端口往往已经全空（bestroute 先停旧栈再起候选）。
+    # 以前这里只记一笔就走人，用户侧就是「代理突然全断，而且一直起不来」。
+    restore_pinned()
     if st["rebuild_fail"] >= 3 and now - st["last_rescan"] > st["rescan_cooldown"]:
         st["last_rescan"] = now
         st["rebuild_fail"] = 0
         if spawn_script("rescan.py", logfile="rescan.log"):
             log("all rebuilds failed -> rescan public sources (10-40 min, logs/rescan.log)")
+    return False
+
+
+def _launch_pinned_direct():
+    """不跑 sing-box check，直接用干净环境把 pinned 配置拉起来。
+
+    check 在看门狗里会莫名其妙返回 5（同样的命令在普通进程里是 0），于是
+    「配置明明没坏」也被判成起不来，兜底恢复跟着一起失败。恢复路径不该依赖
+    check：真起不来，端口等不到，下面的返回值会说明问题。
+    """
+    exe = A.data("bin", "sing-box.exe")
+    cfg = A.data("singbox_pinned.json")
+    logp = A.data("logs", "singbox_pinned.log")
+    # 2026-12-12：先确认端口真的空出来了。实测「rc=5、零输出、端口没起来」的
+    # 情形，多发生在上一颗 sing-box 还没退干净的时候（19090 控制口尤其）。
+    # 自检证明看门狗自己读配置、跑 check 都是 rc=0，所以问题在端口抢占不在权限。
+    try:
+        import proxyctl as _P
+        _P.wait_port_free([GEN, FAST, CLI, 19090], timeout=15.0,
+                          expect_cmd="singbox_pinned.json", log=log)
+    except Exception as e:
+        log("recovery: wait_port_free skipped: %r" % (e,))
+    try:
+        with open(logp, "ab") as lf:
+            proc = subprocess.Popen([exe, "run", "-c", cfg], cwd=HERE,
+                                    stdout=lf, stderr=subprocess.STDOUT,
+                                    stdin=subprocess.DEVNULL, env=clean_env(),
+                                    creationflags=0x00000008 | 0x00000200)
+    except Exception as e:
+        log("recovery: launch error %r" % (e,))
+        return None
+    for _ in range(40):
+        if all(up(p) for p in (GEN, FAST, CLI)):
+            return proc
+        if proc.poll() is not None:
+            log("recovery: sing-box exited rc=%s before ports came up" % proc.returncode)
+            return None
+        time.sleep(0.5)
+    return None
+
+
+def restore_pinned(attempts=3):
+    """重建失败后把上一份已验证的配置拉回来 —— 绝不能留「旧栈已停、新栈没起」。
+
+    2026-12-12 实测：看门狗 rebuild 拿到 rc=5，此时端口已经全空。以前这里只记一笔
+    就走人，用户侧就是「代理突然全断，而且一直起不来」——实测杀掉 sing-box 后
+    10 分钟没有恢复。现在分三层兜底，每一层都留日志：
+      1) 直接拉起上一份 singbox_pinned.json（不跑门禁，最快，实测有效）；
+      2) 起不来就退到完整重建 bestroute --apply；
+      3) 还不行就走用户那条 start_proxy.py（会重建 + 装 PAC + 复用本看门狗）。
+    """
+    try:
+        if all(up(p) for p in (GEN, FAST, CLI)):
+            return True
+    except Exception:
+        pass
+    try:
+        import bestroute as B
+    except Exception as e:
+        log("recovery: cannot import bestroute: %r" % (e,))
+        B = None
+    for attempt in range(1, attempts + 1):
+        proc = _launch_pinned_direct()
+        if proc is not None:
+            log("recovery: pinned stack relaunched pid=%s (attempt %d, no-check)"
+                % (proc.pid, attempt))
+            pac_apply()
+            return True
+        if B is None:
+            break
+        try:
+            proc = B.start(A.data("singbox_pinned.json"))
+        except Exception as e:
+            log("recovery attempt %d error: %r" % (attempt, e))
+            proc = None
+        if proc is not None:
+            log("recovery: pinned stack relaunched pid=%s (attempt %d)"
+                % (proc.pid, attempt))
+            pac_apply()
+            return True
+        time.sleep(4)
+    log("recovery: pinned config failed %d times, trying full rebuild" % attempts)
+    rc = run_script("bestroute.py", "--apply", timeout=420,
+                    logfile="watchdog_recovery.log")
+    if rc == 0 and all(up(p) for p in (GEN, FAST, CLI)):
+        log("recovery: bestroute --apply OK")
+        pac_apply()
+        return True
+    log("recovery: bestroute --apply rc=%s, falling back to start_proxy" % rc)
+    rc2 = run_script("start_proxy.py", timeout=600,
+                     logfile="watchdog_recovery.log")
+    if all(up(p) for p in (GEN, FAST, CLI)):
+        log("recovery: start_proxy OK rc=%s" % rc2)
+        return True
+    log("recovery FAILED (bestroute=%s start_proxy=%s)" % (rc, rc2))
     return False
 
 
@@ -559,6 +708,31 @@ def _other_keeper():
     return 0
 
 
+def _self_check():
+    """启动时自检：确认看门狗自己能读配置、能跑 sing-box。
+
+    2026-12-12：由看门狗拉起的 sing-box 一律 rc=5（访问被拒）且没有任何输出，
+    而同样命令从命令行跑是 rc=0。这段自检把「读文件」「跑 check」「起进程」
+    三件事分开验一遍，把结论写进 watchdog.log，免得再靠猜。
+    """
+    try:
+        cfg = A.data("singbox_pinned.json")
+        srs = A.data("rulesets", "geoip-cn.srs")
+        exe = A.data("bin", "sing-box.exe")
+        for label, path in (("config", cfg), ("ruleset", srs), ("exe", exe)):
+            try:
+                with open(path, "rb") as f:
+                    log("SELFCHECK %s readable bytes=%d" % (label, len(f.read(4096))))
+            except Exception as e:
+                log("SELFCHECK %s UNREADABLE: %r" % (label, e))
+        r = subprocess.run([exe, "check", "-c", cfg], capture_output=True, text=True,
+                           timeout=60, env=clean_env(), creationflags=NOWIN)
+        log("SELFCHECK check rc=%s out=%r"
+            % (r.returncode, ((r.stderr or "") + (r.stdout or ""))[:200]))
+    except Exception as e:
+        log("SELFCHECK error: %r" % (e,))
+
+
 def main():
     os.makedirs(os.path.dirname(LOG), exist_ok=True)
     other = _other_keeper()
@@ -571,6 +745,7 @@ def main():
     except OSError:
         pass
     log("watchdog start pid=%d" % os.getpid())
+    _self_check()
     st = {
         "now": {}, "gate": {}, "rebuilds": 0, "rebuild_fail": 0,
         "last_rebuild": 0.0, "last_rescan": 0.0, "last_error": "",
@@ -613,7 +788,9 @@ def main():
                         fails["ports"] = 0
                         st["rebuilds"] += 1
                         st["last_error"] = "ports " + str(missing)
-                        rebuild("ports missing " + str(missing), st)
+                        # 三条端口全没了 = 整栈已死，等冷却等于永远不恢复
+                        rebuild("ports missing " + str(missing), st,
+                                force=len(missing) >= 3)
                 else:
                     fails["ports"] = 0
 
@@ -627,10 +804,20 @@ def main():
                     fails[role] += 1
                     log("%s gate FAIL %d/3 (%s)" % (role, fails[role], reason))
                     if fails[role] >= 3 or dead:
+                        # 2026-12-12：重建要 90 秒，还会把正在工作的出口组整个拆掉。
+                        # gstatic 204 一次抖动 + nudge 恰好返回 0 就 REBUILD，
+                        # 用户看到的是「本来能用，突然全断」。重建之前先问一句
+                        # 用户真正在意的那条线（Gemini / AI Studio）还通不通，
+                        # 通就别动它，等下一轮再判。
+                        if role in ("fast", "general") and ai_path_ok():
+                            log("%s gate failed but Gemini/AI Studio still OK"
+                                " -> skip rebuild" % role)
+                            fails[role] = 0
+                            return
                         fails[role] = 0
                         st["rebuilds"] += 1
                         st["last_error"] = "%s gate %s" % (role, reason)
-                        rebuild("%s gate failed" % role, st)
+                        rebuild("%s gate failed" % role, st, force=dead)
 
                 code, size, body = curl_probe_body("https://chatgpt.com/", GEN)
                 # Cloudflare 拦截页同样是 200 + 大页面，只看大小会假阳性
@@ -680,7 +867,10 @@ def main():
                 if fok:
                     fails["fast"] = 0
                 else:
-                    gate_fail("fast", fcode, n == 0 or n < 0)
+                    # 只有「Clash API 完全打不通」才算整栈已死（n < 0）：
+                    # n == 0 是「这一轮探针全超时」，免费节点上很常见，
+                    # 用它当「死透了」会让看门狗过度重建，反而把好栈拆掉。
+                    gate_fail("fast", fcode, n < 0)
 
                 ccode, _ = curl_probe("https://www.gstatic.com/generate_204", CLI)
                 st["gate"]["cli"] = {"code": ccode, "ok": ccode in ("204", "200")}

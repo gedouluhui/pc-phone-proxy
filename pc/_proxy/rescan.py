@@ -25,6 +25,26 @@ def up(port):
         s.close()
 
 
+BOOTSTRAP_PROBE = "https://raw.githubusercontent.com/TheSpeedX/PROXY-List/master/http.txt"
+
+
+def proxy_reaches_sources(port, timeout=8.0):
+    """2103 在监听 ≠ 出口还能上网。
+
+    池子全死时 2103 照样 listen，于是 rescan 把 78 个源全塞进这个死代理，harvest
+    一条都拿不到，最后只报「节点池维护失败」（2026-12-12 现场）。这里用一条真正
+    要抓的源站验证一次；不通就退回直连，「端口开着但出口已死」不能再假装健康。
+    """
+    opener = urllib.request.build_opener(
+        urllib.request.ProxyHandler({"http": "http://127.0.0.1:%d" % port,
+                                     "https": "http://127.0.0.1:%d" % port}))
+    try:
+        with opener.open(BOOTSTRAP_PROBE, timeout=timeout) as resp:
+            return resp.status == 200 and len(resp.read(256)) > 0
+    except Exception:
+        return False
+
+
 def run(script, *args, env=None):
     cmd = [sys.executable, os.path.join(HERE, script)] + list(args)
     print("\n$ " + " ".join(cmd[1:]), flush=True)
@@ -116,9 +136,12 @@ def main():
             print("        想要完整扫描请先【关闭代理.bat】恢复直连；或改用分流模式（启动代理 → 1）。",
                   flush=True)
             os.environ["HARVEST_FAST"] = "1"
-    if up(2103):
+    if up(2103) and proxy_reaches_sources(2103):
         os.environ["BOOT_PROXY"] = "http://127.0.0.1:2103"
         print("bootstrap proxy: http://127.0.0.1:2103", flush=True)
+    elif up(2103):
+        os.environ.pop("BOOT_PROXY", None)
+        print("bootstrap: direct (2103 在监听，但出口拿不到源站，本轮改用直连)", flush=True)
     else:
         os.environ.pop("BOOT_PROXY", None)
         print("bootstrap: direct (2103 not running)", flush=True)

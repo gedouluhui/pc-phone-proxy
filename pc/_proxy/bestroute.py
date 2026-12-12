@@ -528,6 +528,13 @@ def main():
     if not gen:
         log("no ChatGPT-capable node above thresholds; lowering to 80/20")
         gen = pick(pool, True, 80, 20, args.top)
+    if not gen:
+        # 2026-12-12：ChatGPT 全军覆没时（机房 IP 被 OpenAI 封得很死），以前直接
+        # 「not enough winners; nothing applied」，于是能用的 Gemini / AI Studio
+        # 也一起起不来。退一步用「能连 GitHub 的节点」立栈：门禁只要 Google 通就放行，
+        # ChatGPT 由它自己的 site 分组单独失败，不拖累整份配置。
+        log("no ChatGPT-capable node at all; falling back to GitHub-capable nodes")
+        gen = pick(pool, False, max(args.min_dl, 600), args.min_ul, args.top)
     fast = pick(pool, False, max(args.min_dl, 600), args.min_ul, args.top)
     if len(fast) < 3:
         # A one-member group is the most fragile part of the stack: when that
@@ -560,6 +567,10 @@ def main():
     applied = apply_config(cfg)
     if not applied:
         log("candidate pinned stack failed verification; previous configuration was restored")
+        # 2026-12-12：门禁全 fail 时最容易被误判成「配置写坏了」。实际上池子里的节点
+        # 全死（本机到这些 IP 根本连不上）也是这个现象，给一句人话提示。
+        log("  → 若上面每个站点都是 fail，多半是候选出口全部不可达（网络到节点不通），"
+            "不是配置语法问题：先确认国内网站能正常打开，再重扫节点。")
         return 1
     proc, gates = applied
     log(f"pinned sing-box pid={proc.pid}")

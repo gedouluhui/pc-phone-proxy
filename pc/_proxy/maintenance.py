@@ -11,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 from pathlib import Path
 
 from browser_canary import find_browser, run_canary
@@ -22,6 +23,7 @@ from shadow_probe import _free_port, _USER_AGENT, probe_node, wait_port, write_t
 from site_health import SITE_SPECS, ProbeResult, classify, load_config, site_spec
 
 import ai_exit_guard
+import control_api
 
 
 @dataclasses.dataclass(frozen=True)
@@ -483,8 +485,58 @@ class MaintenanceRunner:
                                  {"generation": generation, "candidates": len(merged),
                                   "probed": len(updated)})
 
+    def _ensure_live_stack(self):
+        """兜底：端口掉了就把上一份已验证的配置重新拉起来。
+
+        2026-12-12 实测：自动维护判定「不健康」后调 bestroute --apply，而 bestroute
+        是「先停旧栈、再起候选」；候选没过门禁、回滚又没起来时，一份本来能用的配置
+        就被自己拆掉了 —— 用户侧是「突然全断，而且再也起不来」。
+        任何一次重建之后都必须过这一关。
+        """
+        try:
+            import proxyctl as _P
+            if all(_P.listen_ok(p) for p in (2101, 2103, 2090)):
+                return True
+        except Exception:
+            pass
+        try:
+            import bestroute as _B
+            proc = _B.start(str(self.root / "singbox_pinned.json"))
+            if proc is not None:
+                self._guard_log("兜底恢复：已重新拉起上一份配置 pid=%s" % proc.pid)
+                return True
+            self._guard_log("兜底恢复失败：singbox_pinned.json 起不来（配置本身有问题）")
+        except Exception as error:
+            self._guard_log("兜底恢复异常：%r" % (error,))
+        return False
+
+    def _tun_looks_healthy(self):
+        """隧道还通不通 —— 通了就别重建。
+
+        2026-12-12 实测：TUN 分支以前**无条件**写 REBUILD_REQUEST，于是每轮池子刷新
+        都把正在工作的隧道拆掉重来。12:17 那次重建停在「已提交、网卡没起来」，
+        结果 TUN 直接没了、外网全断。
+
+        判据必须走 Clash 接口（在 sing-box 内部发起、由节点远端解析域名），
+        不能在本机 curl：国内 DNS 被污染，`gstatic.com/generate_204` 直连也能
+        返回 204（实测 0.2 秒），拿它当判据等于永远"健康"，反过来也会永远误判。
+        """
+        base = _api_base(self.root)
+        query = urllib.parse.urlencode(
+            {"url": "https://gemini.google.com/app", "timeout": "12000"})
+        try:
+            data = control_api.json_request(
+                "GET", "%s/proxies/grp-main/delay?%s" % (base, query), timeout=20)
+            return int((data or {}).get("delay") or 0) > 0
+        except Exception:
+            return False
+
     def _after_pool_refresh(self):
         if (self.root / "TUN_ACTIVE").is_file():
+            if self._tun_looks_healthy():
+                print("[maintenance] 新节点池已落盘；当前隧道健康，不重建"
+                      "（避免把正在用的隧道拆掉）", flush=True)
+                return
             request = self.root / "REBUILD_REQUEST"
             temporary = request.with_suffix(".tmp")
             temporary.write_text("maintenance\n", encoding="utf-8")
@@ -500,11 +552,30 @@ class MaintenanceRunner:
         #
         # 现在改成：当前出口确实不可用才重建；健康时只把新节点池落盘，
         # 由看门狗在它自己的巡检里、用受控的方式切换（它会在重建前先确认必要）。
+        # 2026-12-12：一次 000 就判「不健康」太急。免费节点偶尔一次探测失败，
+        # 就会触发一次「先停旧栈再起候选」的重建 —— 这正是把好好的代理拆掉的原因。
+        # 现在给两次机会，并且把「Gemini/AI Studio 还能打开」也算健康：
+        # 用户真正在意的线没断，就没有理由去动它。
+        healthy = False
         try:
             import proxyctl as _P
-            healthy = bool(_P.gate_one("127.0.0.1:2101").get("general"))
+            for attempt in range(2):
+                healthy = bool(_P.gate_one("127.0.0.1:2101").get("general"))
+                if healthy:
+                    break
+                if attempt == 0:
+                    time.sleep(3)
         except Exception:
             healthy = False
+        if not healthy:
+            try:
+                import watchdog as _W
+                healthy = _W.ai_path_ok()
+                if healthy:
+                    print("[maintenance] ChatGPT 门禁没过，但 Gemini/AI Studio 正常，"
+                          "视为健康", flush=True)
+            except Exception:
+                pass
         if healthy:
             print("[maintenance] 新节点池已落盘；当前出口健康，不在这里重建"
                   "（避免停旧栈/起新栈之间被打断）", flush=True)
@@ -518,7 +589,12 @@ class MaintenanceRunner:
             temporary.replace(request)
             print("[maintenance] 已切换到 TUN，新池改为重建请求", flush=True)
             return
-        self.pool._run_script("bestroute.py", ["--apply"], 600)
+        try:
+            self.pool._run_script("bestroute.py", ["--apply"], 600)
+        finally:
+            # 重建成功与否都要过这一关：失败时把上一份配置拉回来，
+            # 绝不能留下「旧栈已停、新栈没起」的状态。
+            self._ensure_live_stack()
 
     def pool_refresh(self, reason="scheduled"):
         # 2026-12-10：TUN 开着且没有 2103 可用时，重扫等于让 harvest 走隧道，
@@ -621,7 +697,16 @@ class MaintenanceRunner:
                                  "browser canary %d/%d" % (ok, len(results)), results)
 
     def _tun_config(self):
-        return _read_json(self.root / "singbox_tun.json", {})
+        """当前真正在跑的配置：分流模式是 pinned，TUN 模式是 tun。
+
+        2026-12-12：以前无条件读 singbox_tun.json。用户跑的是分流模式（启动代理 → 1），
+        在跑的是 singbox_pinned.json，于是 AI 守护拿着 TUN 的成员表去切一个不存在的分组，
+        自动维护在分流模式下等于没有。
+        """
+        if (self.root / "TUN_ACTIVE").is_file():
+            return _read_json(self.root / "singbox_tun.json", {})
+        pinned = _read_json(self.root / "singbox_pinned.json", {})
+        return pinned or _read_json(self.root / "singbox_tun.json", {})
 
     def _tun_outbounds_by_tag(self):
         data = self._tun_config()
@@ -629,10 +714,19 @@ class MaintenanceRunner:
                 if isinstance(o, dict) and o.get("tag")}
 
     def _google_members(self, by_tag):
-        for outbound in self._tun_config().get("outbounds") or []:
-            if isinstance(outbound, dict) and outbound.get("tag") == "grp-google":
-                return [tag for tag in (outbound.get("outbounds") or [])
-                        if isinstance(tag, str) and tag in by_tag]
+        """Google 家族的候选出口。
+
+        配置结构有两种：TUN 有 grp-google，分流模式的 pinned 只有 site-gemini-aistudio。
+        按可用性依次回退，别让「换个模式就没有候选」把守护变成空转。
+        """
+        data = self._tun_config()
+        for want in ("grp-google", "site-gemini-aistudio", "grp-general"):
+            for outbound in data.get("outbounds") or []:
+                if isinstance(outbound, dict) and outbound.get("tag") == want:
+                    members = [tag for tag in (outbound.get("outbounds") or [])
+                               if isinstance(tag, str) and tag in by_tag]
+                    if members:
+                        return members
         return []
 
     def _verify_ai_outbound(self, tag, outbound):
@@ -640,8 +734,53 @@ class MaintenanceRunner:
 
         为什么不直接经隧道测：隧道里测的是**当前选中**的那颗，证明不了「换过去会不会好」。
         """
+        if (self.root / "TUN_ACTIVE").is_file():
+            return self._verify_via_api(tag)
         with self._shadow_for(outbound) as port:
             return ai_exit_guard.verify_outbound(outbound, port)
+
+    AI_SURFACE_URLS = (
+        ("gemini", "https://gemini.google.com/app"),
+        ("aistudio", "https://aistudio.google.com/app/prompts/new_chat"),
+    )
+
+    def _verify_via_api(self, tag):
+        """TUN 模式下用运行实例的 Clash 接口逐颗测，不起影子进程。
+
+        为什么必须换一种验证方式：TUN 接管默认路由之后，影子 sing-box 自己的
+        出站连接也被隧道捕获，变成「节点套节点」。实测 g0 要 24.5 秒、两面全 err，
+        g1 直接 1.7 秒失败 —— 守护因此永远 no-pin，Gemini 的出口实际上没人管，
+        节点一死就再也回不来（2026-12-12 12:12 实测）。
+
+        Clash 的 /proxies/<tag>/delay 是在**运行中的实例内部**发起探测，不会再经过
+        隧道，所以能反映真实可用性。代价是拿不到「地区不支持」的页面证据（那要看正文），
+        因此只要两面都通就判 ok，任何一面不通就判 err —— 宁可不动，也不乱切。
+        """
+        base = _api_base(self.root)
+        surfaces, detail, ok = {}, {}, 0
+        for name, url in self.AI_SURFACE_URLS:
+            # 12 秒：实测 aistudio 走隧道要 8.5 秒才回，8 秒会把好节点判死
+            # （2026-12-12 12:20 实测：g1 用 8s 超时全 err，用 10s 两个面都过）。
+            query = urllib.parse.urlencode({"url": url, "timeout": "12000"})
+            endpoint = "%s/proxies/%s/delay?%s" % (
+                base, urllib.parse.quote(tag, safe=""), query)
+            delay = 0
+            for attempt in range(2):
+                try:
+                    data = control_api.json_request("GET", endpoint, timeout=20)
+                    delay = int((data or {}).get("delay") or 0)
+                    detail[name] = {"delay": delay}
+                    break
+                except Exception as error:  # noqa: BLE001 - 探测失败就是 err
+                    detail[name] = {"error": "%s: %s" % (type(error).__name__, error)}
+                    delay = 0
+                    if attempt == 0:
+                        time.sleep(1.0)   # 503 多为瞬时，再给一次机会
+            surfaces[name] = "ok" if 0 < delay <= 12000 else "err"
+            if surfaces[name] == "ok":
+                ok += 1
+        verdict = "ok" if ok == len(self.AI_SURFACE_URLS) else "err"
+        return {"verdict": verdict, "surfaces": surfaces, "detail": detail}
 
     def guard_ai_exit(self):
         """把 AI / Google 家族钉在一颗实测可用的出口上，掉线就换。

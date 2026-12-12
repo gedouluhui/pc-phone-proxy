@@ -256,7 +256,11 @@ class Guard:
         免费节点池里这很常见 —— 每次隧道重建后、pin 还没建立的那一轮都会遇到。
         """
         self.last_error = ""
-        name = self._now(GOOGLE_GROUP)
+        # 2026-12-12：分流模式跑的是 singbox_pinned.json，里面**没有 grp-google**
+        # （Google 家族由 site-gemini-aistudio 直接承担）。以前这里只读 grp-google，
+        # 分流模式下永远读到 ""，守护直接空转 —— Gemini 就一直停在默认的 g0 上，
+        # 而 g0 是不是活的没人管。没有 grp-google 时退到站点 selector。
+        name = self._now(GOOGLE_GROUP) or self._now(SITE_GROUP)
         for _ in range(3):            # 最多钻三层，防止配置里出现环
             if not name:
                 return ""
@@ -278,7 +282,14 @@ class Guard:
         """
         if not tag:
             return False
-        groups = [GOOGLE_GROUP, SITE_GROUP]
+        # 只往「当前实例里真的存在」的分组上 PUT。
+        # 2026-12-12：分流模式的 pinned 配置没有 grp-google，以前无条件 PUT 必然失败，
+        # 整个守护在第一跳就返回 False，等于分流模式下自动维护完全没生效。
+        groups = [g for g in (GOOGLE_GROUP, SITE_GROUP) if self._now(g)]
+        if SITE_GROUP not in groups:
+            self.last_error = "no site selector to switch"
+            self.log("ai_exit_guard：当前配置里找不到 %s，无法钉出口" % SITE_GROUP)
+            return False
         # grp-main 由新配置提供；老配置或测试桩里没有它，就不要往不存在的 selector 上 PUT。
         if self._now(MAIN_GROUP):
             groups.append(MAIN_GROUP)
@@ -290,7 +301,7 @@ class Guard:
                 self.last_error = "%s: %s" % (type(exc).__name__, exc)
                 self.log("ai_exit_guard：切换 %s -> %s 失败（%s）" % (group, tag, exc))
                 return False
-        google_now = self._now(GOOGLE_GROUP)
+        google_now = self._now(GOOGLE_GROUP) if GOOGLE_GROUP in groups else tag
         site_now = self._now(SITE_GROUP)
         if google_now == tag and site_now == tag:
             return True

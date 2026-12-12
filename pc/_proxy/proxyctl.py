@@ -738,8 +738,17 @@ def gate_one(endpoint):
                 rows[n] = {"code": "000", "size": 0, "secs": 0, "err": repr(e),
                            "markers": []}
     c = rows["chatgpt"]
-    general = (c["code"] == "200" and c["size"] > 50000
-               and "unsupported_country" not in c["markers"])
+    chatgpt_ok = (c["code"] == "200" and c["size"] > 50000
+                  and "unsupported_country" not in c["markers"])
+    # 2026-12-12：以前 general 只认 ChatGPT 一家。ChatGPT 对机房 IP 卡得极死
+    # （429/unsupported_country 是常态），它一挂整份配置就不许提交 —— 连本来
+    # 好用的 Gemini / AI Studio 也一起没有，用户看到的是「点了启动但什么都打不开」。
+    # 现在 Google 也计入放行条件：至少有一个主力站点能用，就先把栈立起来，
+    # 哪个站点不行由它自己的 site-* 分组单独承担。
+    g = rows["google"]
+    google_ok = (g["code"] == "200" and g["size"] > 1000
+                 and "unsupported_country" not in g["markers"])
+    general = chatgpt_ok or google_ok
     def reachable(n):
         r = rows[n]
         return (r["code"].startswith("2") or r["code"].startswith("3")) \

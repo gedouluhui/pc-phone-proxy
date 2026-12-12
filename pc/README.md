@@ -31,6 +31,7 @@ pc/
 │  ├─ stop_proxy.py        完整关闭并逐项验证（TUN/看门狗/进程/注册表/环境变量）
 │  ├─ tun_mode.py          可选 TUN 全局模式（自提权，wintun 虚拟网卡）
 │  ├─ watchdog.py          后台自愈
+│  ├─ ensure_up.py         端口守护（计划任务每 2 分钟一次，独立进程树）
 │  ├─ pacroute.py          本地 PAC HTTP 服务（默认 8891，被占用自动换 8892-8900）
 │  ├─ sysstate.py          备份/恢复 WinINET、静态代理与环境变量
 │  ├─ proxyctl.py          进程/PID/端口小工具
@@ -81,7 +82,14 @@ start-proxy.bat
 1. 如果出口已经在跑，直接复用；否则按 `pinned.json` 重建；
 2. 启动本地 PAC 服务并把当前用户的 WinINET `AutoConfigURL` 指向它；
 3. 逐个站点复验（ChatGPT / Google / GitHub / Kaggle / HuggingFace 等），失败时先原地重试，再按深测库重建；
-4. 拉起 `watchdog.py`（单实例守护），后台每 60 秒检查端口、每 5 分钟检查关键站点。
+4. 拉起 `watchdog.py`（单实例守护），后台每 60 秒检查端口、每 5 分钟检查关键站点；
+5. 注册 `PhoneProxyKeepAlive` 计划任务（每 2 分钟跑一次 `ensure_up.py`）。
+
+关于第 5 步：`watchdog.py` 拉起的 `sing-box` 在部分机器上会稳定拿到 `rc=5`
+（访问被拒、零输出），同 exe / 同配置从普通进程启动却完全正常，根因未定位。
+计划任务由系统调度器启动，是独立进程树，绕开了这个限制：三个端口缺任何一个就按
+原配置把栈拉起来，不重建、不换节点。实测杀掉进程后 60～110 秒恢复。
+用户点「关闭代理」会删除 `ENABLED`，它随即什么都不做。详见 `AI_HANDOVER.md` 2026-12-12 一节。
 
 TUN 全局模式（可选，需管理员）：
 

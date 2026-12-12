@@ -189,14 +189,30 @@ def main():
     # 代价是数据不全，所以只在没有直连路径时使用。
     fast = os.environ.get("HARVEST_FAST") == "1"
     per_source = 10 if fast else 30
+    # 2026-12-12：本轮总预算。78 个源 / 8 并发，第一轮最坏 292 秒，第二轮再 585 秒，
+    # 合计远超调用方的 600 秒上限 —— 于是整轮被 TimeoutExpired 杀掉，什么都没落下。
+    # 现在按预算跑：快用完时跳过重试轮，宁可少几条，也要让本轮有结果返回。
+    budget = 150.0 if fast else 540.0
+    try:
+        budget = float(os.environ.get("HARVEST_BUDGET") or budget)
+    except ValueError:
+        pass
+    deadline = time.monotonic() + budget
     with ThreadPoolExecutor(max_workers=8) as ex:
         results = list(ex.map(lambda s: fetch(s[0], s[2], per_source), SOURCES))
     if not fast:
         # Retry every failed source once with a longer budget (big subscription
         # blobs often miss the first 30 s window through the bootstrap proxy).
-        with ThreadPoolExecutor(max_workers=8) as ex:
-            results = list(ex.map(
-                lambda r: r if r["body"] else fetch(r["slug"], r.get("fetch_url", r["url"]), 60), results))
+        left = deadline - time.monotonic()
+        if left < 60:
+            print("  [budget] 首轮已用 %.0fs，剩余 %.0fs，跳过重试轮（避免整轮超时）"
+                  % (time.time() - t0, max(0.0, left)), flush=True)
+        else:
+            retry_timeout = int(max(20, min(60, left - 20)))
+            with ThreadPoolExecutor(max_workers=8) as ex:
+                results = list(ex.map(
+                    lambda r: r if r["body"] else
+                    fetch(r["slug"], r.get("fetch_url", r["url"]), retry_timeout), results))
 
     src_rows = []
     seen = {}

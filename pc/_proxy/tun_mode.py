@@ -974,7 +974,14 @@ def adapter_present():
                             IFACE], capture_output=True, text=True,
                            errors="replace", timeout=10,
                            creationflags=CREATE_NO_WINDOW)
-        return r.returncode == 0
+        if r.returncode != 0:
+            return False
+        # 2026-12-12：接口不存在时 netsh 也可能返回 0，只是输出为空。
+        # 只看返回码会把「没有 TUN」判成「TUN 还在接管流量」，于是每次
+        # 启动代理都白弹一次 UAC（这台机器上根本没有 pcproxy 网卡）。
+        # 真在的 TUN 一定有 IPv4 地址，用这个当判据。
+        out = (r.stdout or "").strip()
+        return bool(out) and "." in out
     except Exception:
         return False
 

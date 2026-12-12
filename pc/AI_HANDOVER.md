@@ -4,6 +4,98 @@
 
 ---
 
+## 🔧 2026-12-12 「Gemini / AI Studio 时好时坏，断了再也起不来」（hardening-v4）
+
+用户的原话是「点一次启动代理，后面就得一直能用」。查下来不是节点池的问题，是**自愈链路自己有洞**。
+下面每一条都有实测证据，按「用户看到什么」排序。
+
+### A. 分流模式（`singbox_pinned.json`）
+
+1. **AI 出口守护在分流模式下 100% 空转**（最要命）
+   `ai_exit_guard` 读的是 `singbox_tun.json` 里的 `grp-google`，而分流模式跑的是
+   `singbox_pinned.json` —— 那份配置**没有 `grp-google`**。于是 `current()` 读到空、直接返回；
+   就算读到，`switch()` 也无条件 PUT 一个不存在的分组，必然 404。
+   结果 Gemini 永远停在 `site-gemini-aistudio` 的默认成员上，那颗死了没人管。
+   → `current()` 缺 `grp-google` 时退到 `SITE_GROUP`；`switch()` 只往**真实存在**的分组 PUT；
+     `maintenance._tun_config()` 按 `TUN_ACTIVE` 选配置，`_google_members()` 按
+     `grp-google → site-gemini-aistudio → grp-general` 回退。
+   **验证**：分流下 `switch('g1')` 返回 True，selector 从 `maint-000053` 真的变成 `g1`。
+
+2. **只要 ChatGPT 不通，整份配置就不许提交**
+   `proxyctl.gate_one()` 里 `general` 的唯一判据是 `chatgpt.com` 200 + >50 KB。ChatGPT 对机房 IP
+   卡得极死，它一挂就判候选栈失败 → 回滚 → `rc=1` → 用户看到「节点池维护失败」，**连本来能用的
+   Gemini 一起没有**。
+   → `general = chatgpt_ok or google_ok`；`bestroute` 再加一层「没有 chatgpt 节点就退到
+     github 可达节点」的兜底。**验证**：11:08 那次门禁是 `chatgpt:fail / google:ok`，能正常提交。
+
+3. **自动维护会把好好的栈拆掉**（今天"突然全断"的真凶）
+   - 一次探测 000 就判「不健康」→ 改成两次机会，且「Gemini 能开」也算健康；
+   - 整栈全灭时重建冷却还拦着（日志连续 10 分钟 `rebuild skipped (cooldown 762s)`）→ 全灭时无视冷却；
+   - 重建失败后不管了 → `_ensure_live_stack()` 三层兜底。
+   **验证**：把 sing-box 杀掉，看门狗 28 秒重建成功。
+
+4. **每次启动白弹一次 UAC**
+   `tun_mode.adapter_present()` 只看 `netsh` 返回码，而接口不存在时 netsh 也返回 0（输出为空），
+   于是「没有 TUN」被判成「TUN 还在接管流量」。
+   → 要求输出里真有 IPv4 地址。
+
+5. **2098「Google AI 专用出口」不再启动**
+   它用 urltest 按延迟选人，正好会选中「延迟低但被 Google 判地区不支持」的节点；而且它一开，
+   PAC 的 `GOOGLE_APP` 就全被它截走，主栈上的钉选白做。
+   → `start_proxy` 改 `apply_pac(..., gai=None)`，Google AI 只走主栈 `site-gemini-aistudio`。
+
+### B. TUN 模式（`singbox_tun.json`）
+
+6. **刷新节点池后无条件重建隧道**（12:17 的断网就是这么来的）
+   `_after_pool_refresh()` 的 TUN 分支以前**不问隧道通不通**，直接写 `REBUILD_REQUEST`。
+   12:11 TUN 刚起来（Gemini 200 / AI Studio 200），12:17 维护刷新池子 → 隧道被拆 → 重建停在
+   `verified configuration committed` 之后，网卡没起来 → TUN 没了、外网全断。
+   → 先走 Clash 接口探 `grp-main`（在 sing-box 内部发起、域名由节点远端解析），通就只落盘不重建。
+
+7. **TUN 下 AI 守护是废的**（影子验证变成「节点套节点」）
+   守护用「临时起一个 sing-box」验证候选，但 TUN 接管默认路由后，那个影子进程自己的出站连接
+   **又被隧道抓走**。实测：`g0` 要 24.5 秒然后两面全 err，`g1` 直接 1.7 秒失败 → 守护永远 `no-pin`。
+   → TUN 下改用 Clash 的 `/proxies/<tag>/delay`（在运行实例内部探测，不二次过隧道）。
+   **注意**：这条拿不到「地区不支持」的页面证据，所以判据是「两面都通才 ok」。
+   **验证**：`keep g9 / ok` 判定正常；`g1` 两面 delay 1770/1525ms。
+
+8. **`gstatic.com/generate_204` 不能当健康判据**
+   国内 DNS 被污染，它直连也返回 204（实测 0.2 秒）。任何「隧道还通不通」的判断都必须走
+   Clash 接口，不能在本机 curl。
+
+9. **端口守护会和 TUN 启动抢路由**
+   TUN 启动的 1～2 分钟里 `TUN_ACTIVE` 还没写、分流端口已经关了，`ensure_up` 会误判「端口全灭」
+   去拉一套分流栈，和正在建的隧道抢默认路由。
+   → `ensure_up` 同时看 `TUN_ACTIVE` 和 `tun_started.txt` 的 5 分钟时间窗。
+
+### C. 新增：`_proxy/ensure_up.py` + 计划任务 `PhoneProxyKeepAlive`
+
+看门狗进程里启动 `sing-box` 会稳定拿到 `rc=5`（访问被拒、零输出），而同 exe / 同配置 / 同参数
+从普通进程启动完全正常，看门狗自己的 `sing-box check` 又是 `rc=0`。排除了 clean_env、三种
+creationflags、端口占用、文件权限、配置损坏 —— **根因没找到**。
+
+于是绕开：`ensure_up.py` 由 Windows 计划任务每 2 分钟跑一次（独立进程树），只做最保守的事 ——
+三个端口缺任何一个就按原配置把栈拉起来，不重建、不换节点。
+**实测三次杀进程：61 秒 / 60 秒 / 106 秒全部恢复**。`ENABLED` 不存在时它什么都不做（配合「关闭代理」）。
+
+`start_proxy.ensure_keepalive()` 会自注册这个任务（`schtasks /create`）。
+
+### D. 顺带修的
+
+- `pool_manager._run_script` 失败时把子进程 stderr 末 6 行带进异常（以前只报 `rc=1`，现场全丢）。
+- `harvest.py` 加 `HARVEST_BUDGET`：78 个源 / 8 并发，首轮最坏 292 s + 重试轮 585 s，必然撞穿
+  调用方的 600 s；现在剩余不足 60 s 就跳过重试轮。
+- `rescan.proxy_reaches_sources()`：2103 在监听 ≠ 出口能用。池子全死时 2103 照样 listen，
+  以前会把 78 个源全塞进一个死代理。现在先拿一条真实源站验证，不通退回直连。
+- `bestroute` 门禁全 fail 时补一句「多半是候选出口不可达」，别让人以为是配置语法问题。
+
+### E. 踩过的坑（别再犯）
+
+**`curl --noproxy '*' -x http://127.0.0.1:PORT` 会绕过代理。** `--noproxy` 优先于 `-x`，
+等于直连。第一轮据此误判「所有节点全死」，实际节点是好的。测代理只能写 `-x`，不要加 `--noproxy '*'`。
+
+---
+
 ## 🔧 2026-12-01 TUN 起不来 / AI 站点不可用 / 手机闪退（hardening-v4，详见 `docs/INCIDENT-2026-12-01.md`）
 
 四条独立故障，全部有实测证据，别再凭现象猜。按「用户能看到什么」排序：

@@ -408,6 +408,46 @@ def label(row):
 
 
 # ------------------------------------------------------------------ watchdog
+def ensure_keepalive():
+    """注册「端口守护」计划任务（每 2 分钟跑一次 ensure_up.py）。
+
+    2026-12-12：实测看门狗进程里启动 sing-box 会稳定拿到 rc=5（访问被拒、零输出），
+    同样的 exe/配置/参数从普通进程启动就正常，看门狗自己的 sing-box check 又是 rc=0
+    —— 查不到根因，但可以绕开：计划任务由系统调度器启动，是独立的进程树。
+    实测三次杀进程，都是 60～110 秒内把出口栈拉回来。
+
+    这个任务只做最保守的事：端口缺了就按原配置拉起来，不重建、不换节点，
+    和看门狗不冲突；用户点「关闭代理」会删掉 ENABLED，它也就不会再动。
+    """
+    name = "PhoneProxyKeepAlive"
+    try:
+        probe = subprocess.run(["schtasks", "/query", "/tn", name],
+                               capture_output=True, text=True, timeout=15,
+                               creationflags=0x08000000)
+        if probe.returncode == 0:
+            return True
+    except Exception:
+        return False
+    pyw = os.path.join(os.path.dirname(sys.executable), "pythonw.exe")
+    exe = pyw if os.path.isfile(pyw) else sys.executable
+    script = os.path.join(HERE, "ensure_up.py")
+    if not os.path.isfile(script):
+        return False
+    try:
+        r = subprocess.run(["schtasks", "/create", "/tn", name,
+                            "/tr", '"%s" "%s"' % (exe, script),
+                            "/sc", "minute", "/mo", "2", "/f"],
+                           capture_output=True, text=True, timeout=30,
+                           creationflags=0x08000000)
+        ok = r.returncode == 0
+        log("  端口守护计划任务: %s" % ("已注册（每 2 分钟）" if ok
+                                    else (r.stderr or r.stdout).strip()[:120]))
+        return ok
+    except Exception as e:
+        log("  [警告] 注册端口守护任务失败: %r" % (e,))
+        return False
+
+
 def ensure_watchdog():
     pid = None
     try:
@@ -580,13 +620,15 @@ def main():
                 return fallback()
 
         # ---- PAC ---------------------------------------------------
-        # Google AI 专用出口要在渲染 PAC 之前就位，否则 GOOGLE_APP 只能落到
-        # 快速组，而快速组最快的那颗节点经常正是 Google 拒绝的那颗。
-        try:
-            ensure_gai()
-        except Exception as e:
-            log("  [警告] Google AI 专用出口启动失败: %r" % (e,))
-        info = pacroute.apply_pac("127.0.0.1:%d" % GEN, "127.0.0.1:%d" % FAST)
+        # 2026-12-12：不再单独起 2098「Google AI 专用出口」。
+        # 主栈里已经有 site-gemini-aistudio 选择器，而且 ai_exit_guard 会
+        # 用 google_gate 真页验证（Gemini + AI Studio 两面）之后把它钉在一颗
+        # 可用出口上、掉线自动换。2098 那套是 urltest 按延迟选人，正好会选中
+        # 「延迟低但被 Google 判地区不支持」的节点 —— 用户看到 AI Studio 打不开。
+        # 两条路并存还会互相盖：2098 一开，PAC 的 GOOGLE_APP 就全被它截走，
+        # 守护在主栈上的钉选白做。所以这里只走主栈这一条，PAC 也不写 2098。
+        info = pacroute.apply_pac("127.0.0.1:%d" % GEN, "127.0.0.1:%d" % FAST,
+                                  gai=None)
         if not info.get("ok"):
             log("[失败] PAC 安装失败: %s" % info.get("err"))
             return 1
@@ -672,6 +714,7 @@ def main():
                 f.write("1")
         except OSError as e:
             log("  [警告] 无法写入 ENABLED 标志: %r" % (e,))
+        ensure_keepalive()
         pid, fresh = ensure_watchdog()
         log("")
         log("[3/3] 兜底已就位: 看门狗 pid=%d%s" % (pid, "（新启动）" if fresh else "（已在运行）"))

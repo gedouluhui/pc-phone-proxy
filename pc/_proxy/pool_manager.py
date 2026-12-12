@@ -25,6 +25,16 @@ def _hidden_startupinfo():
     return startup
 
 
+def _tail_lines(text, count=6, width=160):
+    """子进程输出里最后几行有意义的内容（跳过空行）。
+
+    2026-12-12：以前只报 "bestroute.py failed rc=1"，真实原因（门禁全部失败 /
+    源站全超时）都留在子进程的 stderr 里被丢掉了，用户和我们都只能靠猜。
+    """
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return "\n".join(ln[:width] for ln in lines[-count:])
+
+
 @dataclass(frozen=True)
 class Candidate:
     node_id: str
@@ -175,7 +185,10 @@ class PoolManager:
                                 creationflags=0x08000000 if os.name == "nt" else 0,
                                 startupinfo=_hidden_startupinfo())
         if result.returncode != 0:
-            raise RuntimeError("%s failed rc=%d" % (name, result.returncode))
+            tail = _tail_lines((result.stderr or "") + "\n" + (result.stdout or ""))
+            raise RuntimeError("%s failed rc=%d%s"
+                               % (name, result.returncode,
+                                  ("\n" + tail) if tail else ""))
 
     def _run_probe_pipeline(self, reason):
         import nodes
@@ -188,8 +201,14 @@ class PoolManager:
             bootstrap = probe.connect_ex(("127.0.0.1", 2103)) == 0
         finally:
             probe.close()
-        self._run_script("harvest.py", [], 240 if (tun_on and not bootstrap) else 600,
-                         extra_env={"HARVEST_FAST": "1"} if (tun_on and not bootstrap) else None)
+        # 2026-12-12：harvest 自己的预算必须比这里的超时短，否则子进程还在跑就被
+        # TimeoutExpired 杀掉，整轮维护白做（用户看到的是「节点池维护失败」）。
+        # 600s 上限里留 60s 给收尾，240s 精简模式里留 40s。
+        fast_mode = tun_on and not bootstrap
+        harvest_timeout = 240 if fast_mode else 600
+        harvest_env = {"HARVEST_FAST": "1", "HARVEST_BUDGET": "200"} if fast_mode \
+            else {"HARVEST_BUDGET": "540"}
+        self._run_script("harvest.py", [], harvest_timeout, extra_env=harvest_env)
         if tun_on and not bootstrap:
             # 隧道里做深测等于「节点套节点」：测出来的速度是经过隧道的，不是节点本身，
             # 而且几百颗节点要跑十几分钟。只补充候选，深测留到有直连路径时再做。
