@@ -217,7 +217,7 @@ class PoolManager:
             return ()
         window_mode = os.environ.get("RESCAN_WINDOW") == "1"
         self._run_script("deep_test.py",
-                         ["--stage", "all", "--deep-k", "40" if window_mode else "96",
+                         ["--stage", "all", "--deep-k", "24" if window_mode else "96",
                           "--workers", "4"],
                          1500 if window_mode else 1800)
         try:

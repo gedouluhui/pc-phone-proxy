@@ -457,7 +457,7 @@ def bypass_ready(now):
 
 MAINT_WINDOW_FLAG = A.data("MAINT_WINDOW")
 MAINT_WINDOW_GAP = 3600          # 两次维护窗口至少隔 1 小时
-MAINT_WINDOW_BUDGET = 45 * 60    # 2026-12-12：20 分钟跑不完 harvest+深测，实测被砍在 1200 秒
+MAINT_WINDOW_BUDGET = 60 * 60    # 2026-12-12 16:05 实测：45 分钟跑不完 harvest+40 颗深测，直接超时（2700 秒）
 MAINT_WINDOW_ENOUGH_LIVE = 1     # 过闸门出口 <= 这个数才值得停隧道去重扫
 
 
