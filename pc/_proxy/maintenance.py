@@ -523,7 +523,7 @@ class MaintenanceRunner:
         """
         base = _api_base(self.root)
         query = urllib.parse.urlencode(
-            {"url": "https://gemini.google.com/app", "timeout": "12000"})
+            {"url": "https://gemini.google.com/app", "timeout": "25000"})
         try:
             data = control_api.json_request(
                 "GET", "%s/proxies/grp-main/delay?%s" % (base, query), timeout=20)
@@ -761,7 +761,7 @@ class MaintenanceRunner:
         for name, url in self.AI_SURFACE_URLS:
             # 12 秒：实测 aistudio 走隧道要 8.5 秒才回，8 秒会把好节点判死
             # （2026-12-12 12:20 实测：g1 用 8s 超时全 err，用 10s 两个面都过）。
-            query = urllib.parse.urlencode({"url": url, "timeout": "12000"})
+            query = urllib.parse.urlencode({"url": url, "timeout": "25000"})
             endpoint = "%s/proxies/%s/delay?%s" % (
                 base, urllib.parse.quote(tag, safe=""), query)
             delay = 0
@@ -776,7 +776,7 @@ class MaintenanceRunner:
                     delay = 0
                     if attempt == 0:
                         time.sleep(1.0)   # 503 多为瞬时，再给一次机会
-            surfaces[name] = "ok" if 0 < delay <= 12000 else "err"
+            surfaces[name] = "ok" if 0 < delay <= 25000 else "err"
             if surfaces[name] == "ok":
                 ok += 1
         verdict = "ok" if ok == len(self.AI_SURFACE_URLS) else "err"
