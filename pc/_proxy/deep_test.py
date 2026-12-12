@@ -375,7 +375,11 @@ def main():
     ap.add_argument("--deep-k", type=int, default=96)
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--timeout", type=float, default=10.0)
-    ap.add_argument("--cap", type=int, default=9000, help="max survivors that enter delay test")
+    ap.add_argument("--cap", type=int, default=0,
+                    help="max survivors that enter delay test; 0 = no cap (use --budget)")
+    ap.add_argument("--budget", type=float, default=0,
+                    help="seconds allowed for the delay stage; 0 = unlimited. "
+                         "用时间预算代替节点数上限：尽量测全，又不会被外层 timeout 杀掉")
     args = ap.parse_args()
 
     t0 = time.time()
@@ -402,7 +406,7 @@ def main():
         if before != len(nodes):
             log(f"dropped {before - len(nodes)} bogus endpoints (8.8.8.8 / 1.1.1.1 ...)")
         nodes.sort(key=lambda n: n.get("tcp_ms") or 9999)
-        if len(nodes) > args.cap:
+        if args.cap and len(nodes) > args.cap:
             # 2026-12-12 21:50：按 TCP 延迟取前 N 会严重偏向「离你最近」的节点，
             # 而那批往往正是最拥堵的廉价机房。晚高峰实测：17945 个可达节点取最快
             # 800 个，只有 2 个通过探测；随机抽 800 个反而能找到能用的。
@@ -414,6 +418,9 @@ def main():
             else:
                 log(f"capping {len(nodes)} -> {args.cap} by tcp latency")
             nodes = nodes[: args.cap]
+        else:
+            log(f"no cap: all {len(nodes)} reachable nodes enter the delay test"
+                + (f" (budget {args.budget:.0f}s)" if args.budget else ""))
         # delay test in one instance
         path, nodes = prepare(nodes, 2160, 2161, 9089)
         log(f"config ok with {len(nodes)} outbounds")
@@ -425,7 +432,8 @@ def main():
             N.API = "http://127.0.0.1:9089"
             tags = [n["outbound"]["tag"] for n in nodes]
             log(f"delay-testing {len(tags)} nodes")
-            delays = N.delay_batched(tags, 8000, 120)
+            _deadline = (time.time() + args.budget) if args.budget else None
+            delays = N.delay_batched(tags, 8000, 120, deadline=_deadline)
             alive = []
             for n in nodes:
                 d = delays.get(n["outbound"]["tag"])

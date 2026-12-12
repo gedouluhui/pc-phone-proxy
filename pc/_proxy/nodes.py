@@ -650,12 +650,20 @@ async def delay_all(tags, timeout_ms=4000, conc=120):
     return out
 
 
-def delay_batched(tags, timeout_ms=3000, conc=100, batch=250):
+def delay_batched(tags, timeout_ms=3000, conc=100, batch=250, deadline=None):
     """Run delay_all over batches with a hard wall-clock cap per batch, so a
-    stuck batch costs `cap` seconds instead of the whole run."""
+    stuck batch costs `cap` seconds instead of the whole run.
+
+    2026-12-13：`deadline` 是「整轮跑多久」的绝对时间戳（time.time()）。到点就停，
+    已经测出来的结果照样返回 —— 这样调用方可以用时间预算代替节点数上限，
+    既能尽量测全，又不会因为测太久被外层 timeout 杀掉、什么都不落盘。
+    """
     out = {}
     n_batch = (len(tags) + batch - 1) // batch
     for i in range(n_batch):
+        if deadline is not None and time.time() >= deadline:
+            print(f"  delay budget exhausted after {i}/{n_batch} batches", flush=True)
+            break
         part = tags[i * batch:(i + 1) * batch]
         t0 = time.time()
         try:

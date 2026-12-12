@@ -216,8 +216,14 @@ class PoolManager:
                   "本轮不产出新出口。", flush=True)
             return ()
         window_mode = os.environ.get("RESCAN_WINDOW") == "1"
+        # 2026-12-13：以前这里不传 --cap，用的是 deep_test 的默认值 9000 —— 看着很多，
+        # 但今天 17353 个可达节点里只覆盖前 52%。用户反馈「总是扫不到能用的」，根子在这。
+        # 现在改成 --cap 0（不限）+ 时间预算：按 TCP 延迟排序后从最快的开始测，
+        # 一直测到预算用完为止，测到多少算多少，不再按节点数砍。
         self._run_script("deep_test.py",
-                         ["--stage", "all", "--deep-k", "24" if window_mode else "96",
+                         ["--stage", "all", "--cap", "0",
+                          "--budget", "900" if window_mode else "1200",
+                          "--deep-k", "24" if window_mode else "96",
                           "--workers", "4"],
                          1500 if window_mode else 1800)
         try:
