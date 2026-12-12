@@ -94,6 +94,12 @@ creationflags、端口占用、文件权限、配置损坏 —— **根因没找
 **`curl --noproxy '*' -x http://127.0.0.1:PORT` 会绕过代理。** `--noproxy` 优先于 `-x`，
 等于直连。第一轮据此误判「所有节点全死」，实际节点是好的。测代理只能写 `-x`，不要加 `--noproxy '*'`。
 
+**跑 `tests_ci` 会打死正在用的实例。** `test_bestroute_transaction.py` / `test_recovery_matrix.py` /
+`test_tun_start_transaction.py` 会调 `stop_pinned()` / `wait_port_free()` / `stop_stack()`，这些是
+**按端口**杀进程的，不看你把 `PHONEPROXY_DATA_DIR` 指到哪。本机实测：跑完整套测试后，
+正在用的分流栈被杀、`ENABLED` 没了、看门狗也没了，节点池还被压缩成一颗节点。
+**跑测试前先关掉正在用的代理**，或者至少确认 `2090/2101/2103/19090/19092` 上没有活的东西。
+
 ---
 
 ## 🔧 2026-12-01 TUN 起不来 / AI 站点不可用 / 手机闪退（hardening-v4，详见 `docs/INCIDENT-2026-12-01.md`）
