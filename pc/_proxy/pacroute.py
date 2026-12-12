@@ -454,7 +454,12 @@ function FindProxyForURL(url, host) {
   if (host.charAt(host.length - 1) === ".") host = host.slice(0, -1);
   // GENERAL is the protected set; SENSITIVE below is the domestic direct-only set.
   // Protection outranks even direct/private list intersections, without losing exit choice.
-  var protectedHost = inList(host, GENERAL);
+  // 2026-12-13：GOOGLE_APP 必须一起算「受保护」，否则它落到下面那条兜底规则上，
+  // 末尾带 `; DIRECT` —— 三个本地代理只要有一个连不上，浏览器就回落到直连，
+  // 用国内 IP 去访问 Google，拿回来的就是「Gemini 目前不支持你所在的地区」。
+  // 用户看到的是「地区不支持」，而不是连接失败，极难查。
+  // 地区受限的服务宁可报错，也不能静默直连。
+  var protectedHost = inList(host, GENERAL) || inList(host, GOOGLE_APP);
   if (protectedHost) {
 %(protected_rules)s  }
   if (inList(host, GENERAL)) return %(general_chain)s;

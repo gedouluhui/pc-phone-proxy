@@ -88,10 +88,25 @@ class PacSecurity(unittest.TestCase):
                  "aistudio.google.com", "gemini.google.com", "google.com", "dynamic.example"]
         routes = execute(self.render(steam=S, hk=H, dyn={"GOOGLE": {"proxy": H, "domains": ["google.com"]},
                             "normal": {"proxy": D, "domains": ["dynamic.example"]}}), hosts)["routes"]
-        google = chain(F, G, S, direct=True)
+        # 2026-12-13：Google 家族**不允许** DIRECT 回落。GOOGLE_APP 不在 GENERAL 里，
+        # 以前会落到带 `; DIRECT` 的兜底规则上 —— 三个代理只要有一个连不上，浏览器就直连，
+        # 用国内 IP 访问 Google，返回「Gemini 目前不支持你所在的地区」，用户看到的是
+        # 地区封锁而不是连接失败。地区受限的服务宁可报错，也不能静默直连。
+        google = chain(F, G, S)
+        self.assertNotIn("DIRECT", google.split("; "))
         self.assertEqual(routes, [chain(F, G, direct=True), chain(S, F, G, direct=True),
                                 chain(H, F, G, direct=True)] + ["DIRECT"] * 12 +
                                 [google, google, chain(H, F, G, direct=True), chain(D, F, G, direct=True)])
+
+    def test_google_family_never_falls_back_to_direct(self):
+        # 回归：GOOGLE_APP 必须走「受保护」分支（无 DIRECT），不管它是否在 GENERAL 里。
+        pac = self.render(steam=S, hk=H)
+        hosts = ["gemini.google.com", "aistudio.google.com", "notebooklm.google.com",
+                 "labs.google", "generativelanguage.googleapis.com", "antigravity.google"]
+        for host, actual in zip(hosts, execute(pac, hosts)["routes"]):
+            with self.subTest(host=host):
+                self.assertNotIn("DIRECT", actual.split("; "), host)
+                self.assertTrue(actual.startswith("PROXY "), host)
 
     def test_protection_wins_explicit_list_intersections(self):
         for name in ("DOMESTIC", "SENSITIVE", "DIRECT", "FAST", "GOOGLE_APP"):
