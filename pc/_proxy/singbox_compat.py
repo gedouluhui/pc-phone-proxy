@@ -200,6 +200,42 @@ def _normalize_transport(ob, notes):
     elif name == "ws" and not transport.get("path"):
         transport["path"] = "/"
         notes.append("transport.path:missing->/")
+    if name in ("ws", "httpupgrade"):
+        # 2026-12-12：订阅里的 ws path 经常带着坏转义（实测 `%2.`、`%..`），
+        # `sing-box check` 不报，但 run 到 initialize outbound 时直接 FATAL，
+        # 一条坏节点就能让整个聚合实例起不来 —— 表现是「延迟测试 0/800 存活」。
+        # 这里把不合法的 % 转义就地修掉（补成 %25），救不回来就交回上层丢掉。
+        path = transport.get("path")
+        if isinstance(path, str) and "%" in path:
+            fixed = _repair_percent(path)
+            if fixed is None:
+                ob.pop("transport", None)
+                notes.append("transport.path:%r->dropped" % (path[:40],))
+                return
+            if fixed != path:
+                transport["path"] = fixed
+                notes.append("transport.path:%r->%r" % (path[:40], fixed[:40]))
+
+
+def _repair_percent(text):
+    """把坏的 % 转义补成 %25。返回 None 表示这条节点别要了。"""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch != "%":
+            out.append(ch)
+            i += 1
+            continue
+        nxt = text[i + 1:i + 3]
+        if len(nxt) == 2 and all(c in "0123456789abcdefABCDEF" for c in nxt):
+            out.append("%" + nxt)
+            i += 3
+        else:
+            out.append("%25")
+            i += 1
+    fixed = "".join(out)
+    # 修完还是一堆 %25 的说明原串本身就废了，不如丢掉
+    return fixed if len(fixed) <= max(8, len(text) * 2) else None
 
 
 def _strip_legacy_fields(ob, notes):

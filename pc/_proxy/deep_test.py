@@ -403,7 +403,16 @@ def main():
             log(f"dropped {before - len(nodes)} bogus endpoints (8.8.8.8 / 1.1.1.1 ...)")
         nodes.sort(key=lambda n: n.get("tcp_ms") or 9999)
         if len(nodes) > args.cap:
-            log(f"capping {len(nodes)} -> {args.cap} by tcp latency")
+            # 2026-12-12 21:50：按 TCP 延迟取前 N 会严重偏向「离你最近」的节点，
+            # 而那批往往正是最拥堵的廉价机房。晚高峰实测：17945 个可达节点取最快
+            # 800 个，只有 2 个通过探测；随机抽 800 个反而能找到能用的。
+            # DEEP_SAMPLE=random 时改成随机抽样。
+            import random as _random
+            if os.environ.get("DEEP_SAMPLE") == "random":
+                _random.shuffle(nodes)
+                log(f"capping {len(nodes)} -> {args.cap} by RANDOM sample")
+            else:
+                log(f"capping {len(nodes)} -> {args.cap} by tcp latency")
             nodes = nodes[: args.cap]
         # delay test in one instance
         path, nodes = prepare(nodes, 2160, 2161, 9089)
