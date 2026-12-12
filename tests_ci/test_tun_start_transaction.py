@@ -62,6 +62,10 @@ class TunStartTransactionTests(unittest.TestCase):
             mock.patch.object(tun_mode, "build_config", return_value={"new": True}),
             mock.patch.object(tun_mode, "check_config", return_value=(0, "")),
             mock.patch.object(tun_mode, "read_pid", return_value=111),
+            # 2026-12-13：_reap_orphan_port 会去读**真实**的 19092。开发机上正好有个
+            # 杀不掉的孤儿进程，于是这条路径返回 False，4 条事务用例全红——它们测的
+            # 是事务本身，不该被宿主机的端口状态影响。这里显式隔离。
+            mock.patch.object(tun_mode, "_reap_orphan_port", return_value=True),
             mock.patch.object(tun_mode, "alive", return_value=True),
             mock.patch.object(tun_mode, "stop_stack", side_effect=lambda: calls.append(("stop_tun",))),
             mock.patch.object(tun_mode, "adapter_present", return_value=adapter),

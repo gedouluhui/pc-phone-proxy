@@ -608,10 +608,12 @@ class MaintenanceRunner:
             finally:
                 probe.close()
             if not reachable:
-                # 2026-12-11：跳过等于「永远不刷新」。改成降低预期地继续跑：
-                # harvest 用精简模式（见 harvest.py），几分钟内出一部分结果。
-                self._guard_log("TUN 模式没有 bootstrap 代理（2103），本轮用精简模式刷新")
-                os.environ["HARVEST_FAST"] = "1"
+                # 2026-12-13：这里原来强压 HARVEST_FAST（每源 10 秒、不重试）。
+                # 后果是「另一位把扫描改成不设限」也没用——源列表本身就被砍掉了，
+                # 池子一直换不了血（实测一晚上 23 颗里 15 颗 err）。
+                # 现在只提示，不降级：harvest 自己按 HARVEST_BUDGET 控总时长。
+                self._guard_log("TUN 模式没有 bootstrap 代理（2103）：本轮按时间预算全量抓取")
+                os.environ.pop("HARVEST_FAST", None)
         report = self.pool.refresh(reason)
         self._after_pool_refresh()
         return MaintenanceResult("pool", True, "node pool refreshed",

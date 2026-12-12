@@ -131,11 +131,11 @@ def main():
             # 2026-12-11：以前这里直接中止。结果是「TUN 一开就永远不扫」，池子越用越干
             # （节点 2194 KB/s → 88 KB/s → 0），而用户根本不知道发生了什么。
             # 现在改成精简模式：短超时、不重试，两三分钟出一部分结果，比不扫强。
-            print("[注意] TUN 开着且没有分流代理：本轮只能用精简模式（短超时、部分来源会被跳过）。",
-                  flush=True)
-            print("        想要完整扫描请先【关闭代理.bat】恢复直连；或改用分流模式（启动代理 → 1）。",
-                  flush=True)
-            os.environ["HARVEST_FAST"] = "1"
+            print("[注意] TUN 开着且没有分流代理：抓取源列表会走隧道，按时间预算截断。"
+                  "想更快更全请先【关闭代理.bat】恢复直连。", flush=True)
+            # 2026-12-13：不再强压 HARVEST_FAST —— 那把源列表砍掉一半，
+            # 后面的深测扫再多节点也是白扫（用户看到的「重扫扫不到」）。
+            os.environ.pop("HARVEST_FAST", None)
     if up(2103) and proxy_reaches_sources(2103):
         os.environ["BOOT_PROXY"] = "http://127.0.0.1:2103"
         print("bootstrap proxy: http://127.0.0.1:2103", flush=True)

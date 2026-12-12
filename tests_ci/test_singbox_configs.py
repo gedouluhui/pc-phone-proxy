@@ -749,8 +749,11 @@ class SurfaceAvailability(unittest.TestCase):
 
     def _run(self, mapping):
         class Resp:
-            def __init__(self, status): self.status = status
+            def __init__(self, status, url=""):
+                self.status = status
+                self._url = url
             def read(self, *a): return b""
+            def geturl(self): return self._url
             def __enter__(self): return self
             def __exit__(self, *a): return False
         calls = []
@@ -762,14 +765,16 @@ class SurfaceAvailability(unittest.TestCase):
                 if key in url:
                     if isinstance(status, Exception):
                         raise status
-                    return Resp(status)
+                    return Resp(status, url)
             raise OSError("no route")
 
         with mock.patch.object(self.S.urllib.request, "urlopen", fake_urlopen):
             return self.S.surfaces_ok()
 
     def test_both_ok(self):
-        ok, detail = self._run({"gemini.google.com": 200, "aistudio.google.com": 302})
+        # 2026-12-13：探针改为跟随跳转后必须落到 200（302 会被跟到登录/地区页，
+        # 不能当作可用）。用例同步成 200。
+        ok, detail = self._run({"gemini.google.com": 200, "aistudio.google.com": 200})
         self.assertTrue(ok); self.assertEqual(detail, {"gemini": True, "aistudio": True})
 
     def test_gemini_down_blocks(self):
@@ -781,6 +786,30 @@ class SurfaceAvailability(unittest.TestCase):
         ok, detail = self._run({"gemini.google.com": 200,
                                 "aistudio.google.com": OSError("reset")})
         self.assertFalse(ok); self.assertFalse(detail["aistudio"])
+
+    def test_region_docs_redirect_counts_as_unavailable(self):
+        """2026-12-13 用户截图：AI Studio 直接落到 /docs/available-regions。"""
+        ok, detail = self._run({"gemini.google.com": 200,
+                                "aistudio.google.com": 200})
+        self.assertTrue(ok, "基准：都 200 时算可用")
+        import tun_supervisor as T
+        calls = []
+
+        def fake(url, headers=None, timeout=15):
+            class R:
+                status = 200
+                def geturl(self):
+                    return ("https://aistudio.google.com/docs/available-regions"
+                            if "aistudio" in url else url)
+                def read(self, *a): return b""
+                def __enter__(self): return self
+                def __exit__(self, *a): return False
+            calls.append(url)
+            return R()
+        with mock.patch.object(T.urllib.request, "urlopen", fake):
+            ok2, detail2 = T.surfaces_ok()
+        self.assertFalse(ok2)
+        self.assertFalse(detail2["aistudio"])
 
 
 class SpeedSwitch(unittest.TestCase):

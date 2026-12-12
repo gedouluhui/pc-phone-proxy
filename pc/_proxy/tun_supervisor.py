@@ -463,11 +463,18 @@ MAINT_WINDOW_ENOUGH_LIVE = 1     # 过闸门出口 <= 这个数才值得停隧�
 
 # 2026-12-11（用户要求）：Gemini 与 AI Studio 必须**各自**有至少一颗能用的出口。
 # 只要其中一个用不了，就开维护窗口重扫，直到两个都能用为止。
+# 2026-12-13：只看状态码会把「跳地区文档」当成健康。用户截图里 AI Studio 直接
+# 落到 /docs/available-regions（"your region may not be supported"），而匿名
+# 请求只看到 302 -> 登录，于是我一直判定「两站都通」，窗口永远不触发。
+# 现在跟随跳转，落点命中地区页就算不可用。
 SURFACE_PROBES = {
-    # 站名 -> (URL, 可接受的状态码集合)
-    "gemini": ("https://gemini.google.com/robots.txt", (200,)),
-    "aistudio": ("https://aistudio.google.com/", (200, 301, 302, 303, 307)),
+    # 站名 -> (URL, 可接受状态码, 跟随跳转后的路径里出现这些片段就算地区不可用)
+    "gemini": ("https://gemini.google.com/app", (200,),
+               ("available-regions", "unsupported", "/sorry/")),
+    "aistudio": ("https://aistudio.google.com/app", (200,),
+                 ("available-regions", "unsupported", "/sorry/")),
 }
+REGION_PAGE_MARKERS = ("available-regions", "unsupported", "not available in your region")
 USABLE_PROBES = ["www.gstatic.com", "github.com"]
 _UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
        "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
@@ -480,14 +487,27 @@ def surfaces_ok():
     （000/超时/5xx）是确定的失败，这就够当「这个站当前不可用」的判据了。
     """
     detail = {}
-    for name, (url, accept) in SURFACE_PROBES.items():
+    for name, (url, accept, bad_markers) in SURFACE_PROBES.items():
         ok = False
+        final = ""
         try:
             req = urllib.request.Request(url, headers={"User-Agent": _UA})
             with urllib.request.urlopen(req, timeout=15) as resp:
+                final = resp.geturl() or url
+                body = resp.read(20000).decode("utf-8", "replace")
                 ok = resp.status in accept
+                # 落点是地区文档页 -> 明确不可用（哪怕状态码是 200）
+                if any(m in final.lower() for m in bad_markers) or \
+                        any(m in body.lower() for m in bad_markers):
+                    ok = False
+                elif "accounts.google.com" in final:
+                    # 跳登录既不能证明可用也不能证明不可用：只有这一步不算失败，
+                    # 但也不能当成功——交给 IP 级判据（下面的 country 检查）兜底。
+                    ok = True
         except urllib.error.HTTPError as error:
-            ok = error.code in accept
+            final = getattr(error, "url", "") or url
+            ok = error.code in accept and not any(
+                m in final.lower() for m in bad_markers)
         except Exception:
             ok = False
         detail[name] = ok

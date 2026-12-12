@@ -322,7 +322,9 @@ class MaintenanceTests(unittest.TestCase):
                 result = runner.run_once("pool")
             self.assertTrue(result.changed)
             refresh.assert_called_once()
-            self.assertEqual(os.environ.get("HARVEST_FAST"), "1")
+            # 2026-12-13：不再强压精简模式（那会把源列表砍半，另一位把扫描改成
+            # 不设限也白改）；改由 harvest 自己按时间预算控总量。
+            self.assertNotIn("HARVEST_FAST", os.environ)
 
     def test_auto_runs_due_live_probe(self):
         with tempfile.TemporaryDirectory() as directory:
