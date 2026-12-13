@@ -568,7 +568,11 @@ class MaintenanceRunner:
             best, cur = self._speed_gap()
             # 新池比当前出口快 3 倍以上（或当前出口根本没有测速数据）就换，
             # 否则保持现状 —— 只「能通」不再等于「值得留」。
-            worth = best > 0 and (cur <= 0 or best >= cur * 3)
+            # 2026-12-14 02:26：这条判据我刚写就闯祸 —— 当前出口没有测速数据时也判
+            # 「值得换」，于是把 02:23 刚起来的隧道拆掉，重建卡在停分流栈那步，
+            # 用户直接没网。现在只有**双方都有数据且快 3 倍**才自动重建；
+            # 情况不明就保持现状，宁可用慢的，也不要把能用的拆掉。
+            worth = best > 0 and cur > 0 and best >= cur * 3
             if healthy and not worth:
                 print("[maintenance] 新节点池已落盘；当前隧道健康且不慢"
                       "（新池最快 %.0f KB/s，当前 %.0f KB/s），不重建" % (best, cur),

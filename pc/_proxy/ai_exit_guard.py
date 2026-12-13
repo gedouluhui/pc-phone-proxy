@@ -440,6 +440,24 @@ class Guard:
             out.append(tag)
         return out
 
+    def _gate_bad(self, tag):
+        """google_gate 是否已把这颗判成「地区不支持」。
+
+        2026-12-14 03:2x：看门狗把 grp-google 钉在 g2，而 google_gate.json 里
+        g2 的结论就是 bad —— 两套判据各说各话，用户在 AI Studio 里连续看到
+        "Region not supported."，关掉 grounding 也没用（根本不是工具的问题）。
+        持久判据说 bad 的节点，不再拿来试用户会话。
+        """
+        try:
+            import google_gate
+            out = self._safe_outbound(tag) if hasattr(self, "_safe_outbound") else None
+            if not out:
+                return False
+            verdict = (google_gate.load() or {}).get(google_gate.node_key(out)) or {}
+            return verdict.get("verdict") == "bad"
+        except Exception:
+            return False
+
     def run_once(self):
         """检查一轮并（必要时）换出口。永不抛异常。"""
         result = {"action": "error", "from": "", "to": "", "verdict": "",
@@ -516,6 +534,9 @@ class Guard:
                     continue
                 if self._cooled(tag, now):
                     self.log("ai_exit_guard：跳过 %s（冷却期内刚失败过）" % tag)
+                    continue
+                if self._gate_bad(tag):
+                    self.log("ai_exit_guard：跳过 %s（google_gate 判地区不支持，不再试）" % tag)
                     continue
                 res = self._check(tag, now)
                 if res["verdict"] != "ok":
