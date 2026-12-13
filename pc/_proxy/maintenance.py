@@ -531,12 +531,52 @@ class MaintenanceRunner:
         except Exception:
             return False
 
+    def _speed_gap(self):
+        """新池最快 vs 当前出口：返回 (best_kbps, current_kbps)。
+
+        2026-12-14 01:5x：用户重扫出 746 KB/s 的节点，隧道却还在用 10 KB/s 那颗 ——
+        因为 _tun_looks_healthy() 只判「通不通」，能打开 gstatic 就算健康。
+        判据里必须带吞吐，否则「扫到了」永远不等于「用上了」。
+        """
+        best, cur = 0.0, 0.0
+        try:
+            with open(os.path.join(str(self.root), "node_deep.json"), encoding="utf-8") as f:
+                rows = (json.load(f) or {}).get("rows") or []
+        except (OSError, ValueError):
+            return 0.0, 0.0
+        for row in rows:
+            if row.get("dl_status") == 200:
+                best = max(best, float(row.get("dl_kbps") or 0))
+        try:
+            with open(os.path.join(str(self.root), "singbox_tun.json"), encoding="utf-8") as f:
+                cfg = json.load(f)
+        except (OSError, ValueError):
+            return best, 0.0
+        speed = {str(r.get("server") or "").lower(): float(r.get("dl_kbps") or 0)
+                 for r in rows}
+        for out in cfg.get("outbounds") or []:
+            if out.get("tag") in ("grp-any", "grp-google"):
+                continue
+            server = str(out.get("server") or "").lower()
+            if server in speed:
+                cur = max(cur, speed[server])
+        return best, cur
+
     def _after_pool_refresh(self):
         if (self.root / "TUN_ACTIVE").is_file():
-            if self._tun_looks_healthy():
-                print("[maintenance] 新节点池已落盘；当前隧道健康，不重建"
-                      "（避免把正在用的隧道拆掉）", flush=True)
+            healthy = self._tun_looks_healthy()
+            best, cur = self._speed_gap()
+            # 新池比当前出口快 3 倍以上（或当前出口根本没有测速数据）就换，
+            # 否则保持现状 —— 只「能通」不再等于「值得留」。
+            worth = best > 0 and (cur <= 0 or best >= cur * 3)
+            if healthy and not worth:
+                print("[maintenance] 新节点池已落盘；当前隧道健康且不慢"
+                      "（新池最快 %.0f KB/s，当前 %.0f KB/s），不重建" % (best, cur),
+                      flush=True)
                 return
+            if healthy and worth:
+                print("[maintenance] 新池快得多（%.0f KB/s vs 当前 %.0f KB/s），重建隧道换出口"
+                      % (best, cur), flush=True)
             request = self.root / "REBUILD_REQUEST"
             temporary = request.with_suffix(".tmp")
             temporary.write_text("maintenance\n", encoding="utf-8")
