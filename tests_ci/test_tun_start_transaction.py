@@ -66,6 +66,9 @@ class TunStartTransactionTests(unittest.TestCase):
             # 杀不掉的孤儿进程，于是这条路径返回 False，4 条事务用例全红——它们测的
             # 是事务本身，不该被宿主机的端口状态影响。这里显式隔离。
             mock.patch.object(tun_mode, "_reap_orphan_port", return_value=True),
+            # 2026-12-14：分流栈"在不在跑"现在决定要不要调 stop_proxy。单测不该
+            # 依赖宿主机端口，这里固定为"在跑"，让停止流程被真实走一遍。
+            mock.patch.object(tun_mode, "_split_stack_listening", return_value=True),
             mock.patch.object(tun_mode, "alive", return_value=True),
             mock.patch.object(tun_mode, "stop_stack", side_effect=lambda: calls.append(("stop_tun",))),
             mock.patch.object(tun_mode, "adapter_present", return_value=adapter),

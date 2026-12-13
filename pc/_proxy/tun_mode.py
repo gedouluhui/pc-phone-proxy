@@ -1154,6 +1154,19 @@ def _reap_orphan_port(port):
     return False
 
 
+def _split_stack_listening():
+    """分流栈是否真的在跑（任一端口在听）。"""
+    for port in (2090, 2103, 2101, 2102):
+        probe = socket.socket()
+        probe.settimeout(0.3)
+        try:
+            if probe.connect_ex(("127.0.0.1", port)) == 0:
+                return True
+        finally:
+            probe.close()
+    return False
+
+
 def start_admin():
     """Start TUN through a staged, verified transaction.
 
@@ -1233,6 +1246,14 @@ def start_admin():
         log("[0/6] 停止旧 TUN / 分流栈，准备提交候选配置 …")
         stop_stack()
         log("[2/5] 停止分流模式的栈（端口 / PAC / 静态代理）…")
+        # 2026-12-14：02:26 和 04:21 两次重建都**卡死在这一步**，旧 TUN 已停、新的没起，
+        # 用户直接没网。当前是纯 TUN 状态时根本不该走这里 —— 分流栈没在跑，
+        # 调 stop_proxy 只会去等一个不存在的目标。先看端口，没有就别碰。
+        if not _split_stack_listening():
+            log("      分流栈未在运行，跳过")
+            result = 0
+        else:
+            result = None
         try:
             import stop_proxy
             # start_admin already owns the old TUN transaction.  Calling the
@@ -1240,7 +1261,8 @@ def start_admin():
             # stop and, worse, treats an unkillable legacy TUN on another port
             # as a failed cleanup of this installation.  Only the split stack
             # belongs to this phase.
-            result = stop_proxy.main(skip_tun=True, keep_maintenance=True)
+            if result is None:
+                result = stop_proxy.main(skip_tun=True, keep_maintenance=True)
             if isinstance(result, int) and result != 0:
                 # 「没停干净」不等于「不能开新隧道」。真正会挡住新隧道的只有
                 # 「端口还被占着」，所以这里强制再释放一次，只有端口仍被占用才失败。
