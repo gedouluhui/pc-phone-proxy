@@ -497,7 +497,18 @@ def build_config():
         # 2026-11-23：grp-google 改成 selector（默认 = 自动组 grp-google-auto）。这样 Clash API
         # 可以临时把 Google 流量钉到某一个出口上（PUT /proxies/grp-google），用真实浏览器逐个
         # 验证 Gemini 是否「不支持你所在的地区」——这是唯一与用户看到的一致的判据。
-        all_tags = [o.get("tag") for o in ranked if o.get("tag")]
+        # 2026-12-14：这里原来给 grp-google 塞的是**全部**候选，于是哪怕 pin 记录
+        # 是 g6（两面 ok），选择器里仍躺着 g2/g3（闸门 bad）和其它 err —— 运行时
+        # 一被 PUT 或缓存恢复就落到 bad 那颗，用户看到「页面能开、模型地区不支持」。
+        # AI 组只允许闸门明确 ok 的节点；一颗 ok 都没有时才退回「非 bad/err」。
+        _gate_ok_tags = [o.get("tag") for o in google_ranked
+                         if _gate.get(google_gate.node_key(o)) == "ok"] if _gate else []
+        _gate_clean_tags = [o.get("tag") for o in google_ranked
+                            if _gate.get(google_gate.node_key(o)) not in ("bad", "err")] \
+            if _gate else []
+        _ai_tags = _gate_ok_tags or _gate_clean_tags
+        all_tags = [t for t in (o.get("tag") for o in ranked) if t and
+                    (not _ai_tags or t in _ai_tags or t == google_pick)]
         # grp-main 的成员：先放 urltest 组当退路，再放钉的那颗，再补全部节点。
         # 必须去重 —— sing-box 对重复成员直接报 "duplicate tag"（测试已钉住）。
         main_members = ["grp-any"]

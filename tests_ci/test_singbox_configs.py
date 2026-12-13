@@ -549,7 +549,12 @@ class GoogleGate(unittest.TestCase):
         # 2026-12-02 实测：urltest 按延迟选，而「被 Google 判地区不支持」的节点
         # 恰恰延迟更低，于是它稳定地选中最差的那颗，用户看到「地区不支持」。
         self.assertEqual(sel["default"], "g1")
-        self.assertIn("g0", sel["outbounds"])      # 任何出口都能被临时钉上做浏览器验证
+        # 2026-12-14：selector 的成员现在只收闸门 ok 的节点。
+        # 原来把全部候选都塞进去，理由是「任何出口都能被临时钉上做浏览器验证」——
+        # 代价是运行时一旦被 PUT 或缓存恢复就落到 bad 那颗，用户看到的就是
+        # 「页面能开、模型地区不支持」。要验证某个非 ok 节点，重跑闸门让它变 ok。
+        self.assertNotIn("g0", sel["outbounds"])
+        self.assertEqual(set(sel["outbounds"]) - {"grp-google-auto"}, {"g1", "g2"})
         # 只有 2 个 ok：ok 排最前，后面补没结论的；被判 bad 的绝不进组
         self.assertEqual(sorted(grp["outbounds"][:2]), ["g1", "g2"])
         self.assertNotIn("g0", grp["outbounds"])
