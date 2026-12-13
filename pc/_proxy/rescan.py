@@ -16,6 +16,19 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 import app_paths as A
 
 
+def tun_actually_on():
+    """隧道是否真的在截流：**看端口**，不只看标记。
+
+    2026-12-13：维护窗口先 stop 隧道再扫，但rescan 只看 TUN_ACTIVE 标记 ——
+    标记与进程一旦不同步（这一周出现过四次），它就会误判「TUN 还开着」，
+    走降级路径、跳过深测、rc=1 退出，池子一颗新节点都没换到。
+    只要 19092 有人在听，就按「隧道在」处理；只有端口空着才算直连。
+    """
+    if up(19092):
+        return True
+    return os.path.isfile(A.data("TUN_ACTIVE"))
+
+
 def up(port):
     s = socket.socket()
     s.settimeout(0.4)
@@ -113,7 +126,7 @@ def python_path_direct():
 
 
 def main():
-    if os.path.isfile(A.data("TUN_ACTIVE")):
+    if tun_actually_on():
         bad, why = direct_path_contaminated()
         print("TUN 开着，检查测速路径是否直连：%s" % why, flush=True)
         # 2026-12-10：canary 判定只看「是否被污染」，判不了「TUN 把全部流量接管了」。
@@ -153,7 +166,7 @@ def main():
         print("[失败] 节点池维护失败: %s: %s" % (type(error).__name__, error), flush=True)
         return 1
     print("[OK] " + result.message, flush=True)
-    if os.path.isfile(A.data("TUN_ACTIVE")):
+    if tun_actually_on():
         print("TUN 会在下一轮维护时先用新池验收再切换；坏配置不会生效。", flush=True)
     else:
         print("分流出口已按新池重建。", flush=True)

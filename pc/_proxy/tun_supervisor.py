@@ -555,6 +555,16 @@ def maintenance_window(reason):
         if not stopped:
             log("维护窗口：隧道没停干净（可能需要管理员权限），放弃本轮")
             return
+        # 2026-12-13：stop 返回成功不等于端口真的空了。20:05 那次就是标记停了、
+        # 进程还占着 19092，随后的重扫判定「TUN 还开着」→ 降级 → 一颗新出口都没扫到。
+        for _ in range(20):
+            if not _tun_port_listening():
+                break
+            time.sleep(0.5)
+        if _tun_port_listening():
+            log("维护窗口：19092 仍被占着，隧道没真正停下，本轮不扫（先手动关闭代理）")
+            restart()
+            return
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         env.pop("HARVEST_FAST", None)
         # 窗口里深测缩小到 40 颗：全量 96 颗在 45 分钟预算里太紧，宁可少而完整。
