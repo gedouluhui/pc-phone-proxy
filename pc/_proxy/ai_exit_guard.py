@@ -310,7 +310,9 @@ class Guard:
         """
         if not tag:
             return False
-        if self._pin_locked():
+        if self._pin_locked() and tag != self.current():
+            # 钉锁只拦「换到别的节点」；两个 selector 被拆开时要切回**当前这颗**，
+            # 那是修复不是换点，否则锁着就永远修不回来。
             self.log("ai_exit_guard：AI_PIN_LOCK 存在，不自动切换到 %s（需要时手动换）" % tag)
             return False
         # 只往「当前实例里真的存在」的分组上 PUT。
@@ -506,7 +508,11 @@ class Guard:
                          % (GOOGLE_GROUP, self.last_error or "空值"))
                 return result
 
-            # 3. 当前出口先验。刚失败过的节点不浪费时间再验一遍 —— 直接换。
+            # 3. 当前出口先验。
+            # 2026-12-14（用户要求）：**能用就不许动**。之前看着「当前出口探测失败」
+            # 就立刻切，结果 03:35 把还在用的 g8 换成了 g2（闸门随后判 bad）——
+            # 用户的正反馈是「能用的，被自动换成了过不了地区的」。
+            # 现在要求「连续两次探测失败」才认定为不可用，单次抖动一律保持现状。
             if self._cooled(cur, now):
                 self.log("ai_exit_guard：当前出口 %s 在冷却期内刚失败过，直接挑新出口"
                          % cur)
@@ -514,6 +520,17 @@ class Guard:
             else:
                 cur_res = self._check(cur, now)
                 result["verdict"] = cur_res["verdict"]
+                if cur_res["verdict"] != "ok":
+                    self._cur_fail = int(getattr(self, "_cur_fail", 0) or 0) + 1
+                    if self._cur_fail < 2:
+                        self.log("ai_exit_guard：当前出口 %s 本次%s（第 %d 次），"
+                                 "先不动，下一轮再确认"
+                                 % (cur, cur_res["verdict"], self._cur_fail))
+                        result["action"] = "keep"
+                        result["to"] = cur
+                        return result
+                else:
+                    self._cur_fail = 0
                 if cur_res["verdict"] == "ok":
                     key = pin_key(self._safe_outbound(cur))
                     site_now = self._now(SITE_GROUP)

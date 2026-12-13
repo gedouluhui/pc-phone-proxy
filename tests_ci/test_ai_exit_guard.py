@@ -235,10 +235,30 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(g.state()["tag"], "g4")
         self.assertEqual(self.calls, ["g4"])  # 当前出口 ok 就不去打扰别的节点
 
+    def test_single_failure_keeps_current(self):
+        """单次探测失败不换点（2026-12-14 用户要求：能用就别动）。
+
+        03:35 的事故：g8 一次探测没通过就把出口切到 g2，而 g2 闸门随后判 bad，
+        用户看到的是「能用着突然地区不支持」。
+        """
+        api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"})
+        g = self.make(api, ["g4", "g5"], {"g4": "err", "g5": "ok"})
+        with mock.patch.object(guard_mod.control_api, "json_request", api):
+            result = g.run_once()
+        self.assertEqual(result["action"], "keep")
+        self.assertEqual(result["to"], "g4")
+        self.assertFalse(api.puts)
+        g.min_interval = 0    # 本轮是「下一轮」，不触发节流
+        with mock.patch.object(guard_mod.control_api, "json_request", api):
+            second = g.run_once()
+        self.assertEqual(second["action"], "switch")
+        self.assertEqual(second["to"], "g5")
+
     def test_bad_current_switches_both_selectors_to_next_ok_member(self):
         api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"})
         g = self.make(api, ["g4", "g5", "g6"],
                       {"g4": "bad", "g5": "err", "g6": "ok"})
+        g._cur_fail = 1   # 2026-12-14：连续两次失败才切，这里代表「第二次」
         with mock.patch.object(guard_mod.control_api, "json_request", api):
             result = g.run_once()
         self.assertEqual(result["action"], "switch")
@@ -251,6 +271,7 @@ class GuardTests(unittest.TestCase):
     def test_no_pin_when_every_member_fails_keeps_current(self):
         api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"})
         g = self.make(api, ["g4", "g5"], {"g4": "bad", "g5": "err"})
+        g._cur_fail = 1   # 2026-12-14：连续两次失败才切，这里代表「第二次」
         with mock.patch.object(guard_mod.control_api, "json_request", api):
             result = g.run_once()
         self.assertEqual(result["action"], "no-pin")
@@ -263,6 +284,7 @@ class GuardTests(unittest.TestCase):
         api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"},
                       apply_groups={"grp-google"})
         g = self.make(api, ["g4", "g5"], {"g4": "bad", "g5": "ok"})
+        g._cur_fail = 1   # 2026-12-14：连续两次失败才切，这里代表「第二次」
         with mock.patch.object(guard_mod.control_api, "json_request", api):
             result = g.run_once()
         self.assertEqual(result["action"], "error")
@@ -281,6 +303,7 @@ class GuardTests(unittest.TestCase):
         api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"})
         g = self.make(api, ["g4", "g5", "g6"], {"g4": "bad", "g5": "ok", "g6": "ok"})
         g._failed["g5"] = 990.0  # 10s 前刚失败过，仍在 600s 冷却期内
+        g._cur_fail = 1   # 2026-12-14：连续两次失败才切，这里代表「第二次」
         with mock.patch.object(guard_mod.control_api, "json_request", api):
             result = g.run_once()
         self.assertEqual(result["to"], "g6")
