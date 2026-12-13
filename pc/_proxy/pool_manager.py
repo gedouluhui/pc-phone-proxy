@@ -212,15 +212,19 @@ class PoolManager:
         if tun_on and not bootstrap:
             # 隧道里做深测等于「节点套节点」：测出来的速度是经过隧道的，不是节点本身，
             # 而且几百颗节点要跑十几分钟。只补充候选，深测留到有直连路径时再做。
-            print("  [部分完成] 已补充候选；深测需要直连路径（先关闭代理，或用分流模式），"
-                  "本轮不产出新出口。", flush=True)
-            return ()
+            # 2026-12-14：这里原来 `return ()`，于是**用空列表覆盖了候选池文件**
+            # （pool-candidate.json 变成 0 条、90 字节），之后每次重建配置都从空池取节点，
+            # 深测扫到的 746 KB/s 节点永远进不来 —— 用户看到的就是「扫了还是一样慢」。
+            # 隧道里不能做深测，但 node_deep.json 里已有的测量结果照样可用。
+            print("  [部分完成] 隧道内不做深测，沿用上一次的测速结果生成出口。", flush=True)
+        skip_deep = tun_on and not bootstrap
         window_mode = os.environ.get("RESCAN_WINDOW") == "1"
         # 2026-12-13：以前这里不传 --cap，用的是 deep_test 的默认值 9000 —— 看着很多，
         # 但今天 17353 个可达节点里只覆盖前 52%。用户反馈「总是扫不到能用的」，根子在这。
         # 现在改成 --cap 0（不限）+ 时间预算：按 TCP 延迟排序后从最快的开始测，
         # 一直测到预算用完为止，测到多少算多少，不再按节点数砍。
-        self._run_script("deep_test.py",
+        if not skip_deep:
+            self._run_script("deep_test.py",
                          ["--stage", "all", "--cap", "0",
                           "--budget", "900" if window_mode else "1200",
                           "--deep-k", "24" if window_mode else "96",
@@ -278,6 +282,12 @@ class PoolManager:
             try:
                 candidates = tuple(self._run_probe_pipeline(reason))
                 generation = int(state.get("generation", 0) or 0) + 1
+                if not candidates and self.candidate_path.exists():
+                    # 2026-12-14：空池覆盖好池是这周最贵的 bug —— 一旦写进 0 条，
+                    # 之后每次重建都没有节点可选。宁可保留上一次的结果。
+                    print("[maintenance] 本轮没产出候选，保留旧候选池不覆盖", flush=True)
+                    return RefreshReport(int(state.get("generation", 0) or 0),
+                                         (), reason, started, time.time())
                 payload = {"schema": 1, "generation": generation,
                            "created_at": started,
                            "candidates": [asdict(item) for item in candidates]}
