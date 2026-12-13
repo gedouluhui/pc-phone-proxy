@@ -304,7 +304,7 @@ async def set_selector(api, tag):
             return r.status
 
 
-async def worker(idx, subset, results, timeout):
+async def worker(idx, subset, results, timeout, deadline=None, flush=None):
     socks = 2180 + idx * 10
     http = 2181 + idx * 10
     api = 9091 + idx
@@ -322,6 +322,12 @@ async def worker(idx, subset, results, timeout):
     rec = {"proto": "socks5", "host": "127.0.0.1", "port": socks, "user": "", "pass": ""}
     try:
         for i, n in enumerate(subset, 1):
+            # 2026-12-13：以前深测没有截止时间，只在全部跑完后写盘 —— 一个 17k 候选
+            # 的池子会在 1800 秒被父进程杀掉，前面扫到的好节点全丢（用户看到
+            # 「TimeoutExpired」然后打开还是没网）。现在到点就停，并且边跑边落盘。
+            if deadline is not None and time.time() >= deadline:
+                log(f"  [w{idx}] 到达时间预算，跳过剩余 {len(subset)-i+1} 颗")
+                break
             tag = n["outbound"]["tag"]
             st = await set_selector(api, tag)
             if st != 204:
@@ -338,6 +344,8 @@ async def worker(idx, subset, results, timeout):
                       "delay_ms": n.get("delay_ms"), "uri": n["uri"],
                       "uri_short": n["uri"][:300]})
             results.append(r)
+            if flush is not None and (i % 4 == 0 or time.time() >= (deadline or 0) - 5):
+                flush(results)
             log(f"  [w{idx} {i}/{len(subset)}] {r['proto']:6s} {r['server']}:{r['port']:<6d} "
                 f"loc={r.get('loc','??'):2s} cg={r.get('chatgpt_verdict','-'):7s} "
                 f"dl={r.get('dl_kbps',0):7.1f} ul={r.get('ul_kbps',0):7.1f} kB/s "
@@ -466,15 +474,28 @@ def main():
     log(f"deep-testing top {len(top)} of {len(nodes)} alive nodes with {args.workers} workers")
     results = []
     procs = []
+    # 总预算从进程启动算起（含前面的 delay 阶段），留 30 秒收尾余量。
+    deep_deadline = (t0 + args.budget - 30) if args.budget else None
+
+    def flush(rows):
+        try:
+            with open(OUT, "w", encoding="utf-8", newline="\n") as fh:
+                json.dump({"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                           "deep_k": len(top), "partial": True,
+                           "rows": sorted(rows, key=lambda r: -(r.get("dl_kbps") or 0))},
+                          fh, indent=1, ensure_ascii=False)
+        except OSError:
+            pass
     # interleave so each worker sees a spread of protocols/latencies
     subsets = [[] for _ in range(args.workers)]
     for i, n in enumerate(top):
         subsets[i % args.workers].append(n)
-    asyncio.run(start_workers(subsets, results, args.timeout))
+    asyncio.run(start_workers(subsets, results, args.timeout, deep_deadline, flush))
     results.sort(key=lambda r: (-(r.get("dl_kbps") or 0)))
     with open(OUT, "w", encoding="utf-8", newline="\n") as f:
         json.dump({"generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
-                   "deep_k": len(top), "rows": results}, f, indent=1, ensure_ascii=False)
+                   "deep_k": len(top), "partial": bool(deep_deadline and time.time() >= deep_deadline),
+                   "rows": results}, f, indent=1, ensure_ascii=False)
     good = [r for r in results if r.get("chatgpt_ok")]
     log(f"\nchatgpt-ok exits: {len(good)}")
     for r in good[:10]:
@@ -484,8 +505,8 @@ def main():
     return 0
 
 
-async def start_workers(subsets, results, timeout):
-    await asyncio.gather(*(worker(i, subset, results, timeout)
+async def start_workers(subsets, results, timeout, deadline=None, flush=None):
+    await asyncio.gather(*(worker(i, subset, results, timeout, deadline, flush)
                            for i, subset in enumerate(subsets) if subset))
 
 

@@ -225,7 +225,12 @@ class PoolManager:
                           "--budget", "900" if window_mode else "1200",
                           "--deep-k", "24" if window_mode else "96",
                           "--workers", "4"],
-                         1500 if window_mode else 1800)
+                         # 2026-12-13：父进程的超时必须比 deep_test 自己的预算晚一点。
+                         # 之前预算 1200 而父进程 1800 杀，深测当时没截止时间、只在跑完
+                         # 后才写盘，于是一次超时把整轮结果全丢了（TimeoutExpired 之后
+                         # 池子毫无变化，用户再开还是没网）。现在深测自己到点收尾并落盘，
+                         # 父进程留 300 秒余量兜底。
+                         (900 if window_mode else 1200) + 300)
         try:
             rows = json.loads((self.root / "node_deep.json").read_text(encoding="utf-8"))["rows"]
         except (OSError, ValueError, KeyError, TypeError) as error:
