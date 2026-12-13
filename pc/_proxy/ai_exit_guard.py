@@ -288,6 +288,19 @@ class Guard:
             name = inner
         return name
 
+    def _pin_locked(self):
+        """AI_PIN_LOCK 存在时不再自动换出口。
+
+        2026-12-14 案例：03:35 自动把出口切回 g2，03:45 还确认「两面都拿到真页面」，
+        04:00 闸门又把 g2 标成 bad（第 2 次），用户在同一段时间里看到「能用一会，
+        又地区不支持」。自动切换在「探测能过、用户被拒」的场景下只会来回折腾，
+        这时正确做法是钉住一颗、由人来决定何时换。
+        """
+        try:
+            return (self.state_path.parent / "AI_PIN_LOCK").is_file()
+        except Exception:
+            return False
+
     def switch(self, tag):
         """把两个 selector 都切到 tag，并回读确认。返回 bool。
 
@@ -296,6 +309,9 @@ class Guard:
         回读确认是必须的：PUT 返回 204 不代表 selector 真的动了。
         """
         if not tag:
+            return False
+        if self._pin_locked():
+            self.log("ai_exit_guard：AI_PIN_LOCK 存在，不自动切换到 %s（需要时手动换）" % tag)
             return False
         # 只往「当前实例里真的存在」的分组上 PUT。
         # 2026-12-12：分流模式的 pinned 配置没有 grp-google，以前无条件 PUT 必然失败，
