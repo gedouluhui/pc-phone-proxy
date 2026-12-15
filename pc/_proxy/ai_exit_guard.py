@@ -471,8 +471,11 @@ class Guard:
             out = self._safe_outbound(tag) if hasattr(self, "_safe_outbound") else None
             if not out:
                 return False
-            verdict = (google_gate.load() or {}).get(google_gate.node_key(out)) or {}
-            return verdict.get("verdict") == "bad"
+            # 2026-12-15：load() 返回的是 {key: "ok"/"bad"/"err"} 字符串，
+            # 之前这里按 dict 取 `verdict.get("verdict")` 直接抛 AttributeError，
+            # 被下面的 except 吞掉 → 这道「闸门判 bad 不许钉」从来没生效过。
+            verdict = (google_gate.load() or {}).get(google_gate.node_key(out))
+            return verdict == "bad"
         except Exception:
             return False
 
