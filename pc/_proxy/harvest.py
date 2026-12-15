@@ -198,17 +198,42 @@ def main():
     except ValueError:
         pass
     deadline = time.monotonic() + budget
-    with ThreadPoolExecutor(max_workers=8) as ex:
-        results = list(ex.map(lambda s: fetch(s[0], s[2], per_source), SOURCES))
+    # 2026-12-15：`list(ex.map(...))` 必须等**所有**源返回（含重试/慢读），
+    # 实测 fast 模式仍会超过 240s 被父进程强杀。改成 as_completed + 截止时间：
+    # 到点就带着已收到的结果继续往下走（解析/落盘），没收完的线程不再等。
+    from concurrent.futures import as_completed
+    ex = ThreadPoolExecutor(max_workers=8)
+    futures = [ex.submit(fetch, src[0], src[2], per_source) for src in SOURCES]
+    results = []
+    finished = 0
+    try:
+        for fut in as_completed(futures, timeout=max(1.0, deadline - time.monotonic())):
+            results.append(fut.result())
+            finished += 1
+    except Exception as exc:      # TimeoutError（或任何源异常都已在 fetch 内吃掉）
+        print("  [budget] 到点收工：已收 %d/%d 个源（%.0fs）"
+              % (finished, len(SOURCES), time.time() - t0), flush=True)
+    ex.shutdown(wait=False)
     if not fast:
         # Retry every failed source once with a longer budget (big subscription
         # blobs often miss the first 30 s window through the bootstrap proxy).
         left = deadline - time.monotonic()
-        if left < 60:
-            print("  [budget] 首轮已用 %.0fs，剩余 %.0fs，跳过重试轮（避免整轮超时）"
-                  % (time.time() - t0, max(0.0, left)), flush=True)
+        # 2026-12-15：重试轮只看「还剩多少」，没算「跑完要多久」——
+        # 78 个源 8 并发、每个 30s = 首轮最坏 300s；剩下 240s 够 60s×4 批？
+        # 算下来重试最坏还要 600s，于是总时长 900s 撞上父进程 600/240 秒上限被强杀，
+        # 整轮 0 结果（用户看到的就是「harvest.py timed out after 600 seconds」）。
+        # 现在先算最坏耗时，装不下就不重试。
+        import math
+        failed = [r for r in results if not r["body"]]
+        retry_batches = math.ceil(len(failed) / 8.0) if failed else 0
+        retry_timeout = int(max(20, min(60, (left - 10) / max(1, retry_batches))))
+        needed = retry_batches * retry_timeout
+        if not failed:
+            print("  [budget] 首轮全部成功，无需重试", flush=True)
+        elif left < 30 or needed > max(0.0, left - 10):
+            print("  [budget] 首轮已用 %.0fs，剩余 %.0fs；重试 %d 批最坏需 %ds，装不下，跳过重试轮"
+                  % (time.time() - t0, max(0.0, left), retry_batches, needed), flush=True)
         else:
-            retry_timeout = int(max(20, min(60, left - 20)))
             with ThreadPoolExecutor(max_workers=8) as ex:
                 results = list(ex.map(
                     lambda r: r if r["body"] else
@@ -276,6 +301,15 @@ def main():
     from collections import Counter
     print(f"\nunique candidates: {len(items)}  proxies={len(proxies)} {dict(Counter(p['proto'] for p in proxies))} nodes={len(nodes)}")
     print(f"elapsed {time.time()-t0:.1f}s -> candidates.jsonl")
+    # 结果已落盘。没收完的线程不要拖住进程（ThreadPoolExecutor 的线程是非 daemon 的，
+    # 正常 return 会等它们全部结束 -> 又变成「卡到父进程超时」）。
+    try:
+        if not all(f.done() for f in futures):
+            sys.stdout.flush()
+            sys.stderr.flush()
+            os._exit(0)
+    except NameError:
+        pass
     return 0
 
 
