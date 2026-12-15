@@ -430,6 +430,7 @@ def main():
             log(f"no cap: all {len(nodes)} reachable nodes enter the delay test"
                 + (f" (budget {args.budget:.0f}s)" if args.budget else ""))
         # delay test in one instance
+        nodes = sorted(nodes, key=lambda n: (n.get("tcp_ms") or 1e9))[:1500]
         path, nodes = prepare(nodes, 2160, 2161, 9089)
         log(f"config ok with {len(nodes)} outbounds")
         proc = start_singbox(path, extra=9)
@@ -440,7 +441,12 @@ def main():
             N.API = "http://127.0.0.1:9089"
             tags = [n["outbound"]["tag"] for n in nodes]
             log(f"delay-testing {len(tags)} nodes")
-            _deadline = (time.time() + args.budget) if args.budget else None
+            # 2026-12-15：延迟阶段原来拿走了**全部**预算（18,803 颗 × 预算 420s），
+            # 结果深测阶段只剩 0 秒，node_deep.json 写出 0 行 —— 用户重扫完等于没有
+            # 任何速度数据，配置只能退回静态偏好。现在延迟阶段只拿 45% 预算，
+            # 且只测前 1500 颗（按 TCP 延迟排序里最快的那些）。
+            _delay_budget = (args.budget * 0.45) if args.budget else 0
+            _deadline = (time.time() + _delay_budget) if args.budget else None
             delays = N.delay_batched(tags, 8000, 120, deadline=_deadline)
             alive = []
             for n in nodes:
