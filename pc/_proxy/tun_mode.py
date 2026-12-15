@@ -1061,7 +1061,7 @@ def repair_config(cfg, err, rounds=4):
     return cfg, dropped, out
 
 
-def _all_exits_dead(limit=3, timeout=3.0):
+def _all_exits_dead(limit=64, timeout=2.0):
     """配置里的出口节点是否**全部**连不上（TCP 层）。
 
     返回空串表示「至少有一个能连」，返回文字表示全死（附带探了哪几颗）。
@@ -1080,20 +1080,28 @@ def _all_exits_dead(limit=3, timeout=3.0):
             servers.append((tag, str(server), int(port)))
     if not servers:
         return ""
+    # 2026-12-15 21:56：原来只测前 3 颗（g0/g1/g2），三颗都死了就打印
+    # 「出口全部不可用」并中止启动 —— 而配置里 g4~g9 有 5 颗是通的。
+    # 采样 3 颗得出的「全部」是假的，用户直接没网。
+    # 现在并发测**全部**（最多 limit 颗），任意一颗通就放行。
     servers = servers[:limit]
-    alive = []
-    for tag, server, port in servers:
-        probe = socket.socket()
-        probe.settimeout(timeout)
+    from concurrent.futures import ThreadPoolExecutor
+
+    def probe_one(item):
+        tag, server, port = item
+        sock = socket.socket()
+        sock.settimeout(timeout)
         try:
-            if probe.connect_ex((server, port)) == 0:
-                alive.append(tag)
+            return tag if sock.connect_ex((server, port)) == 0 else None
         except Exception:
-            pass
+            return None
         finally:
-            probe.close()
-        if alive:
-            return ""      # 有一个活着就继续走正常流程
+            sock.close()
+
+    with ThreadPoolExecutor(max_workers=min(16, max(1, len(servers)))) as ex:
+        for hit in ex.map(probe_one, servers):
+            if hit:
+                return ""      # 有一颗活着就继续走正常流程
     return "、".join("%s=%s:%s" % s for s in servers)
 
 
