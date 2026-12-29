@@ -18,6 +18,7 @@
 <img alt="release" src="https://img.shields.io/github/v/release/gedouluhui/pc-phone-proxy?label=release">
 <img alt="license" src="https://img.shields.io/badge/license-MIT-blue">
 <img alt="platform" src="https://img.shields.io/badge/platform-Windows%20%7C%20Android-lightgrey">
+<img alt="OpenSSF Scorecard" src="https://api.securityscorecards.dev/projects/github.com/gedouluhui/pc-phone-proxy/badge">
 </p>
 
 **当前版本**：手机端 **v4.0.0（versionCode 13，target SDK 36）** / 电脑端 **v4.0.0 安装版与便携版**。Windows 新增最小权限 TUN broker、安装哈希/ACL 核验、DPAPI+Bearer 控制面、原子配置切换、托盘与验签更新暂存；Android 新增 Keystore 凭据加密、DNS 固定 HTTPS 订阅、签名源清单、订阅 CRUD、节点搜索/协议筛选/收藏、按应用分流与取消安全的生命周期。公开发版仍不内置节点。**当前离线构建与 CI 回归通过不等于真机验收；Windows TUN/UAC/升级卸载、Android 真机 VPN/Keystore/网络切换/泄漏/续航仍需按清单实测，正式发布还需非演示签名与 Windows 代码签名。**
