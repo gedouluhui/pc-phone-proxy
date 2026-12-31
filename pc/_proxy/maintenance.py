@@ -31,6 +31,21 @@ import ai_exit_guard
 import control_api
 
 
+def _safe_console_stream():
+    """Never abort a maintenance round with UnicodeEncodeError on cp1252 pipes."""
+    import sys as _sys
+    for _s in (getattr(_sys, "stdout", None), getattr(_sys, "stderr", None)):
+        _rc = getattr(_s, "reconfigure", None)
+        if callable(_rc):
+            try:
+                _rc(errors="replace")
+            except Exception:
+                pass
+
+
+_safe_console_stream()
+
+
 @dataclasses.dataclass(frozen=True)
 class MaintenanceResult:
     mode: str
