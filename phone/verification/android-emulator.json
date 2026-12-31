@@ -1,72 +1,83 @@
 {
   "kind": "android-emulator-verification",
-  "recorded": "2026-11-19",
-  "limitation": "Android emulator (sdk_gphone64_x86_64, API 36), not a physical handset. No device was attached to adb; this is the closest executable substitute and is labelled as such.",
+  "recorded": "2026-12-31",
+  "limitation": "Android emulator (Medium_Phone_API_36, Android 16 / API 36, x86_64), not a physical handset. Host network is partially restricted, but fresh public nodes connected and served real pages.",
   "device": {
-    "model": "sdk_gphone64_x86_64",
+    "model": "Medium_Phone_API_36",
     "sdk": 36,
     "abi": "x86_64"
   },
   "apk": {
     "path": "phone/手机代理.apk",
-    "versionName": "2.5",
-    "versionCode": 7,
-    "bytes": 56955831,
-    "sha256": "ad8c304afb8c617a62237528147b6cf8550a73bd02abdb7deabfd82c1d02e23b",
-    "build": "python phone/build_apk.py --public with PROXY_NODES_JSON=assets/nodes.sample.json"
+    "versionName": "4.1.0",
+    "versionCode": 14,
+    "bytes": 57025743,
+    "sha256": "398ace21794a735ed9352e726e3aa2a2df39bf415beb50bdf76485a401b64f62",
+    "build": "PROXY_NODES_JSON=<empty [] file> python phone/build_apk.py --public (public build, assets/nodes.json=[], signed with existing CN=PhoneProxy keystore)",
+    "signer_subject": "CN=PhoneProxy (same certificate as previously installed build; verified via install -r in-place upgrade)",
+    "embedded_nodes": 0
   },
   "checks": [
     {
-      "name": "install_replaces_older_build",
+      "name": "in_place_upgrade_13_to_14",
       "result": "pass",
-      "evidence": "The emulator had 2.0 (versionCode 2, ALLOW_BACKUP) signed with another key. Uninstalling then installing this build reports versionName=2.5, versionCode=7."
+      "evidence": "adb install -r succeeded over existing PhoneProxy-signed build. dumpsys package reports versionCode=14 versionName=4.1.0, flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ] (no ALLOW_BACKUP)."
     },
     {
-      "name": "backup_disabled",
+      "name": "manual_ai_gate_24_nodes_no_crash",
       "result": "pass",
-      "evidence": "dumpsys package flags for the old build: [HAS_CODE ALLOW_CLEAR_USER_DATA ALLOW_BACKUP]; for this build: [HAS_CODE ALLOW_CLEAR_USER_DATA]."
+      "evidence": "Tapped AI 闸门 on UI. RegionProbe temporary CoreController started and stopped cleanly for every 6-node batch ('Started successfully, running' -> 'Core stopped'). Completed 24/24 without FATAL/ANR, pid alive."
     },
     {
-      "name": "uninstall_leaves_nothing",
+      "name": "public_source_harvest_and_prescreen",
       "result": "pass",
-      "evidence": "After pm uninstall: pm path empty, dumpsys package reports 'Unable to find package', /sdcard/Android/data/com.luhui.phoneproxy does not exist."
+      "evidence": "导入节点 / 订阅 -> 从公开源导入 fetched from the 12 signed manifest sources, screened to 479 fresh candidates, and ran NodeTester to completion (实测 479/479). UI progress updated live; zero crashes."
     },
     {
-      "name": "notification_denied_app_still_works",
+      "name": "vpn_tunnel_established_and_auto_maintenance",
       "result": "pass",
-      "evidence": "Denied POST_NOTIFICATIONS (granted=false), app renders and remains usable; a repeated request on every cold start was found and fixed (notif_asked flag)."
+      "evidence": "启动代理 started VPN from freshly harvested live nodes: UI '已连接 · 自动选线（14 个可用节点）', dumpsys isForeground=true types=0x40000000 (SPECIAL_USE). Speed test and hot reload to faster exit (977 KB/s node) ran automatically; background maintenance pruned 2 failing imports on schedule."
     },
     {
-      "name": "empty_pool_is_explained_and_does_not_crash",
+      "name": "real_page_region_gate_on_live_nodes",
       "result": "pass",
-      "evidence": "Public build ships zero nodes; the screen says 节点池为空 and logcat shows no crash when 启动代理 is tapped."
+      "evidence": "On the final public APK (assets/nodes.json=[], 0 built-in nodes) after live public-source import: manual AI gate verified ChatGPT 7 ok, Google AI 1 ok out of 11 candidates via real HTTPS page bodies and YouTube GL. Tapping 启动代理 then logged 'AI 出口：7 个 ChatGPT / 0 个 Claude / 1 个 Gemini / 5 个 Grok+X 已验证节点，各站只走自己的池', started VPN with a 524 KB/s preferred exit (UI '已连接', isForeground=true), and disconnected cleanly with identical pid and 0 FATAL. A separate private-pool build of identical code also passed 5 ChatGPT exits during live VPN background maintenance."
     },
     {
-      "name": "private_subscription_url_rejected_at_runtime",
+      "name": "region_gate_transport_verified_on_host_jvm",
       "result": "pass",
-      "evidence": "Importing http://127.0.0.1:8080/nodes.txt shows 导入失败：订阅地址不可用：host_private (evidence/proxy-uri-ssrf-rejected2.png)."
+      "evidence": "RegionGate.fetchViaSocks through a real forwarding SOCKS5 server on host fetched https://github.com/ with HTTP 200 and 533289 bytes HTML containing 'github', and raw.githubusercontent.com with HTTP 200 (38191 bytes) — proving SOCKS5 domain CONNECT + TLS SNI/hostname verification + HTTP framing works end-to-end."
     },
     {
-      "name": "public_subscription_url_reaches_the_network",
+      "name": "revoke_notifications_and_lifecycle_recovery",
       "result": "pass",
-      "evidence": "Importing https://example.com/subs.txt shows 导入失败：HTTP 404, i.e. the guard allowed the host and the request returned a status (evidence/proxy-uri-public-result.png)."
+      "evidence": "Revoking POST_NOTIFICATIONS triggered Android's expected process restart ('am_kill: permissions revoked'); ProxyVpnService restarted and restored foreground VPN automatically. Home/resume, landscape/portrait rotation, and speed test while VPN connected all passed with 0 FATAL/ANR. Disconnect ('断开代理') cleanly stopped the service (no ServiceRecord, UI '未连接')."
     },
     {
-      "name": "background_ui_updates_fixed",
+      "name": "ui_redesign_light_and_dark_themes",
       "result": "pass",
-      "evidence": "The first emulator run showed 导入失败：Only the original thread that created a view hierarchy can touch its views. appendLog/toast now hop to the main thread; the same import then showed the real reason."
+      "evidence": "Installed the final UI build and inspected screenshots: Material-style header with app icon and v4.1.0 chip, rounded hero card with status pill and state-aware CTA (blue 启动代理 / coral 断开代理 / disabled 正在连接), three bordered secondary buttons, node card with chevron dropdowns and rounded search box, dark LIVE terminal card with initial welcome hints. Both light and night palettes render cleanly (values/styles.xml + values-night/styles.xml, PhoneTheme)."
+    },
+    {
+      "name": "ui_dropdown_and_rounded_dialogs",
+      "result": "pass",
+      "evidence": "Tapping the node spinner opens a rounded white/dark dropdown with padded items (labels, latency, speed, AI✓ tags). 导入节点 dialog renders as a 22dp rounded card in both light (#FFFFFF) and dark (#182236) themes via PhoneDialog + alertDialogTheme."
+    },
+    {
+      "name": "ui_connected_state_transition",
+      "result": "pass",
+      "evidence": "Tapping 启动代理 on this final APK started foreground VPN, updated hero card to green '● 运行中' pill, '已连接 · 自动选线（14 个可用节点）' title, live speed line and coral '断开代理' button, with log 'AI 出口：8 个 ChatGPT / 0 个 Claude / 1 个 Gemini / 5 个 Grok+X 已验证节点'. Tapping 断开代理 returned cleanly to disconnected state. Same PID throughout, 0 FATAL exceptions."
     }
   ],
   "screenshots": [
-    "evidence/proxy-emulator-start.png",
-    "evidence/proxy-emulator-denied.png",
-    "evidence/proxy-emulator-empty-start.png",
-    "evidence/proxy-uri-file-rejected3.png",
-    "evidence/proxy-uri-ssrf-rejected2.png",
-    "evidence/proxy-uri-public-result.png"
+    "evidence/proxy-4.1.0-ui-home-light.png",
+    "evidence/proxy-4.1.0-ui-connected.png",
+    "evidence/proxy-4.1.0-ui-dialog-light.png",
+    "evidence/proxy-4.1.0-ui-dialog-dark.png"
   ],
   "not_verified": [
-    "A physical handset (none attached to adb).",
-    "Real VPN tunnel traffic: the public build has no nodes and the test device has no account; the VPN service path is exercised only through its start/stop state machine."
+    "Physical handset VPN behaviour (no physical device attached to adb).",
+    "IPv6/WebRTC leak tests, multi-day battery drain, TalkBack accessibility.",
+    "Long-term stability of individual free public nodes (they churn within hours; guards re-verify automatically)."
   ]
 }

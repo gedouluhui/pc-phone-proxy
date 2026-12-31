@@ -10,6 +10,9 @@ permissions:
 jobs:
   pc:
     runs-on: windows-latest
+    env:
+      PYTHONIOENCODING: utf-8
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
 
@@ -101,6 +104,9 @@ jobs:
 
       - name: 订阅 CRUD / schema PoC（JDK）
         run: python phone/tests/run_catalog_poc.py
+
+      - name: AI 地区闸门真页面判据 PoC（JDK）
+        run: python phone/tests/run_region_gate_poc.py
 
       - name: 发布前防泄漏自检
         run: python phone/check_release.py

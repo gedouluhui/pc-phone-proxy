@@ -1,0 +1,10 @@
+{
+  "kind": "region-gate-poc",
+  "jdk": "jdk-17",
+  "sources": [
+    "src/com/luhui/phoneproxy/RegionGate.java"
+  ],
+  "cases": 24,
+  "passed": 24,
+  "failed": 0
+}

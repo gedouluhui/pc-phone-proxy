@@ -958,7 +958,8 @@ def render_report():
     if not browser_tbl:
         browser_tbl = "<tr><td colspan='4' class='note'>未跑真机浏览器实测</td></tr>"
     mode_txt = ("分流 PAC（按站点选出口）" if mode == "pac" else
-                "单一代理（所有站点同一个出口）" if mode == "static" else "—")
+                "单一代理（所有站点同一个出口）" if mode == "static" else
+                "TUN 全局隧道（含 AI 守护）" if mode == "tun" else "—")
     cg = None
     for g in gates:
         if g.get("endpoint") == gen_ep:
@@ -972,66 +973,118 @@ def render_report():
     else:
         cg_txt, cg_note = "未测", "本次未跑闸门"
 
+    cg_ok = cg is not None and cg.get("verdict") == "ok"
+    cg_cls = "ok" if cg_ok else ("bad" if cg else "warn")
+
+    def chip(text, kind="ok"):
+        return f"<span class='chip {kind}'>{e(text)}</span>"
+
+    # Wrap gate verdict cells in visual chips while keeping the legacy td classes.
+    gate_tbl_chip = ""
+    for g in gates:
+        cells = ""
+        for n in GATE_NAMES:
+            s = (g.get("sites") or {}).get(n) or {}
+            v = s.get("verdict", "?")
+            kind = {"ok": "ok", "cf": "warn", "region": "warn", "redirect": "warn"}.get(v, "bad")
+            cls = {"ok": "g-ok", "cf": "g-cf", "region": "g-cf", "redirect": "g-cf"}.get(v, "g-bad")
+            cells += (f"<td class='{cls}'>{chip(str(v), kind)}"
+                      f"<span class='c'>{e(s.get('code',''))}</span></td>")
+        tag = ("通用" if g.get("general") else "") + ("/快速" if g.get("fast") else "")
+        tag_html = f"<span class='tag'>{e(tag)}</span>" if tag else "—"
+        gate_tbl_chip += f"<tr><td class='mono'>{e(g.get('endpoint', '—'))}</td><td>{tag_html}</td>{cells}</tr>"
+    if gate_tbl_chip:
+        gate_tbl = gate_tbl_chip
+
     html = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; img-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
 <title>代理实测与选用报告</title>
 <style>
-:root{{--bg:#0b0f14;--card:#121924;--line:#1f2b3a;--tx:#e6edf6;--dim:#8aa0b8;--ok:#3ddc97;--bad:#ff6b6b;--acc:#5aa9ff}}
-*{{box-sizing:border-box}} body{{margin:0;background:linear-gradient(180deg,#0b0f14,#0d141d 60%);color:var(--tx);
-font:14px/1.6 "Segoe UI","Microsoft YaHei",system-ui,sans-serif;padding:28px}}
-h1{{font-size:22px;margin:0 0 4px}} h2{{font-size:15px;color:var(--dim);font-weight:600;margin:26px 0 10px;letter-spacing:.03em}}
-.wrap{{max-width:1100px;margin:0 auto}}
-.hero{{display:grid;grid-template-columns:1.4fr 1fr 1fr 1fr;gap:14px;margin-top:18px}}
-.card{{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px 18px}}
-.card .k{{color:var(--dim);font-size:12px;letter-spacing:.06em;text-transform:uppercase}}
-.card .v{{font-size:20px;font-weight:650;margin-top:6px}}
-.win{{border-color:#2b6a52;box-shadow:0 0 0 1px #234d3d inset}}
-.win .v{{color:var(--ok)}}
-table{{width:100%;border-collapse:collapse;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}}
-th,td{{padding:9px 12px;text-align:left;border-bottom:1px solid var(--line);font-size:13px}}
-th{{color:var(--dim);font-weight:600;background:#0f1620}}
-tr.bad td{{color:#a9606a}} tr.chosen td{{background:#12261f}}
-td.g-ok{{color:#3ddc97;font-weight:600}} td.g-bad{{color:#ff6b6b}}
-td.g-cf{{color:#e8c268}} td .c{{color:#6f849c;font-size:11px;margin-left:4px}}
-.note{{color:var(--dim);font-size:12px;margin-top:10px}}
-.badge{{display:inline-block;padding:1px 8px;border-radius:99px;background:#16324a;color:#8fc6ff;font-size:12px;margin-left:6px}}
+:root{{--bg:#0B1220;--bg2:#0E1728;--card:#131E31;--card2:#17243A;--line:#22314B;--tx:#E6EDF7;--dim:#94A3B8;
+--ok:#34D399;--ok-bg:#0E352B;--bad:#FB7185;--bad-bg:#3B1722;--warn:#FBBF24;--warn-bg:#3A2A0D;--acc:#60A5FA;--acc-bg:#162C52}}
+*{{box-sizing:border-box}}
+body{{margin:0;background:radial-gradient(1200px 500px at 80% -10%,#162A4A 0%,transparent 60%),linear-gradient(180deg,var(--bg),var(--bg2) 70%);color:var(--tx);
+font:14px/1.65 "Inter","Segoe UI","PingFang SC","Microsoft YaHei",system-ui,sans-serif;padding:32px 28px 48px}}
+.wrap{{max-width:1240px;margin:0 auto}}
+.topbar{{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;padding-bottom:20px;border-bottom:1px solid var(--line)}}
+.brand{{display:flex;align-items:center;gap:14px}}
+.mark{{width:40px;height:40px;border-radius:12px;background:linear-gradient(135deg,#3B82F6,#2563EB);display:flex;align-items:center;justify-content:center;font-weight:800;font-size:18px;color:#fff;box-shadow:0 6px 20px rgba(37,99,235,.35)}}
+h1{{font-size:22px;font-weight:700;margin:0;letter-spacing:-.01em}}
+.sub{{color:var(--dim);font-size:12px;margin-top:2px}}
+.pill{{display:inline-flex;align-items:center;gap:6px;padding:5px 12px;border-radius:999px;background:var(--card);border:1px solid var(--line);color:var(--dim);font-size:12px}}
+.hero{{display:grid;grid-template-columns:repeat(auto-fit,minmax(235px,1fr));gap:16px;margin-top:22px}}
+.card{{background:linear-gradient(180deg,var(--card),#111B2C);border:1px solid var(--line);border-radius:16px;padding:18px 20px;position:relative}}
+.card .k{{color:var(--dim);font-size:12px;font-weight:600;letter-spacing:.06em;text-transform:uppercase}}
+.card .v{{font-size:22px;font-weight:700;margin-top:8px;letter-spacing:-.02em;line-height:1.3}}
+.card .note{{margin-top:10px;line-height:1.7}}
+.win{{border-color:#1F6F56;background:linear-gradient(160deg,#12332B,#111B2C)}}
+.win .k{{color:#6EE7B7}} .win .v{{color:var(--ok)}}
+.ok{{color:var(--ok)}} .bad{{color:var(--bad)}} .warn{{color:var(--warn)}}
+.note{{color:var(--dim);font-size:12px}}
+.mono{{font-family:ui-monospace,Consolas,"SFMono-Regular",monospace;font-size:12.5px}}
+.panel{{background:var(--card);border:1px solid var(--line);border-radius:16px;margin-top:22px;overflow:hidden}}
+.panel-h{{padding:16px 20px;border-bottom:1px solid var(--line);display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}}
+h2{{font-size:15px;color:var(--tx);font-weight:700;margin:0}}
+.tbl{{overflow-x:auto}}
+table{{width:100%;border-collapse:collapse}}
+th,td{{padding:11px 10px;text-align:left;border-bottom:1px solid rgba(34,49,75,.65);font-size:13px;white-space:nowrap}}
+th{{color:var(--dim);font-weight:600;background:rgba(11,18,32,.55);font-size:12px}}
+tr:last-child td{{border-bottom:none}}
+tbody tr{{transition:background .12s}}
+tr.bad td{{color:#9DA8BC}} tr.chosen td{{background:rgba(52,211,153,.08)}}
+td.g-ok{{}} td.g-bad{{}} td.g-cf{{}}
+.c{{color:#6B7D94;font-size:11px;margin-left:6px}}
+.chip{{display:inline-block;padding:2px 10px;border-radius:999px;font-size:12px;font-weight:600;min-width:42px;text-align:center}}
+.chip.ok{{background:var(--ok-bg);color:var(--ok)}}
+.chip.bad{{background:var(--bad-bg);color:var(--bad)}}
+.chip.warn{{background:var(--warn-bg);color:var(--warn)}}
+.tag{{display:inline-block;padding:2px 9px;border-radius:8px;background:var(--acc-bg);color:var(--acc);font-size:11.5px;font-weight:600}}
+.foot{{color:var(--dim);font-size:12px;margin-top:22px;line-height:1.8}}
+.alert-box{{margin:20px 0 0;padding:14px 16px;border-left:4px solid var(--bad);border-radius:12px;background:var(--bad-bg);color:#FECDD3;white-space:pre-wrap;font-size:13px}}
+@media(max-width:640px){{body{{padding:18px 12px 32px}} .hero{{grid-template-columns:1fr 1fr}} .card .v{{font-size:18px}}}}
 </style></head><body>
 <div class="wrap">
-<h1>代理实测与选用报告</h1>
-<div class="note">生成时间 {e(act.get('at', '') if act else last.get('at', ''))} · 测试目标 gstatic/generate_204 + speed.cloudflare.com 1&nbsp;MB ·
-一轮 {e(last.get('secs', 0))}s · 公开池存活 {pool_n}</div>
+<div class="topbar">
+  <div class="brand"><div class="mark">代</div><div><h1>代理实测与选用报告</h1>
+  <div class="sub">生成时间 {e(act.get('at', '') if act else last.get('at', ''))} · 公开池存活 {pool_n} · 一轮 {e(last.get('secs', 0))}s</div></div></div>
+  <div class="pill">离线本地报告 · 不外发数据</div>
+</div>
 <div class="hero">
-  <div class="card win"><div class="k">当前模式</div><div class="v">{mode_txt}</div>
-    <div class="note">ChatGPT / Claude → {e(gen_ep)}<br>Google / GitHub / HF → {e(fast_ep)}<br>Reddit → 香港线 2086<br>Kaggle → 直连</div></div>
-  <div class="card"><div class="k">ChatGPT 闸门</div><div class="v">{e(cg_txt)}</div>
+  <div class="card win"><div class="k">当前运行模式</div><div class="v">{mode_txt}</div>
+    <div class="note">ChatGPT / Claude → <span class="mono">{e(gen_ep)}</span><br>Google / GitHub / HF → <span class="mono">{e(fast_ep)}</span><br>Reddit → 香港线 2086 · Kaggle → 直连</div></div>
+  <div class="card"><div class="k">ChatGPT 地区闸门</div><div class="v {cg_cls}">{e(cg_txt)}</div>
     <div class="note">{e(cg_note)}</div></div>
-  <div class="card"><div class="k">最快下载</div><div class="v">{fmt_speed(speed)}</div>
+  <div class="card"><div class="k">最快下载吞吐</div><div class="v">{fmt_speed(speed)}</div>
     <div class="note">{fmt_ms(winner.get('ttfb_ms') if winner else None)} 首字节 · 上传 {up_txt}</div></div>
-  <div class="card"><div class="k">真机浏览器</div><div class="v">{b_ok}/{len(brows) if brows else 0} 站点 200</div>
+  <div class="card"><div class="k">真机浏览器验证</div><div class="v">{b_ok}/{len(brows) if brows else 0} 站点 200</div>
     <div class="note">{e(bc.get('browser','') or '未测')} · {e(bc.get('at','') or '—')}</div></div>
 </div>
-<div class="note" style="margin-top:14px">改造前：{e(prev_txt)}。{e(geph_txt)}{e(ratio_txt)}。启用后复验：{e(ver_txt)}（{e(ver_note)}）。</div>
-<h2>站点闸门：同一个代理逐站实测</h2>
-<table><tr><th>代理出口</th><th>判定</th><th>ChatGPT</th><th>会话API</th><th>Claude</th><th>Kaggle</th><th>Google</th><th>GitHub</th><th>HF</th></tr>{gate_tbl}</table>
-<div class="note">要当"通用出口"必须 ChatGPT 返回 200 且页面 &gt;50KB；要当"快速出口"必须 Google/GitHub/HF 全可达（Kaggle 走直连，不参与判定）。
-region = 地区被封，cf = Cloudflare 人机挑战（浏览器通常能过），blocked = 源站拒绝该出口 IP。</div>
-<h2>真机浏览器实测（Edge 走系统代理/PAC，非 curl）</h2>
-<table><tr><th>站点</th><th>状态</th><th>耗时</th><th>页面标题</th></tr>{browser_tbl}</table>
-<h2>本轮尝试的全部候选</h2>
-<table><tr><th>#</th><th>候选</th><th>协议</th><th>延迟</th><th>下载</th><th>结果</th></tr>{tr}</table>
-<h2>历史试验</h2>
-<table><tr><th>时间(UTC)</th><th>候选数</th><th>可用</th><th>耗时</th></tr>{hist_rows}</table>
-<div class="note">判据：同一轮里必须通过 204 检查且 1&nbsp;MB 下载成功；按 速度×本地加成 - 延迟惩罚 排序，取第一。
-公开池来自 GitHub 公开列表（TheSpeedX / monosans / vakhov / proxifly / jetkai 等），每轮重测，失效即淘汰。</div>
+<div class="foot">对比基线：{e(prev_txt)}。{e(geph_txt)}{e(ratio_txt)}。启用后复验：{e(ver_txt)}（{e(ver_note)}）。</div>
+<div class="panel">
+  <div class="panel-h"><h2>站点闸门：同一个代理逐站实测</h2><span class="note">地区封锁与限流单独标记</span></div>
+  <div class="tbl"><table><tr><th>代理出口</th><th>角色</th><th>ChatGPT</th><th>会话API</th><th>Claude</th><th>Kaggle</th><th>Google</th><th>GitHub</th><th>HF</th></tr>{gate_tbl}</table></div>
+  <div class="panel-h" style="border-top:1px solid var(--line);border-bottom:none;padding-top:12px;padding-bottom:12px"><span class="note">要当“通用出口”须 ChatGPT 返回 200 且页面 &gt;50KB；region = 地区被封，cf = Cloudflare 挑战（浏览器通常能过），blocked = 源站拒绝该 IP。</span></div>
+</div>
+<div class="panel">
+  <div class="panel-h"><h2>真机浏览器实测（Edge 走系统代理/PAC，非 curl）</h2><span class="note">页面标题仅作可达性参考</span></div>
+  <div class="tbl"><table><tr><th>站点</th><th>状态</th><th>耗时</th><th>页面标题</th></tr>{browser_tbl}</table></div>
+</div>
+<div class="panel">
+  <div class="panel-h"><h2>本轮尝试的全部候选</h2><span class="note">按综合评分排序</span></div>
+  <div class="tbl"><table><tr><th>#</th><th>候选</th><th>协议</th><th>延迟</th><th>下载</th><th>结果</th></tr>{tr}</table></div>
+</div>
+<div class="panel">
+  <div class="panel-h"><h2>历史试验</h2><span class="note">最近 8 轮</span></div>
+  <div class="tbl"><table><tr><th>时间(UTC)</th><th>候选数</th><th>可用</th><th>耗时</th></tr>{hist_rows}</table></div>
+</div>
+<div class="foot">判据：同一轮里必须通过 204 检查且 1 MB 下载成功；按 速度×本地加成 − 延迟惩罚 排序取第一。
+公开池来自 GitHub 公开列表（TheSpeedX / monosans / vakhov / proxifly / jetkai 等），自动维护每 60 分钟重抓换血。</div>
 </div></body></html>"""
     if alert:
-        banner = ('<div style="margin:14px 0;padding:10px 14px;border-left:4px solid #c0392b;'
-                  'background:#fdf0ee;white-space:pre-wrap;font-size:14px">'
-                  '<b>自动维护异常</b>\n' + e(alert) + '</div>')
-        html = html.replace("<h1>代理实测与选用报告</h1>",
-                            "<h1>代理实测与选用报告</h1>" + banner, 1)
+        banner = '<div class="alert-box"><b>自动维护异常</b>\n' + e(alert) + '</div>'
+        html = html.replace("</div></body></html>", banner + "</div></body></html>", 1)
     with io.open(REPORT, "w", encoding="utf-8", newline="\n") as f:
         f.write(html)
     return REPORT

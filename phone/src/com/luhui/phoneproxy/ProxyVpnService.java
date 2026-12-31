@@ -28,6 +28,8 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
 import libv2ray.CoreCallbackHandler;
@@ -136,6 +138,15 @@ public class ProxyVpnService extends VpnService {
     private volatile long fallbackScore = Long.MAX_VALUE / 4;
     /** 当前配置里是否有 AI 合格出口（cg-balancer）。 */
     private volatile boolean configHasCg = false;
+    /** 当前配置里各 AI 站各自的合格池是否存在（不再用「任一池有」代表全部）。 */
+    private volatile boolean configHasChatgpt = false;
+    private volatile boolean configHasClaude = false;
+    private volatile boolean configHasGoogle = false;
+    /** 定期全量抓取公开源的间隔（与 NodePool.REFRESH_MIN_GAP_MS 配合）。 */
+    private static final long HARVEST_INTERVAL_MS = 90L * 60 * 1000;
+    private static final String KEY_LAST_PUBLIC_HARVEST = "last_public_harvest_at";
+    /** 单批（最多 6 个候选并发）真页面探测的时间预算。 */
+    private static final long GATE_BATCH_BUDGET_MS = 75000L;
     /** 每轮测速最多测几个节点（Wi-Fi / 计费网络）。 */
     private static final int SPEED_TOP_WIFI = 10;
     private static final int SPEED_TOP_METERED = 4;
@@ -318,17 +329,18 @@ public class ProxyVpnService extends VpnService {
                     .putString(KEY_LAST_GOOD, best.key).apply();
             String fallback = "proxy-" + best.tag;
 
-            int gated = 0, chatgptN = 0, claudeN = 0, grokN = 0;
+            int gated = 0, chatgptN = 0, claudeN = 0, grokN = 0, googleN = 0;
             for (ConfigBuilder.Node n : members) {
                 if (n.cg) { gated++; chatgptN++; }
                 if (n.cc) { gated++; claudeN++; }
                 if (n.cr) { gated++; grokN++; }
+                if (n.gg) googleN++;
             }
             if (gated == 0) {
                 log("AI 出口还没验证：ChatGPT/Claude 先走通用出口，后台验证完成后自动切换。");
             } else {
                 log("AI 出口：" + chatgptN + " 个 ChatGPT / " + claudeN + " 个 Claude / "
-                        + grokN + " 个 Grok+X 已验证节点，各站只走自己的池");
+                        + googleN + " 个 Gemini / " + grokN + " 个 Grok+X 已验证节点，各站只走自己的池");
             }
 
             String config = ConfigBuilder.fullConfig(members, selection, fallback,
@@ -384,9 +396,17 @@ public class ProxyVpnService extends VpnService {
                 memberKeys.clear();
                 for (ConfigBuilder.Node n : members) memberKeys.add(n.key);
             }
-            boolean anyCg = false;
-            for (ConfigBuilder.Node n : members) if (n.cg || n.cc || n.cr) anyCg = true;
-            configHasCg = anyCg;   // 任一 AI 站有合格出口即视为「配置里已有 AI 分组」
+            boolean anyCg = false, anyChatgpt = false, anyClaude = false, anyGoogle = false;
+            for (ConfigBuilder.Node n : members) {
+                if (n.cg) { anyCg = true; anyChatgpt = true; }
+                if (n.cc) { anyCg = true; anyClaude = true; }
+                if (n.cr) anyCg = true;
+                if (n.gg) anyGoogle = true;
+            }
+            configHasCg = anyCg;
+            configHasChatgpt = anyChatgpt;
+            configHasClaude = anyClaude;
+            configHasGoogle = anyGoogle;
             fallbackKey = best.key;
             fallbackScore = NodePool.score(NodeHealth.get(this, best.key), System.currentTimeMillis());
             ConfigBuilder.Node sel = ConfigBuilder.find(members, selection);
@@ -491,9 +511,10 @@ public class ProxyVpnService extends VpnService {
                 if (control.isCancelled() || gen != maintGen.get() || state != STATE_RUNNING) return;
                 speedAndMaybeReload(gen, "连接后测速", control);
                 if (control.isCancelled() || gen != maintGen.get() || state != STATE_RUNNING) return;
-                if (!configHasCg && NodePool.autoGateDue(this) && !gating) {
+                if ((!configHasChatgpt || !configHasGoogle || NodePool.autoGateDue(this))
+                        && !gating && !control.isCancelled()) {
                     NodePool.markAutoGate(this);
-                    log("自动验证 AI 出口（ChatGPT / Claude），每天最多一次…");
+                    log("自动验证 AI 地区闸门（抓真页面正文 + Google 国家码）…");
                     kickGate(false, true, AUTO_GATE_MAX, control);
                 }
             } catch (Throwable e) {
@@ -585,8 +606,15 @@ public class ProxyVpnService extends VpnService {
         nodes = ConfigBuilder.loadNodes(this);
         List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, nodes);
 
-        if (alive.size() < NodePool.MIN_ALIVE_AUTOREFRESH && NodePool.refreshAllowed(this)) {
-            log("后台维护：可用节点只剩 " + alive.size() + " 个，从公开源补充…");
+        boolean lowPool = alive.size() < NodePool.MIN_ALIVE_AUTOREFRESH;
+        long sinceHarvest = System.currentTimeMillis() - getSharedPreferences(
+                ConfigBuilder.PREFS, MODE_PRIVATE).getLong(KEY_LAST_PUBLIC_HARVEST, 0L);
+        boolean scheduledHarvest = sinceHarvest >= HARVEST_INTERVAL_MS;
+        if ((lowPool || scheduledHarvest) && NodePool.refreshAllowed(this)) {
+            getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE).edit()
+                    .putLong(KEY_LAST_PUBLIC_HARVEST, System.currentTimeMillis()).apply();
+            log(lowPool ? ("后台维护：可用节点只剩 " + alive.size() + " 个，从公开源补充…")
+                    : "后台维护：定期从公开源重扫全网新节点…");
             List<String> logs = new ArrayList<>();
             NodePool.refreshFromPublic(this, logs, MAINT_REFRESH_BUDGET_MS, 0, null,
                     this::notifyNodesChanged, cancel);
@@ -624,6 +652,23 @@ public class ProxyVpnService extends VpnService {
         if (why != null && "auto".equals(currentSelection)) {
             requestReload(why);
             return;
+        }
+        // 定期重验 AI 地区合格池（免费节点几小时就可能被改判地区，不能验一次管一天）
+        if (gen == maintGen.get() && state == STATE_RUNNING && !gating
+                && alive.size() >= 3 && NodePool.autoGateDue(this) && !cancel.isCancelled()) {
+            NodePool.markAutoGate(this);
+            log("后台维护：定期重验 AI 地区合格池（真页面正文 + 国家码）…");
+            int[] gateRes = runGateInline(alive, AUTO_GATE_MAX, cancel);
+            if (!cancel.isCancelled() && gen == maintGen.get() && state == STATE_RUNNING) {
+                NodePool.markAutoGateResult(this, Math.max(gateRes[0], Math.max(gateRes[1], gateRes[2])));
+                boolean gained = (!configHasChatgpt && gateRes[0] > 0)
+                        || (!configHasClaude && gateRes[1] > 0)
+                        || (!configHasGoogle && gateRes[2] > 0);
+                if (gained && "auto".equals(currentSelection)) {
+                    requestReload("AI 地区闸门找到新合格出口", false);
+                    return;
+                }
+            }
         }
         // 出口都还健康：顺带补测过期的带宽（2 小时一次），有明显更优的才重建
         if (gen == maintGen.get() && state == STATE_RUNNING) speedAndMaybeReload(gen, "后台维护", cancel);
@@ -731,6 +776,7 @@ public class ProxyVpnService extends VpnService {
         final TaskControl control = parent != null ? parent : registerTask(new TaskControl());
         final boolean owned = parent == null;
         gating = true;
+        NodePool.markAutoGate(this);
         new Thread(() -> {
             try {
                 if (control.isCancelled()) return;
@@ -742,65 +788,34 @@ public class ProxyVpnService extends VpnService {
                 List<ConfigBuilder.Node> cand = NodePool.aliveFresh(this, nodes);
                 if (cand.isEmpty()) cand = NodePool.sortedForDisplay(this, nodes);
                 final int total = Math.min(cand.size(), max);
-                log("AI 出口验证：" + total + "/" + nodes.size() + " 个节点 × "
-                        + (ConfigBuilder.AI_PROBES.length + ConfigBuilder.CLAUDE_PROBES.length
-                                + ConfigBuilder.GROK_PROBES.length
-                                + ConfigBuilder.GOOGLE_AI_PROBES.length)
-                        + " 个探针（ChatGPT / Claude / Grok+X / Gemini+AI Studio）…");
-                final AtomicInteger done = new AtomicInteger();
-                final AtomicInteger ok = new AtomicInteger();
-                ExecutorService pool = Executors.newFixedThreadPool(4);
-                for (int i = 0; i < total; i++) {
-                    if (control.isCancelled()) break;
-                    final ConfigBuilder.Node n = cand.get(i);
-                    pool.submit(() -> {
-                        if (control.isCancelled()) return;
-                        // ChatGPT/Claude 与 Gemini/AI Studio 是两套独立的地区库，
-                        // 必须分别验证、分别记账，合成一个开关会让一边把另一边踢出局。
-                        // 每个站单独验证、单独记账（2026-12-09）：
-                        // 只过 ChatGPT 的节点不该被派去跑 Claude，也不该因为 Claude 没过就整组进不来。
-                        boolean pass = probeAiGate(n, ConfigBuilder.AI_PROBES, control);
-                        if (control.isCancelled()) return;
-                        boolean claude = probeAiGate(n, ConfigBuilder.CLAUDE_PROBES, control);
-                        if (control.isCancelled()) return;
-                        boolean grok = probeAiGate(n, ConfigBuilder.GROK_PROBES, control);
-                        if (control.isCancelled()) return;
-                        boolean gemini = probeAiGate(n, ConfigBuilder.GOOGLE_AI_PROBES, control);
-                        if (control.isCancelled()) return;
-                        try { ConfigBuilder.saveGate(this, n.key, pass); } catch (Throwable ignored) {}
-                        try { ConfigBuilder.saveClaudeGate(this, n.key, claude); } catch (Throwable ignored) {}
-                        try { ConfigBuilder.saveGrokGate(this, n.key, grok); } catch (Throwable ignored) {}
-                        try { ConfigBuilder.saveGoogleGate(this, n.key, gemini); } catch (Throwable ignored) {}
-                        int d = done.incrementAndGet();
-                        if (pass) ok.incrementAndGet();
-                        Listener l = listener;
-                        if (l != null) l.onGate(n.tag, pass, d, total);
-                        if (d == total) {
-                            log("AI 出口验证完成：合格 " + ok.get() + "/" + total
-                                    + (ok.get() == 0
-                                    ? "。这批节点都过不了地区闸门，换节点源或换网络再试"
-                                    : "。ChatGPT/Claude 只会走这些节点（重连后生效）；Gemini/AI Studio 另用一份合格池"));
-                        }
-                    });
-                }
-                boolean terminated = TaskControl.shutdownAndAwait(control, 15 * 60_000, pool);
-                if (!terminated || control.isCancelled()) return;
-                NodePool.markAutoGateResult(this, ok.get());
-                if (ok.get() > 0 && state == STATE_RUNNING && !configHasCg
-                        && "auto".equals(currentSelection)) {
-                    // 一次进程只允许为「AI 刚刚验证通过」强制重建一次。
-                    // 原来这里把 lastReloadAt 清零再重建，等于每次闸门成功都绕过 8 分钟
-                    // 防抖；只要重建后的配置里仍然没有 cg 节点（configHasCg=false），
-                    // 下一轮闸门又会成功、又清一次 —— 第二个无限循环。
-                    if (reloadOnSuccess && !aiReloadDone) {
-                        aiReloadDone = true;
-                        requestReload("AI 出口已验证", true);
-                    } else if (!reloadOnSuccess) {
-                        log("点「断开」再「启动」或等后台维护，AI 合格出口就会生效");
+                log("AI 地区闸门：" + total + "/" + nodes.size()
+                        + " 个候选，抓取 ChatGPT / Claude / Gemini / AI Studio 真页面与 Google 国家码…");
+                int[] res = runGateInline(cand, max, control);
+                if (control.isCancelled()) return;
+                NodePool.markAutoGateResult(this, Math.max(res[0], Math.max(res[1], res[2])));
+                log("AI 地区闸门完成：ChatGPT 合格 " + res[0] + "，Claude 合格 " + res[1]
+                        + "，Google AI 合格 " + res[2] + "（已验 " + res[3] + "/" + total + "）"
+                        + ((res[0] + res[1] + res[2]) == 0
+                        ? "。这批节点都过不了地区闸门，换节点源或换网络再试"
+                        : "。各站只走自己的合格池"));
+
+                // 任一之前空缺的池这次验出了节点，才需要热切换生效；非 force，受 8 分钟
+                // 最小间隔与 90 秒 3 次熔断约束，绝不会进入「验证→重建→再验证」死循环。
+                boolean gained = (!configHasChatgpt && res[0] > 0)
+                        || (!configHasClaude && res[1] > 0)
+                        || (!configHasGoogle && res[2] > 0);
+                if (state == STATE_RUNNING && "auto".equals(currentSelection) && gained) {
+                    if (reloadOnSuccess) {
+                        requestReload("AI 地区闸门找到新合格出口", false);
+                    } else {
+                        log("已刷新 AI 合格池；下次重连或维护时生效");
                     }
                 }
             } catch (Throwable e) {
-                if (!control.isCancelled()) log("AI 闸门失败：" + e.getMessage());
+                if (!control.isCancelled()) {
+                    Log.w(TAG, "ai gate failed", e);
+                    log("AI 闸门失败：" + (e.getMessage() == null ? e.getClass().getSimpleName() : e.getMessage()));
+                }
             } finally {
                 gating = false;
                 if (owned) unregisterTask(control);
@@ -809,21 +824,70 @@ public class ProxyVpnService extends VpnService {
         }, "ai-gate").start();
     }
 
-    /** 一组探针全部返回 >0 才算过；取消发生在探针之间时立即失败。 */
-    private static boolean probeAiGate(ConfigBuilder.Node n, String[] probes,
-                                       Cancellation cancellation) {
-        if (cancellation.isCancelled()) return false;
+    /**
+     * 在当前线程顺序执行分批真页面探测（每批最多 6 个并发），结果实时写入 ConfigBuilder。
+     * 返回 int[]{chatgptOk, claudeOk, googleOk, tested}。取消发生时立即收尾返回。
+     */
+    private int[] runGateInline(List<ConfigBuilder.Node> cand, int max, Cancellation cancel) {
+        final Cancellation c = cancel == null ? () -> false : cancel;
+        int total = Math.min(cand.size(), Math.max(1, max));
+        int cgOk = 0, ccOk = 0, ggOk = 0, tested = 0;
+        for (int start = 0; start < total; start += RegionProbeRunner.BATCH_SIZE) {
+            if (c.isCancelled()) break;
+            int end = Math.min(total, start + RegionProbeRunner.BATCH_SIZE);
+            List<ConfigBuilder.Node> slice = new ArrayList<>(cand.subList(start, end));
+            List<RegionProbeRunner.Verdict> verdicts = RegionProbeRunner.probeBatch(
+                    this, slice, c, GATE_BATCH_BUDGET_MS);
+            // Grok/X 的非地区延迟探针并行跑（原来串行测，死节点上要 6×20 秒 = 两分钟）
+            final List<Future<Boolean>> grokFutures = new ArrayList<>();
+            ExecutorService grokPool = Executors.newFixedThreadPool(Math.max(1, slice.size()));
+            for (int i = 0; i < slice.size(); i++) {
+                final ConfigBuilder.Node gn = slice.get(i);
+                grokFutures.add(grokPool.submit(() -> probeOutboundDelay(gn, ConfigBuilder.GROK_PROBES, c)));
+            }
+            grokPool.shutdown();
+            for (int i = 0; i < slice.size(); i++) {
+                if (c.isCancelled()) break;
+                ConfigBuilder.Node n = slice.get(i);
+                RegionProbeRunner.Verdict v = i < verdicts.size()
+                        ? verdicts.get(i) : RegionProbeRunner.Verdict.NONE;
+                boolean grok = false;
+                try {
+                    grok = Boolean.TRUE.equals(grokFutures.get(i).get(14, TimeUnit.SECONDS));
+                } catch (Throwable ignored) {}
+                try { ConfigBuilder.saveGate(this, n.key, v.chatgpt); } catch (Throwable ignored) {}
+                try { ConfigBuilder.saveClaudeGate(this, n.key, v.claude); } catch (Throwable ignored) {}
+                try { ConfigBuilder.saveGrokGate(this, n.key, grok); } catch (Throwable ignored) {}
+                try { ConfigBuilder.saveGoogleGate(this, n.key, v.google); } catch (Throwable ignored) {}
+                if (v.chatgpt) cgOk++;
+                if (v.claude) ccOk++;
+                if (v.google) ggOk++;
+                tested++;
+                Listener l = listener;
+                if (l != null) l.onGate(n.tag, v.chatgpt || v.claude || v.google, tested, total);
+            }
+            log("  · 地区闸门进度 " + tested + "/" + total + "：ChatGPT " + cgOk
+                    + " · Claude " + ccOk + " · Google AI " + ggOk);
+            notifyNodesChanged();
+        }
+        return new int[]{cgOk, ccOk, ggOk, tested};
+    }
+
+    /** 非地区敏感的站点（Grok/X）沿用内核 HTTP 状态码探测。 */
+    private static boolean probeOutboundDelay(ConfigBuilder.Node n, String[] probes,
+                                              Cancellation cancellation) {
+        if (cancellation != null && cancellation.isCancelled()) return false;
         String cfg;
         try { cfg = ConfigBuilder.measureConfig(n); } catch (Throwable t) { return false; }
         for (String url : probes) {
-            if (cancellation.isCancelled()) return false;
+            if (cancellation != null && cancellation.isCancelled()) return false;
             try {
                 if (Libv2ray.measureOutboundDelay(cfg, url) <= 0) return false;
             } catch (Throwable t) {
                 return false;
             }
         }
-        return !cancellation.isCancelled();
+        return cancellation == null || !cancellation.isCancelled();
     }
 
     private void stopIdleMeasure() {

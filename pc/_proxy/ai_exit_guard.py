@@ -25,7 +25,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+from pathlib import Path
+
 import control_api
+import region_rules
 
 # 整族 Google 站点共用这两个 selector。切换时两个必须一起动：只要 grp-google 和
 # site-gemini-aistudio 落在不同出口上，Gemini 的登录态/风控会话就会跨 IP，
@@ -56,45 +59,8 @@ SURFACES = (
 # 最终 URL 命中这些片段 = Google 自己把人赶到了「可用地区」页。
 # 302 是服务端做的，所以最终 URL 比正文更可靠；正文档里也可能出现 available-regions
 # 这个词（帮助链接），因此 URL 判据和正文判据分开维护。
-URL_REGION = ("available-regions", "available_regions", "location=unsupported",
-              "unsupported_country", "not-available-in", "region-not-supported",
-              "unsupported")
-
-# 正文里的地区封锁文案。英文按 Google/Anthropic/OpenAI 的实际措辞收，中文按
-# Gemini / AI Studio 中文界面的原句收（「目前不支持你所在的国家/地区」）。
-# 少一条中文就可能把「中文界面下的封锁页」判成 err，进而整组没有 pin。
-BODY_REGION = (
-    b"not available in your country",
-    b"not available in your region",
-    b"not available in your area",
-    b"isn't currently supported in your country",
-    b"is not currently supported in your country",
-    b"isn't available in your country",
-    b"unsupported_country",
-    b"unsupported region",
-    b"region is not supported",
-    b"isn't available in your country",
-    b"is not available in your country",
-    b"not supported in your country",
-    # 2026-12-13：下面这批是补的。原来的中文只收了「目前不支持你所在的国家/地区」，
-    # 但 Google 中文界面的实际措辞是「**在**你所在的国家/地区**不可用**」——语序不同，
-    # 六条匹配词一条都对不上，于是封锁页被判成 ok，守护把出口钉在封锁节点上，
-    # 用户浏览器里就是「地区不支持」。凡是含「国家/地区」的地区语都收进来。
-    "目前不支持你所在的国家/地区".encode("utf-8"),
-    "在你所在的国家/地区不可用".encode("utf-8"),
-    "你所在的国家/地区不可用".encode("utf-8"),
-    "在你所在的国家/地区无法使用".encode("utf-8"),
-    "在你所在的国家/地区".encode("utf-8"),
-    "你所在的国家/地区".encode("utf-8"),
-    "所在国家/地区".encode("utf-8"),
-    "国家/地区不可用".encode("utf-8"),
-    "国家/地区无法使用".encode("utf-8"),
-    "目前不支持你所在的".encode("utf-8"),
-    "无法在你所在的国家/地区使用".encode("utf-8"),
-    "无法在你所在的".encode("utf-8"),
-    "不支持你所在的地区".encode("utf-8"),
-    "在你所在的地区不可用".encode("utf-8"),
-)
+URL_REGION = region_rules.URL_REGION
+BODY_REGION = region_rules.BODY_REGION
 
 DEFAULT_COOLDOWN = 600      # 刚失败过的节点 10 分钟内不再选（避免在一颗死节点上打转）
 DEFAULT_MIN_INTERVAL = 90   # 两次检查之间至少隔 90s：每次验证都要起 sing-box + 两面实测
@@ -152,9 +118,9 @@ def classify_surface(status, final_url, body):
 
     if status == 0:
         return "err"
-    if any(marker in url for marker in URL_REGION):
+    if any(marker in url for marker in URL_REGION) or region_rules.looks_region_url(final_url):
         return "bad"
-    if any(marker in low for marker in BODY_REGION):
+    if any(marker in low for marker in BODY_REGION) or region_rules.looks_region_blocked(raw):
         return "bad"
     if status == 200 and any(marker in low for marker in _ok_markers(final_url)):
         return "ok"
@@ -297,7 +263,7 @@ class Guard:
         这时正确做法是钉住一颗、由人来决定何时换。
         """
         try:
-            return (self.state_path.parent / "AI_PIN_LOCK").is_file()
+            return (Path(self.state_path).parent / "AI_PIN_LOCK").is_file()
         except Exception:
             return False
 
@@ -637,11 +603,18 @@ def pin_key(ob):
 
 # ---------- 实测 ----------
 
-def _fetch(url, port, timeout):
-    """经本地混合端口取一个页面 -> (status, final_url, body)。任何异常返回 (0, "", b"")。"""
-    proxy = "http://127.0.0.1:%d" % int(port)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler(
-        {"http": proxy, "https": proxy}))
+def _fetch(url, port, timeout, direct=False):
+    """经本地混合端口取一个页面 -> (status, final_url, body)。任何异常返回 (0, "", b"")。
+
+    direct=True 时不走显式 HTTP 代理：TUN 模式下本机出流量会由隧道接管，
+    测到的正是隧道当前选中的出口。
+    """
+    if direct or not port:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    else:
+        proxy = "http://127.0.0.1:%d" % int(port)
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler(
+            {"http": proxy, "https": proxy}))
     req = urllib.request.Request(url, headers={
         "User-Agent": UA, "Accept-Language": "en-US,en;q=0.9,zh-CN;q=0.8"})
     try:

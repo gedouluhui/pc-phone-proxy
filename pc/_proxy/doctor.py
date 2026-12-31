@@ -31,6 +31,21 @@ import pacroute            # noqa: E402
 import site_health         # noqa: E402
 import sysstate            # noqa: E402
 
+
+def _safe_console_stream():
+    """Never abort a maintenance round with UnicodeEncodeError on cp1252 pipes."""
+    import sys as _sys
+    for _s in (getattr(_sys, "stdout", None), getattr(_sys, "stderr", None)):
+        _rc = getattr(_s, "reconfigure", None)
+        if callable(_rc):
+            try:
+                _rc(errors="replace")
+            except Exception:
+                pass
+
+
+_safe_console_stream()
+
 try:
     # 地区墙名单只有一份（google_gate 用同一份判定出口是否被 Google 拒）。
     from google_gate import UNSUPPORTED as UNSUPPORTED_REGIONS

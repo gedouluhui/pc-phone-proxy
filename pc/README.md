@@ -18,6 +18,30 @@
 - 除 PAC 外同时写静态代理 `127.0.0.1:2090`，NVIDIA/打印机等只读 ProxyServer 的下载器也能走代理；
 - 一键关闭：撤 PAC/静态代理、杀全部自家进程、还原环境变量，并逐项验证直连。
 
+## v4.1.0：TUN 下不用管的自动维护与 AI 出口守护（2026-12-31）
+
+- **专用探针入站**：`probe_inbound.py` 在 TUN 与分流配置里自动附加 `in-probe`（仅监听 `127.0.0.1:19094`）
+  与 `grp-probe`（成员全部为具体节点出站），并在路由第一条规则把探针入站指向 `grp-probe`。
+  用户流量永远不走它，守护切换 `grp-probe` 不影响任何连接，也不需要在 TUN 下另起会「节点套节点」的影子 sing-box。
+- **三站 AI 各自钉出口**：
+  - Google（Gemini + AI Studio）：`ai_exit_guard.py` 复核 `grp-google` / `site-gemini-aistudio`；
+  - ChatGPT（`site-chatgpt-codex`）与 Claude（`site-claude`）：新增 `site_guard.py`（`SitePinGuard`），
+    用探针入站抓 `chatgpt.com` / `claude.ai` 真页面（429、挑战页、地区封锁文案一律不算 ok）后热切换；
+    连续两次实测失败才换，单轮最多试 5 颗候选，冷却期 10 分钟。
+  - 钉选落盘记录同时保存 `tag` 和 `key=server:port`。TUN 重建配置时按 `server:port` 反查新 tag，
+    绝不把旧位置 tag 直接当新节点用；`live_probe` 在最近 15 分钟内有有效钉选证据时不争抢 selector。
+- **定期重扫与深测修复**：
+  - 修复 `PoolManager.due` 把 `candidate_probe` 与 `harvest`/`deep_test` 混用同一个 `last_success_at` 的缺陷；
+    候选重测单独记录，不再篡改全量抓取时钟。
+  - 删除「TUN 下无 2103 引导端口就跳过深测」的过时逻辑：`deep_test` 已用 `nodes.bypass_route()` 绑物理网卡绕开 TUN。
+  - 全量抓取 + 深测改为每 60 分钟派生独立后台子进程执行（`pool-refresh-run.lock` 单飞去重，失败按完成时间退避），
+    不再同步阻塞 `run_once("auto")` 和 AI 出口守护。
+  - `google_gate.json` 每 30 分钟经探针入站自动刷新，6 小时 TTL 不会在 TUN 开着期间静默过期。
+- **判据统一与杂项**：新增 `region_rules.py` 统一地区封锁中英文文案与 URL 标记（`ai_exit_guard`、`watchdog`、
+  `maintenance` 共用）；watchdog 的 Gemini 健康检查改为真页面判据而非 gstatic 204；修复 `AI_PIN_LOCK`
+  在传入字符串路径时的 `AttributeError`；`tools/check_ci_supply_chain.py` 区分 `ci.yml` 核心 pin 与
+  `scorecard.yml` 审查过的额外 pin，兼容 Scorecard 工作流。
+
 ## 目录与依赖
 
 ```

@@ -21,7 +21,21 @@
 <img alt="OpenSSF Scorecard" src="https://api.securityscorecards.dev/projects/github.com/gedouluhui/pc-phone-proxy/badge">
 </p>
 
-**当前版本**：手机端 **v4.0.0（versionCode 13，target SDK 36）** / 电脑端 **v4.0.0 安装版与便携版**。Windows 新增最小权限 TUN broker、安装哈希/ACL 核验、DPAPI+Bearer 控制面、原子配置切换、托盘与验签更新暂存；Android 新增 Keystore 凭据加密、DNS 固定 HTTPS 订阅、签名源清单、订阅 CRUD、节点搜索/协议筛选/收藏、按应用分流与取消安全的生命周期。公开发版仍不内置节点。**当前离线构建与 CI 回归通过不等于真机验收；Windows TUN/UAC/升级卸载、Android 真机 VPN/Keystore/网络切换/泄漏/续航仍需按清单实测，正式发布还需非演示签名与 Windows 代码签名。**
+**当前版本**：手机端 **v4.1.0（versionCode 14，target SDK 36）** / 电脑端 **v4.1.0 便携版**。Windows 新增最小权限 TUN broker、安装哈希/ACL 核验、DPAPI+Bearer 控制面、原子配置切换、托盘与验签更新暂存；Android 新增 Keystore 凭据加密、DNS 固定 HTTPS 订阅、签名源清单、订阅 CRUD、节点搜索/协议筛选/收藏、按应用分流与取消安全的生命周期。公开发版仍不内置节点。**当前离线构建与 CI 回归通过不等于真机验收；Windows TUN/UAC/升级卸载、Android 真机 VPN/Keystore/网络切换/泄漏/续航仍需按清单实测，正式发布还需非演示签名与 Windows 代码签名。**
+
+### v4.1.0：免费 AI 出口稳定与「开了 TUN 就不用管」（2026-12-31）
+
+| 端 | 改了什么 | 解决的真实痛点 |
+|---|---|---|
+| 电脑 TUN/分流 | 新增专用探针入站 `in-probe`（127.0.0.1:19094）与 `grp-probe`，`ai_exit_guard`、`watchdog` 与新增的 `site_guard.py`（ChatGPT / Claude 自动钉出口）直接抓**真实状态码 + 跳转 + 页面正文 + Google GL 国家码**判节点 | 以前 TUN 下 AI 守护只用 Clash `delay` 探针，分不清 200 和 429，也看不见「不支持你所在的国家/地区」正文；ChatGPT / Claude 则只靠 `cdn-cgi/trace` 和 `robots.txt` 探活，地区被拒照样 200 |
+| 电脑 TUN | 钉选结果落盘保存 `server:port` 并在配置重建时反查新 tag 恢复；`live_probe` 在钉选新鲜有效时不抢切选择器 | 以前池子一重建，位置编号 tag 全部重排，钉选指向另一颗没验证过的节点，或维护线程和守护线程来回抢切 |
+| 电脑后台 | 全量公开源重抓 + 深测改为**每 60 分钟独立后台子进程**执行（独立锁单飞）；修复 `PoolManager.due` 时钟混用、TUN 下跳过深测、全量刷新同步占锁 25 分钟阻塞 AI 守护的问题；`google_gate.json` 每 30 分钟自动刷新不过期 | 以前要么 15 分钟触发一次全量抓却永远不按期重抓、纯 TUN 下深测被跳过池子永不更新；要么一全量刷新 AI 守护停摆十几分钟 |
+| 手机端 | 新增 `RegionGate` / `RegionProbeRunner`：每批 6 节点共享一个临时 Xray 核心、各自独立回环 SOCKS5 入站，原生 SOCKS5 远端域名解析 + HTTPS 真页面抓取与 YouTube GL 判定地区 | 以前手机 AI 闸门只测 `cdn-cgi/trace` / `robots.txt` / 状态码 200，地区不支持时它们照样返回 200，把不支持地区的节点当「AI 好节点」 |
+| 手机端 | **每 90 分钟**无条件定期重扫公开源换血（原来只在存活 <5 个时抓）；AI 合格池**每 6 小时**重验（原来 24h 且条件有 bug）；闸门白名单有效期由「按天算（最长近 48h）」改为精确 **12 小时**；按站独立判断池子存在性 | 以前池子里剩几颗能 ping 通的死 AI 节点就永不抓新源；Claude 有节点时 ChatGPT 验出合格池也不会自动生效 |
+
+| 两端界面 | 手机端重做整套卡片式 UI（浅/深双主题、状态胶囊+实时流量主卡、圆角下拉与搜索、深色终端日志、圆角主题弹窗）；电脑端重做 `report.html` 数据看板（KPI 卡片、状态标签胶囊、分组面板，支持 TUN 模式显示）并汉化美化全部 `.bat` 启动菜单 | 原来手机端是默认灰按钮拼 LinearLayout，PC 报告页风格陈旧、菜单全是英文、TUN 模式显示「—」 |
+
+详细验收记录见 [`phone/README.md`](phone/README.md) 与 [`phone/verification/android-emulator.json`](phone/verification/android-emulator.json)。
 
 ### v4.0 维护修复（2026-12-01）
 

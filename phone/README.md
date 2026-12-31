@@ -3,6 +3,70 @@
 一个自研的 Android 代理 App（包名 `com.luhui.phoneproxy`），Java 外壳 + Xray 内核。
 不需要 Gradle，`build_apk.py` 直接调用 JDK / Android SDK 命令行工具完成构建。
 
+## v4.1.0：真页面 AI 地区闸门 + 定期全网重扫（2026-12-31）
+
+### 1. 修复「有反应就当好节点」的地区误判
+
+原 AI 闸门用 `Libv2ray.measureOutboundDelay` 探：
+- ChatGPT 走 `https://chatgpt.com/cdn-cgi/trace`、Claude 走 `https://claude.ai/robots.txt` ——
+  这两个静态地址在**不支持地区照样返回 HTTP 200**；
+- Google 走 `gemini.google.com/app` —— 但 `measureOutboundDelay` 只看状态码，看不到正文。
+  Google 的「目前不支持你所在的国家/地区」页面经常就是 HTTP 200 返回正文。
+
+v4.1.0 改为 `RegionGate.java`（纯 Java 判据与 HTTP/SOCKS 实现）+ `RegionProbeRunner.java`（运行时桥接）：
+
+- 每批最多 6 个候选共用一个临时 `CoreController`（`startLoop(cfg, 0)`，不传 TUN fd，绝不碰主 VPN 核心），
+  每个候选绑定一个独立的 `127.0.0.1` 回环 SOCKS5 入站（`RegionGate.buildProbeConfig` 一一对应路由），
+  探测结束在 `finally` 里 `stopLoop` 销毁临时核心。App 本身已 `addDisallowedApplication` 排除出 VPN，
+  临时核心出站直连物理网络，不会「隧道套隧道」。
+- 抓真实 HTTPS 页面：原生 `Socket` 走 SOCKS5 `ATYP=0x03` 域名 CONNECT（远端解析，免疫本地 DNS 污染），
+  经 `SSLSocket`（强制 HTTPS 主机名校验与 SNI）发 HTTP/1.1 请求，支持 `Content-Length` / `chunked` / `gzip`
+  解析与最多 4 次重定向跟随。
+- 判据按内容而不是「有反应」：中英文地区封锁文案或 `available-regions` 等跳转 URL -> `bad`；
+  429 / 403 / 5xx、挑战页（`just a moment` / `cf-chl-`）-> `err`（**绝不判 ok**）；真页面需 200 且含站点特征。
+  Google AI 另抓 YouTube `GL` 国家码（`HK/CN/MO/IR/KP/SY/CU/RU/BY` 直接判不支持）。
+- 性能护栏：单候选总预算 40s，ChatGPT 与 Claude 都在传输层失败（`status=0`）立即判定节点链路不通并跳过 Google 抓取；
+  Gemini 已明确地区拒绝则不再抓其余站点；Grok/X 延迟探针并行执行。实测单批（6 个候选）耗时从初版的约 128s 降到约 20~40s。
+
+### 2. 自动维护不再只测「能不能通」，还定期重扫与补闸
+
+- **每 90 分钟定期全网重扫公开源**（原来只有可用节点 < 5 个时才抓公开源）：池子看着健康也会去抓新节点换血，
+  与池内已有节点去重后预筛、实测，新测通的合并入池。导入池最小刷新间隔同步改为 90 分钟。
+- **每 6 小时重验 AI 合格池**（原来 24 小时，且只在 `!configHasCg` 时跑）：免费节点几小时就可能被改判地区。
+  当一个都没验出时 30 分钟重试。后台维护 `maintainOnce` 也会自动触发补闸并在找到新合格出口时热切换（非 force，受 8 分钟间隔与 90s/3 次熔断约束）。
+- **按站独立记录配置池存在性**：原来 `configHasCg` 是「任一 AI 站有合格节点即 true」，导致 Claude 有节点时
+  ChatGPT 或 Google 就算后来验出了合格池也不触发重建。现在 `configHasChatgpt` / `configHasClaude` / `configHasGoogle` 分开记录。
+- **闸门白名单有效期精确到 12 小时**：原 `key@epochDay`（按自然日算）实际可留存近 48 小时，导致过期节点白占合格池。
+  现在写毫秒时间戳按 12h 过期，并兼容读取旧的 epochDay 记录。
+- **单站失败不误杀其他池**：ChatGPT、Claude、Google AI、Grok 各自独立判 pass 并写入各自的 `save*Gate` 白名单，
+  路由仍按 `cg` / `cc` / `cr` / `gg` 四个独立 balancer 走（`NodeConfigCodec.fullConfig` 未改动，golden 校验不变）。
+
+### 3. v4.1.0 模拟器验收（Android 16 / API 36，`Medium_Phone_API_36`，versionCode 14）
+
+对准备交付的签名 APK（与桌面 `手机代理.apk` 同一个二进制）执行：
+
+| 项目 | 实测结果 |
+|---|---|
+| 覆盖安装升级 | 旧版安装后直接 `install -r` 成功，`versionCode=14`、`versionName=4.1.0`，`flags` 无 `ALLOW_BACKUP` |
+| 手动 AI 闸门 | 点「AI 闸门」跑满 24/24 个候选，临时核心每批 `Started successfully` → `Core stopped` 正常启停，进程全程存活、0 FATAL/ANR |
+| 公开源导入 | 从 12 个签名源抓到并预筛出 479 个新候选，实测完成，界面实时刷新进度，无崩溃 |
+| 启动代理与自动维护 | 公开源新抓的候选中实测连上节点并建立 VPN（UI「已连接 · 自动选线（14 个可用节点）」，`isForeground=true types=0x40000000` SPECIAL_USE），随后自动完成测速与热切换重建 |
+| **公版（0 内置节点）端到端真跑通** | 最终交付的公版 APK 对公开源现抓节点手动跑 AI 闸门：**ChatGPT 真页面合格 7 个、Google AI 合格 1 个**（11 个候选）；点「启动代理」日志明确 `7 个 ChatGPT / 1 个 Gemini` 合格池接入并带上合格池启动（首选 524 KB/s），断开干净、同一 PID、0 FATAL。另有 VPN 运行中后台自动闸门验出 5 个 ChatGPT 合格节点的记录 |
+| 后台维护 | `maintainOnce` 按周期自动清理连续失败的导入节点、复测存活数 |
+| 抗系统杀与生命周期 | 撤销通知权限触发系统 `am_kill (permissions revoked)` 后服务自动拉起恢复 VPN；HOME/回前台、横竖屏旋转、VPN 运行中测速全部 0 崩溃；点「断开代理」后服务完全停止、UI 回到「未连接」 |
+
+> 环境说明：验收机处于受限网络环境（部分目标站直连受限），且未连接实体手机；IPv6/WebRTC 泄漏、长期续航与无障碍仍需真机实测。
+
+### 4. V4.1.0 界面改版（商用卡片式交互）
+
+- 纯代码 `GradientDrawable` / `StateListDrawable` + `values` / `values-night` 双套主题资源实现（无第三方 UI 库，`build_apk.py` 原样打包）：
+  - 顶栏：原生 App 图标（圆角徽章）+ 标题副标题 + `v4.1.0` 版本胶囊；
+  - 主连接卡：状态胶囊（运行中绿 / 连接中琥珀 / 未连接灰）、连接详情大字、等宽蓝色实时流量，主按钮按状态换肤（蓝色启动 / 灰蓝连接中 / 珊瑚红断开），圆角 22dp 卡片；
+  - 三枚描边功能按钮（测速 / AI 闸门 / 导入节点订阅）；
+  - 节点选择卡：带 `▾` 箭头的圆角下拉框（自绘下拉项行高与字号）、圆角搜索框、协议筛选 + 品牌蓝收藏胶囊与「N 个节点」计数徽章；
+  - 底部深色「运行日志」终端面板（等宽字体、`● LIVE` 标记、首次打开自带引导文案，不再全黑空白）；
+  - 所有 `AlertDialog` 统一走 `@style/PhoneDialog`（`alertDialogTheme`），浅/深色自动切换 22dp 圆角卡片底与主题蓝按钮，不再出现深底页面弹浅色方框。
+
 ## v4.0 维护修复（2026-12-01）：点任何按钮立即闪退 / 节点一条都存不下
 
 完整根因见 [`../docs/INCIDENT-2026-12-01.md`](../docs/INCIDENT-2026-12-01.md)。
