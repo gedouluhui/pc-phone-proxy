@@ -163,18 +163,28 @@ def ai_path_ok(timeout=20, attempts=2):
     重建前先用真页面问一句，通就不动。免费节点偶尔一次 200 之后立刻失败，
     所以给两次机会，避免「其实好的，被判成坏的」。
     """
+    import region_rules
+    tun_on = os.path.isfile(A.data("TUN_ACTIVE"))
+    # TUN 下优先走守护专用的探针端口（若已配置），否则直连由 TUN 接管；非 TUN 走 FAST 混合端口。
+    port = None if tun_on else FAST
+    try:
+        import probe_inbound
+        if tun_on and os.path.isfile(os.path.join(HERE, "tun.json")):
+            port = probe_inbound.PROBE_PORT
+    except Exception:
+        pass
     for _ in range(max(1, attempts)):
-        code, size = curl_probe("https://gemini.google.com/app", FAST, timeout=timeout)
-        if code == "200" and size > 50000:
+        code, _size, body = curl_probe_body("https://gemini.google.com/app", port, timeout=timeout)
+        if region_rules.classify_site_page("google_gemini", code, "https://gemini.google.com/app", body) == "ok":
             return True
     return False
 
 
 def curl_probe(url, port, timeout=18):
+    proxy_args = ["-x", "http://127.0.0.1:%d" % int(port)] if port else []
     args = ["curl", "-sS", "--ssl-no-revoke", "--max-time", str(timeout),
             "-A", PROBE_UA] + PROBE_HDRS + [
-            "-o", "NUL", "-w", "%{http_code} %{size_download}",
-            "-x", "http://127.0.0.1:%d" % int(port), url]
+            "-o", "NUL", "-w", "%{http_code} %{size_download}"] + proxy_args + [url]
     try:
         p = subprocess.run(args, capture_output=True, text=True,
                            errors="replace", timeout=timeout + 8,
@@ -197,10 +207,10 @@ def curl_probe_body(url, port, timeout=18, keep=262144):
     try:
         fd, tmp = tempfile.mkstemp(prefix="probe_", suffix=".bin")
         os.close(fd)
+        proxy_args = ["-x", "http://127.0.0.1:%d" % int(port)] if port else []
         args = ["curl", "-sS", "--ssl-no-revoke", "--max-time", str(timeout),
                 "-A", PROBE_UA] + PROBE_HDRS + [
-                "-o", tmp, "-w", "%{http_code} %{size_download}",
-                "-x", "http://127.0.0.1:%d" % int(port), url]
+                "-o", tmp, "-w", "%{http_code} %{size_download}"] + proxy_args + [url]
         p = subprocess.run(args, capture_output=True, text=True,
                            errors="replace", timeout=timeout + 8,
                            creationflags=NOWIN)

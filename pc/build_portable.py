@@ -35,39 +35,42 @@ def write_launchers(root):
         "启动代理.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - Select mode
+title PhoneProxy V4.1 - Select mode
 cd /d "%~dp0"
 set "PY=%~dp0runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
 echo ================================================================
-echo   PhoneProxy V4.0 portable package
-echo   [1] Split mode (recommended, no administrator)
-echo   [2] TUN global mode (requires administrator / UAC)
+echo   PhoneProxy V4.1 便携版 - 启动代理
+echo ----------------------------------------------------------------
+echo   [1] 分流模式（推荐）：PAC 按站点自动选出口，无需管理员权限
+echo   [2] TUN 全局模式：接管整机流量（含 AI 出口自动守护），需授权
+echo ----------------------------------------------------------------
+echo   提示：12 秒不选择将自动进入 [1]；想直接进 TUN 也可双击 启动TUN.bat
 echo ================================================================
-choice /c 12 /n /t 12 /d 1 /m "Select 1 or 2 (default 1): "
+choice /c 12 /n /t 12 /d 1 /m "请输入 1 或 2（回车默认 1）: "
 if errorlevel 2 goto tun
 if errorlevel 1 goto split
 
 :tun
 "%PY%" -u "_proxy\tun_mode.py" start
 set "RC=%ERRORLEVEL%"
-if "%RC%"=="0" echo [OK] TUN global mode is running.
-if not "%RC%"=="0" echo [FAIL] TUN exit code %RC%; see _proxy\logs\tun.log
+if "%RC%"=="0" echo [完成] TUN 全局模式已启动，后台会自动维护节点池与 AI 出口。
+if not "%RC%"=="0" echo [失败] TUN 退出码 %RC%，详情见 _proxy\logs\tun.log
 pause
 goto :eof
 
 :split
 "%PY%" -u "_proxy\start_proxy.py"
 set "RC=%ERRORLEVEL%"
-if "%RC%"=="0" echo [OK] Split proxy is running.
-if "%RC%"=="2" echo [NOTE] Proxy is running but the ChatGPT gate failed.
-if not "%RC%"=="0" if not "%RC%"=="2" echo [FAIL] exit code %RC%; see _proxy\logs\
+if "%RC%"=="0" echo [完成] 分流代理已启动，PAC 与系统代理已生效。
+if "%RC%"=="2" echo [提示] 代理已在运行，但本次 ChatGPT 地区门禁未通过，后台会继续自动换节点。
+if not "%RC%"=="0" if not "%RC%"=="2" echo [失败] 退出码 %RC%，详情见 _proxy\logs\
 pause
 ''',
         "关闭代理.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - Stop and verify direct
+title PhoneProxy V4.1 - Stop and verify direct
 cd /d "%~dp0"
 set "PY=%~dp0runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
@@ -78,8 +81,11 @@ pause
         "体检.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - Health check
+title PhoneProxy V4.1 - Health check
 cd /d "%~dp0"
+echo ================================================================
+echo   PhoneProxy V4.1 - 链路体检（详细网页报告可双击 查看代理报告.bat）
+echo ================================================================
 set "PY=%~dp0runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
 "%PY%" -u "_proxy\doctor.py"
@@ -89,7 +95,7 @@ pause
         "命令行代理.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - CLI proxy 127.0.0.1:2090
+title PhoneProxy V4.1 - CLI proxy 127.0.0.1:2090
 cd /d "%~dp0"
 set "HTTP_PROXY=http://127.0.0.1:2090"
 set "HTTPS_PROXY=http://127.0.0.1:2090"
@@ -97,8 +103,9 @@ set "ALL_PROXY=http://127.0.0.1:2090"
 set "http_proxy=http://127.0.0.1:2090"
 set "https_proxy=http://127.0.0.1:2090"
 set "all_proxy=http://127.0.0.1:2090"
-echo CLI proxy: 127.0.0.1:2090
-echo Domestic and sensitive domains remain direct.
+echo PhoneProxy V4.1 - 命令行代理环境已设置
+echo   当前窗口 HTTP_PROXY / HTTPS_PROXY / ALL_PROXY = http://127.0.0.1:2090
+echo   国内与敏感域名仍保持直连；关闭此窗口不影响系统代理。
 echo.
 cmd /k
 ''',
@@ -110,7 +117,7 @@ start "" "_proxy\report.html"
         "重新扫描节点.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - Rescan public nodes
+title PhoneProxy V4.1 - Rescan public nodes
 cd /d "%~dp0"
 set "PY=%~dp0runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
@@ -121,7 +128,7 @@ pause
         "修复AI出口.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - Repair Google AI exit
+title PhoneProxy V4.1 - Repair Google AI exit
 cd /d "%~dp0"
 set "PY=%~dp0runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
@@ -138,13 +145,15 @@ pause
         "启动TUN.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - TUN global mode (admin / UAC)
+title PhoneProxy V4.1 - TUN global mode (admin / UAC)
 cd /d "%~dp0"
 set "PY=%~dp0runtime\python\python.exe"
 if not exist "%PY%" set "PY=python"
 echo ================================================================
-echo   TUN global mode - all traffic goes through the pcproxy adapter
-echo   A UAC prompt will appear: click YES to continue
+echo   PhoneProxy V4.1 - TUN 全局模式
+echo ----------------------------------------------------------------
+echo   所有应用流量都会经过虚拟网卡；后台自动抓取节点、维护 AI 合格出口
+echo   稍后会弹出一次系统管理员授权（UAC），请点击「是」继续
 echo ================================================================
 "%PY%" -u "_proxy\tun_mode.py" start
 set "RC=%ERRORLEVEL%"
@@ -156,11 +165,11 @@ pause
         "强制清理.bat": r'''@echo off
 chcp 936 >nul
 setlocal
-title PhoneProxy V4.0 - Force clean (admin required)
+title PhoneProxy V4.1 - Force clean (admin required)
 cd /d "%~dp0"
 net session >nul 2>&1
 if not "%errorlevel%"=="0" (
-  echo Requesting administrator rights...
+  echo 正在请求管理员权限，请在弹窗中点击「是」...
   powershell -NoProfile -Command "Start-Process -FilePath '%~f0' -Verb RunAs"
   exit /b
 )
@@ -213,7 +222,7 @@ def build(source_root, output, *, runtime_python, sing_box, wintun, state_from=N
                 copied_state.append(name)
     write_launchers(output)
     (output / "VERSION.txt").write_text(
-        "PhoneProxy portable V4.0.0\nsource branch hardening/v4\n", encoding="utf-8", newline="\n")
+        "PhoneProxy portable V4.1.0\nsource branch main\n", encoding="utf-8", newline="\n")
     # 说明文本单独放 pc/usage.txt：它经常改，混在代码里每次都要小心转义。
     usage = (Path(__file__).with_name("usage.txt")).read_text(encoding="utf-8")
     (output / "使用说明.txt").write_text(usage, encoding="utf-8-sig", newline="\r\n")
@@ -221,14 +230,14 @@ def build(source_root, output, *, runtime_python, sing_box, wintun, state_from=N
               for path in sorted(output.rglob("*")) if path.is_file()
               and path.name not in set(STATE_FILES)}
     (output / "build-manifest.json").write_text(
-        json.dumps({"schema": 1, "version": "4.0.0", "files": hashes},
+        json.dumps({"schema": 1, "version": "4.1.0", "files": hashes},
                    ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8", newline="\n")
     sums = ["%s  %s" % (sha256(output / relative), relative)
             for relative in ("runtime/python/python.exe", "_proxy/bin/sing-box.exe",
                              "_proxy/bin/wintun.dll")]
     (output / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
     files = [path for path in output.rglob("*") if path.is_file()]
-    return {"output": str(output), "version": "4.0.0", "files": len(files),
+    return {"output": str(output), "version": "4.1.0", "files": len(files),
             "bytes": sum(path.stat().st_size for path in files),
             "migrated_state": copied_state}
 

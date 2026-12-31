@@ -126,21 +126,46 @@ class PoolManager:
         _atomic_json(self.state_path, state)
 
     def due(self, now):
+        """Whether a FULL pool refresh (harvest + deep_test) is due.
+
+        2026-12-30 bug found in audit: ``due`` compared every reason (including
+        ``candidate_probe``) against one shared ``last_success_at``, which
+        ``candidate_probe`` itself refreshes every 15 minutes. Two consequences:
+        ``harvest`` (6h) / ``deep_test`` (12h) NEVER became due after startup — the
+        node pool was never re-harvested from public sources ("定期重扫全网");
+        and ``candidate_probe`` itself maps to ``run_once("pool")`` (full harvest),
+        so the intervals were both inverted.
+
+        ``candidate_probe`` and ``browser_canary`` are scheduled separately by
+        MaintenanceRunner.run_once ("candidate" / "browser" modes). This method
+        only schedules full pool refreshes, tracked per reason.
+        """
         state = self.state()
         if state.get("last_error"):
             index = int(state.get("backoff_index", 0) or 0)
             backoff = self.config.get("backoff_seconds", [10, 30, 60, 120, 300])
             delay = backoff[min(index, len(backoff) - 1)]
-            if now < float(state.get("last_try_at", 0) or 0) + delay:
+            # 用失败结束时间而不是开始时间算退避：一次深测失败跑了 20 分钟，
+            # 若按 last_try_at 算，10s~300s 的退避在它失败那一刻就已经过期了。
+            failed_at = float(state.get("last_fail_at") or state.get("last_try_at") or 0)
+            if now < failed_at + delay:
                 return None
         if not self.candidate_path.is_file():
             return "startup"
-        last_success = float(state.get("last_success_at", 0) or 0)
         intervals = self.config.get("intervals_seconds", {})
-        for reason, key in (("deep_test", "deep_test"), ("harvest", "harvest"),
-                            ("candidate_probe", "candidate_probe"),
-                            ("browser_canary", "browser_canary")):
-            if now - last_success >= int(intervals.get(key, 0) or 0):
+        per_reason = state.get("last_success_by_reason")
+        last_success = float(state.get("last_success_at", 0) or 0)
+
+        def last_for(reason):
+            if isinstance(per_reason, dict) and per_reason.get(reason):
+                return float(per_reason[reason] or 0)
+            # Legacy state file (or a manual refresh which also harvests and deep-tests):
+            # last_success_at is the timestamp of the last full pool refresh.
+            return last_success
+
+        for reason, key in (("harvest", "harvest"), ("deep_test", "deep_test")):
+            interval = int(intervals.get(key, 0) or 0)
+            if interval > 0 and now - last_for(reason) >= interval:
                 return reason
         return None
 
@@ -217,7 +242,10 @@ class PoolManager:
             # 深测扫到的 746 KB/s 节点永远进不来 —— 用户看到的就是「扫了还是一样慢」。
             # 隧道里不能做深测，但 node_deep.json 里已有的测量结果照样可用。
             print("  [部分完成] 隧道内不做深测，沿用上一次的测速结果生成出口。", flush=True)
-        skip_deep = tun_on and not bootstrap
+        # deep_test.py 的临时 sing-box 已用 nodes.bypass_route() 绑物理网卡绕开 TUN，
+        # 不存在「节点套节点」，因此 TUN 下也必须做深测——否则纯 TUN 用户的候选池
+        # 永远只能用陈旧的 node_deep.json，定期抓取等于白抓。
+        skip_deep = False
         window_mode = os.environ.get("RESCAN_WINDOW") == "1"
         # 2026-12-13：以前这里不传 --cap，用的是 deep_test 的默认值 9000 —— 看着很多，
         # 但今天 17353 个可达节点里只覆盖前 52%。用户反馈「总是扫不到能用的」，根子在这。
@@ -226,7 +254,7 @@ class PoolManager:
         if not skip_deep:
             self._run_script("deep_test.py",
                          ["--stage", "all", "--cap", "0",
-                          "--budget", "900" if window_mode else "1200",
+                          "--budget", "900" if window_mode else "600",
                           "--deep-k", "24" if window_mode else "96",
                           "--workers", "4"],
                          # 2026-12-13：父进程的超时必须比 deep_test 自己的预算晚一点。
@@ -234,7 +262,7 @@ class PoolManager:
                          # 后才写盘，于是一次超时把整轮结果全丢了（TimeoutExpired 之后
                          # 池子毫无变化，用户再开还是没网）。现在深测自己到点收尾并落盘，
                          # 父进程留 300 秒余量兜底。
-                         (900 if window_mode else 1200) + 300)
+                         (900 if window_mode else 600) + 180)
         try:
             rows = json.loads((self.root / "node_deep.json").read_text(encoding="utf-8"))["rows"]
         except (OSError, ValueError, KeyError, TypeError) as error:
@@ -292,14 +320,19 @@ class PoolManager:
                            "created_at": started,
                            "candidates": [asdict(item) for item in candidates]}
                 _atomic_json(self.candidate_path, payload)
-                state.update(generation=generation, last_success_at=time.time(),
-                             backoff_index=0)
+                finished = time.time()
+                per_reason = dict(state.get("last_success_by_reason") or {})
+                per_reason["harvest"] = finished
+                per_reason["deep_test"] = finished
+                state.update(generation=generation, last_success_at=finished,
+                             last_success_by_reason=per_reason, backoff_index=0)
                 state.pop("last_error", None)
                 self._save_state(state)
                 return RefreshReport(generation, candidates, reason, started,
                                      time.time())
             except BaseException as error:
                 index = int(state.get("backoff_index", 0) or 0) + 1
-                state.update(last_error=_safe_error(error), backoff_index=index)
+                state.update(last_error=_safe_error(error), backoff_index=index,
+                             last_fail_at=time.time())
                 self._save_state(state)
                 raise

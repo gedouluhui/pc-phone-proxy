@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.luhui.phoneproxy"
-    android:versionCode="13"
-    android:versionName="4.0.0">
+    android:versionCode="14"
+    android:versionName="4.1.0">
 
     <uses-sdk android:minSdkVersion="24" android:targetSdkVersion="36" />
 
@@ -27,7 +27,7 @@
         android:fullBackupContent="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:usesCleartextTraffic="false"
-        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+        android:theme="@style/PhoneTheme">
 
         <activity
             android:name=".MainActivity"

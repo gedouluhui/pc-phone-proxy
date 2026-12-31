@@ -657,10 +657,10 @@ public final class ConfigBuilder {
 
     /** 闸门结果有效期（天）。免费节点换手很快，太久以前的结果反而误导。 */
     // 免费池里的干净 IP 几小时就可能被刷到 403，7 天等于让死节点继续背一周流量。
-    public static final int GATE_TTL_DAYS = 1;
+    public static final long GATE_TTL_MS = 12L * 3600 * 1000;
 
-    private static long today() {
-        return System.currentTimeMillis() / 86400000L;
+    private static long nowMillis() {
+        return System.currentTimeMillis();
     }
 
     /** 仍有效的「过闸门」节点 key 集合（条目格式 key@epochDay）。 */
@@ -691,12 +691,15 @@ public final class ConfigBuilder {
             if (got != null) raw.addAll(got);
         } catch (Exception ignored) {
         }
-        long now = today();
+        long now = nowMillis();
         for (String e : raw) {
             int at = e.lastIndexOf('@');
             if (at <= 0) continue;
             try {
-                if (now - Long.parseLong(e.substring(at + 1)) <= GATE_TTL_DAYS) {
+                long stamp = Long.parseLong(e.substring(at + 1));
+                // 旧格式是 epochDay（约 2 万），新格式是毫秒时间戳（约 1.7e12）
+                long ms = stamp < 100000000000L ? stamp * 86400000L : stamp;
+                if (now - ms <= GATE_TTL_MS) {
                     out.add(e.substring(0, at));
                 }
             } catch (NumberFormatException ignored) {
@@ -738,7 +741,7 @@ public final class ConfigBuilder {
             }
         } catch (Exception ignored) {
         }
-        if (ok) next.add(key + "@" + today());
+        if (ok) next.add(key + "@" + nowMillis());
         sp.edit().putStringSet(prefKey, next).apply();
     }
 

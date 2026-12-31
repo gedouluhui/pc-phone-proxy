@@ -29,6 +29,7 @@ import nodes as N
 import pacroute
 import proxyctl as P
 import site_routing
+import probe_inbound
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEEP = A.data("node_deep.json")
@@ -378,6 +379,8 @@ def build_config(gen, fast):
         for pfx, u in parse_fail[:10]:
             # 只打码后的 URI：原文前 60 字符就含 uuid/password，日志会被看门狗收走
             print("  %s %s" % (pfx, N.redact_uri(u)))
+    # 与 TUN 一致的探针入站：分流模式下也能用真实页面实测候选出口再热切换。
+    cfg = probe_inbound.attach(cfg)
     return cfg, gtags, ftags, used
 
 

@@ -11,7 +11,7 @@
 An auto-selecting proxy for **Windows (portable + installed, sing-box)** and **Android (own app, Xray)**.
 It harvests public nodes, benchmarks them itself (TCP → download → upload → a region gate), picks the
 fastest working egress, switches when a node dies, and keeps domestic traffic direct.
-No account, no telemetry, no paid tier. Current release line: **v4.0.0**.
+No account, no telemetry, no paid tier. Current release line: **v4.1.0** (Android versionCode 14).
 
 > **This repository ships no usable nodes.** Node credentials are someone else's password. The public APK
 > contains no nodes but does contain **one-tap import from public lists** (URLs only, fetched at runtime).
@@ -21,6 +21,11 @@ No account, no telemetry, no paid tier. Current release line: **v4.0.0**.
 > *Import → From public sources* and it fetches a pool, then benchmarks it. Want zero taps after install?
 > Build the private variant yourself (`assets/nodes.json` is git-ignored and must never be committed).
 > Both are signed with the same key, so they install over each other.
+
+**v4.1.0 (2026-12-31)** adds region-verified AI exit pinning and hands-off pool maintenance on both platforms.
+
+- **PC**: a dedicated loopback probe inbound (`in-probe` on 127.0.0.1:19094, selector `grp-probe`, routed first and never used by user traffic) lets guards read real HTTP status codes, redirect URLs, page bodies (Chinese/English region blocks) and YouTube's server-side `GL` country — no shadow sing-box under TUN, no touching live traffic. ChatGPT (`site-chatgpt-codex`) and Claude (`site-claude`) now get pin guards (`site_guard.py`) alongside Google's `ai_exit_guard.py`. Pins persist by `server:port` across TUN rebuilds. Full harvest + `deep_test` run hourly in a separate detached subprocess with their own lock, never blocking AI guards; `deep_test` runs under TUN via physical-interface binding. `google_gate.json` refreshes every 30 minutes via the probe inbound. Region wording is unified in `region_rules.py`.
+- **Android**: replaces `measureOutboundDelay` probes of `cdn-cgi/trace` / `robots.txt` (which return HTTP 200 even in unsupported countries) with real HTTPS page fetches (`RegionGate` / `RegionProbeRunner`): a temporary `CoreController` per 6-node batch, one loopback SOCKS5 inbound per candidate, SOCKS5 domain CONNECT (remote DNS) + TLS hostname verification, body/redirect/chunked/gzip parsing and YouTube `GL` checks. 429/403/challenge responses are never treated as ok. Public sources are re-harvested every 90 minutes even when the pool looks healthy; AI gate pools re-verify every 6 hours (12-hour exact TTL instead of epoch-day rounding) and reload per-site independently. Verified on Android 16 / API 36 emulator including live VPN tunnel and positive real-page ChatGPT gate hits. Also redesigned the phone UI (light/dark card design system, state-aware hero CTA, styled dropdowns, dark live-log console, rounded themed dialogs), the PC HTML report dashboard (`report.html`, with TUN mode label) and localized the Windows `.bat` launch menus.
 
 **v4.0.0 (2026-11-28)** adds a least-privilege Windows TUN broker, install hash/ACL verification,
 DPAPI-protected loopback control credentials, transactional config replacement, a tray shell and signed

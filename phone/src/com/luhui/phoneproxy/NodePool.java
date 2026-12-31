@@ -27,7 +27,7 @@ public final class NodePool {
     /** 可用数低于这个值，后台维护会去公开源补充。 */
     public static final int MIN_ALIVE_AUTOREFRESH = 5;
     /** 两次自动补充的最小间隔，避免网络整体不通时反复抓取。 */
-    public static final long REFRESH_MIN_GAP_MS = 2L * 3600 * 1000;
+    public static final long REFRESH_MIN_GAP_MS = 90L * 60 * 1000;
 
     private static final String PREFS = "pool";
     private static final String KEY_LAST_REFRESH = "last_refresh";
@@ -88,7 +88,7 @@ public final class NodePool {
 
     private static final String KEY_LAST_AUTO_GATE = "last_auto_gate";
     private static final String KEY_LAST_AUTO_OK = "last_auto_gate_ok";
-    private static final long AUTO_GATE_GAP_MS = 24L * 3600 * 1000;
+    private static final long AUTO_GATE_GAP_MS = 6L * 3600 * 1000;
     /** 上次一个合格节点都没验出来时的重试间隔。 */
     private static final long AUTO_GATE_RETRY_MS = 30L * 60 * 1000;
 

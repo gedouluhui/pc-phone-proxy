@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="PhoneTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:colorPrimary">#2B5CE6</item>
+        <item name="android:colorPrimaryDark">#1D47C4</item>
+        <item name="android:colorAccent">#2B5CE6</item>
+        <item name="android:windowBackground">#F3F6FB</item>
+        <item name="android:statusBarColor">#F3F6FB</item>
+        <item name="android:navigationBarColor">#F3F6FB</item>
+        <item name="android:windowLightStatusBar">true</item>
+            <item name="android:alertDialogTheme">@style/PhoneDialog</item>
+    </style>
+    <style name="PhoneDialog" parent="android:style/Theme.Material.Light.Dialog.Alert">
+        <item name="android:windowBackground">@drawable/dialog_bg</item>
+        <item name="android:colorAccent">#2B5CE6</item>
+    </style>
+</resources>

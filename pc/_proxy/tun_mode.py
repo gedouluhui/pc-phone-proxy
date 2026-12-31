@@ -29,6 +29,7 @@ import app_paths as A
 import config_transaction
 import control_secret
 import site_routing
+import probe_inbound
 import singbox_compat
 import process_identity as I
 
@@ -281,6 +282,18 @@ def load_google_pin():
     tag = data.get("tag") if isinstance(data.get("tag"), str) else ""
     key = data.get("key") if isinstance(data.get("key"), str) else ""
     return tag, key
+
+
+def load_site_pin_pin(site_key):
+    """读 SitePinGuard 的落盘记录 -> (tag, server:port key)。找不到返回 ("", "")。"""
+    try:
+        with io.open(A.data("site_pin_%s.json" % site_key), encoding="utf-8") as f:
+            data = json.load(f) or {}
+        tag = data.get("tag") if isinstance(data.get("tag"), str) else ""
+        key = data.get("key") if isinstance(data.get("key"), str) else ""
+        return tag, key
+    except Exception:
+        return "", ""
 
 
 def site_selectors(node_tags, defaults, verified=None, have_google_group=True, pins=None):
@@ -625,9 +638,25 @@ def build_config():
     # 已经带了 5 个 site-* selector。再追加一份就是 sing-box 的硬错误
     # "duplicate outbound/endpoint tag"，整条隧道起不来（2026-12-02 实测）。
     # 先按 tag 摘掉上游那一份，再追加我们重新算过的，保证任何来源都只有一份。
+    _sel_pins = {"site-gemini-aistudio": google_pick}
+    for _sk, _grp_tag in (("chatgpt", "site-chatgpt-codex"), ("claude", "site-claude")):
+        _ptag, _pkey = load_site_pin_pin(_sk)
+        _resolved = ""
+        if _pkey:
+            for _o in outbounds:
+                if not isinstance(_o, dict) or not _o.get("server"):
+                    continue
+                _ok = "%s:%s" % (_o.get("server"), _o.get("server_port"))
+                if _ok == _pkey and _o.get("tag") in site_node_tags:
+                    _resolved = _o.get("tag")
+                    break
+        if not _resolved and _ptag in site_node_tags:
+            _resolved = _ptag
+        if _resolved:
+            _sel_pins[_grp_tag] = _resolved
     site_groups = site_selectors(site_node_tags, route_defaults,
                                  have_google_group=bool(gmembers),
-                                 pins={"site-gemini-aistudio": google_pick})
+                                 pins=_sel_pins)
     # selector 的成员表顺序是「兜底组，然后按 ranked 排的节点」，也就是
     # [grp-chatgpt, g0, g1, g4, ...]。urltest 刚启动、还没选出成员的那几秒里，
     # selector 会退到表里的下一个成员 —— 也就是 g0，而 g0 对 chatgpt/claude/
@@ -793,6 +822,9 @@ def build_config():
     if final_notes:
         print("[compat] " + "; ".join(final_notes[:10]))
         log("[compat] 配置收尾规范化: %s" % "; ".join(final_notes[:10]))
+    # 专用探针入站 + grp-probe：守护在 TUN 下测候选不用碰用户流量，也不用影子进程，
+    # 就能拿到真实状态码和正文（包括地区封锁页）。放在 normalize 之后，避免成员被当悬空清掉。
+    cfg = probe_inbound.attach(cfg)
     return cfg
 
 

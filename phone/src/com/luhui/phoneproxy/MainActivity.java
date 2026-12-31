@@ -9,19 +9,25 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Color;
 import android.graphics.Typeface;
+import android.graphics.drawable.ColorDrawable;
+import android.graphics.drawable.GradientDrawable;
+import android.graphics.drawable.StateListDrawable;
 import android.net.VpnService;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
@@ -55,6 +61,15 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
     private EditText searchInput;
     private Spinner filterSpinner;
     private Button favoriteButton;
+    private TextView statusPill;
+    private TextView nodeCountBadge;
+
+    // 商用级设计系统色板（与图标 #2B5CE6 一致的品牌色）
+    private int bgColorValue, surfaceColor, surfaceAltColor, strokeColor;
+    private int textPrimaryColor, textSecondaryColor, textMutedColor;
+    private int brandColor, brandPressedColor, brandTonalColor, brandOnTonalColor;
+    private int successColor, successBgColor, warnColor, warnBgColor, dangerColor, dangerBgColor;
+    private int logBgColor, logTextColor;
 
     private ArrayAdapter<String> nodeAdapter;
     private final List<String> nodeLabels = new ArrayList<>();
@@ -82,47 +97,197 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
         boolean dark = (getResources().getConfiguration().uiMode
                 & android.content.res.Configuration.UI_MODE_NIGHT_MASK)
                 == android.content.res.Configuration.UI_MODE_NIGHT_YES;
-        int background = Color.parseColor(dark ? "#121212" : "#F5F6F8");
-        int foreground = Color.parseColor(dark ? "#F2F2F2" : "#1A1A1A");
-        int secondary = Color.parseColor(dark ? "#C7C7C7" : "#555555");
-        int muted = Color.parseColor(dark ? "#9FA3A8" : "#888888");
-        int accent = Color.parseColor(dark ? "#8AB4F8" : "#3B6EA5");
-        secondaryColor = secondary;
+        initPalette(dark);
+        applyWindowChrome(dark);
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(background);
-        int pad = dp(20);
-        root.setPadding(pad, pad, pad, pad);
+        root.setBackgroundColor(bgColorValue);
+        root.setPadding(dp(16), dp(18), dp(16), dp(12));
+
+        // ---- 顶部品牌栏：图标 + 名称/副标题 + 版本胶囊 ----
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+
+        ImageView logo = new ImageView(this);
+        logo.setImageResource(getResources().getIdentifier("ic_launcher", "mipmap", getPackageName()));
+        logo.setBackground(bordered(brandColor, brandColor, 15f));
+        logo.setPadding(dp(2), dp(2), dp(2), dp(2));
+        header.addView(logo, new LinearLayout.LayoutParams(dp(44), dp(44)));
+
+        LinearLayout brandText = new LinearLayout(this);
+        brandText.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams btlp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        btlp.leftMargin = dp(12);
+        brandText.setLayoutParams(btlp);
 
         TextView title = new TextView(this);
         title.setText("手机代理");
-        title.setTextSize(26);
+        title.setTextSize(21);
         title.setTypeface(null, Typeface.BOLD);
-        title.setTextColor(foreground);
-        root.addView(title);
+        title.setTextColor(textPrimaryColor);
+        brandText.addView(title);
 
         TextView sub = new TextView(this);
-        sub.setText("本机实测延迟+带宽选线 · 死节点自动替换 · 国内直连");
-        sub.setTextSize(13);
-        sub.setTextColor(muted);
-        sub.setPadding(0, dp(4), 0, dp(16));
-        root.addView(sub);
+        sub.setText("免费节点 · 真页面 AI 选线 · 国内直连");
+        sub.setTextSize(12);
+        sub.setTextColor(textMutedColor);
+        sub.setPadding(0, dp(2), 0, 0);
+        brandText.addView(sub);
+        header.addView(brandText);
+
+        TextView verChip = new TextView(this);
+        verChip.setText("v4.1.0");
+        verChip.setTextSize(11);
+        verChip.setTypeface(null, Typeface.BOLD);
+        verChip.setTextColor(brandOnTonalColor);
+        verChip.setBackground(box(brandTonalColor, 20f));
+        verChip.setPadding(dp(10), dp(5), dp(10), dp(5));
+        header.addView(verChip);
+        root.addView(header);
+
+        // ---- 主连接卡片：状态胶囊 + 主状态 + 实时流量 + 主按钮 ----
+        LinearLayout hero = card(22f, 18, 18);
+        LinearLayout.LayoutParams hlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hlp.topMargin = dp(12);
+        hero.setLayoutParams(hlp);
+
+        LinearLayout heroTop = new LinearLayout(this);
+        heroTop.setOrientation(LinearLayout.HORIZONTAL);
+        heroTop.setGravity(Gravity.CENTER_VERTICAL);
+
+        statusPill = new TextView(this);
+        statusPill.setTextSize(12);
+        statusPill.setTypeface(null, Typeface.BOLD);
+        statusPill.setPadding(dp(10), dp(4), dp(10), dp(4));
+        heroTop.addView(statusPill);
+
+        View spacer = new View(this);
+        heroTop.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView autoTag = new TextView(this);
+        autoTag.setText("自动维护已开启");
+        autoTag.setTextSize(11);
+        autoTag.setTextColor(textMutedColor);
+        heroTop.addView(autoTag);
+        hero.addView(heroTop);
 
         status = new TextView(this);
-        status.setTextSize(16);
-        status.setTextColor(secondary);
-        status.setPadding(0, 0, 0, dp(12));
-        root.addView(status);
+        status.setTextSize(19);
+        status.setTypeface(null, Typeface.BOLD);
+        status.setTextColor(textPrimaryColor);
+        status.setMaxLines(2);
+        status.setEllipsize(TextUtils.TruncateAt.END);
+        status.setPadding(0, dp(12), 0, 0);
+        hero.addView(status);
 
+        traffic = new TextView(this);
+        traffic.setTextSize(13);
+        traffic.setTextColor(brandColor);
+        traffic.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        traffic.setPadding(0, dp(6), 0, 0);
+        traffic.setText("");
+        hero.addView(traffic);
+
+        button = new Button(this);
+        button.setTextSize(16);
+        button.setTypeface(null, Typeface.BOLD);
+        button.setAllCaps(false);
+        button.setElevation(0);
+        button.setMinHeight(0);
+        button.setMinimumHeight(0);
+        button.setContentDescription("连接或断开代理");
+        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(52));
+        bp.topMargin = dp(14);
+        button.setLayoutParams(bp);
+        button.setOnClickListener(v -> onButton());
+        hero.addView(button);
+        root.addView(hero);
+
+        // ---- 三枚次级功能按钮（卡片式描边胶囊） ----
+        LinearLayout tools = new LinearLayout(this);
+        tools.setOrientation(LinearLayout.HORIZONTAL);
+        tools.setPadding(0, dp(12), 0, 0);
+
+        measureBtn = makeSecondaryButton("测速", 13.5f);
+        measureBtn.setOnClickListener(v -> {
+            appendLog("开始测速…");
+            Intent i = new Intent(this, ProxyVpnService.class)
+                    .setAction(ProxyVpnService.ACTION_MEASURE);
+            startServiceSafely(i);
+        });
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        mp.rightMargin = dp(8);
+        tools.addView(measureBtn, mp);
+
+        gateBtn = makeSecondaryButton("AI 闸门", 13.5f);
+        gateBtn.setOnClickListener(v -> {
+            gateOk = 0;
+            gateTotal = 0;
+            gateBtn.setText("验证中…");
+            appendLog("验证 AI 地区出口（ChatGPT / Claude / Gemini 真页面）…");
+            toast("开始验证，自动分批测真页面");
+            Intent i = new Intent(this, ProxyVpnService.class)
+                    .setAction(ProxyVpnService.ACTION_GATE);
+            startServiceSafely(i);
+        });
+        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0, dp(48), 1f);
+        gp.rightMargin = dp(8);
+        tools.addView(gateBtn, gp);
+
+        importBtn = makeSecondaryButton("导入节点 / 订阅", 12.5f);
+        importBtn.setMaxLines(2);
+        importBtn.setGravity(Gravity.CENTER);
+        importBtn.setLineSpacing(0, 1.0f);
+        importBtn.setOnClickListener(v -> showImportDialog());
+        tools.addView(importBtn, new LinearLayout.LayoutParams(0, dp(48), 1f));
+
+        for (int i = 0; i < tools.getChildCount(); i++) {
+            tools.getChildAt(i).setMinimumHeight(dp(48));
+            tools.getChildAt(i).setContentDescription(((Button) tools.getChildAt(i)).getText());
+        }
+        root.addView(tools);
+
+        // ---- 节点选择卡片 ----
+        LinearLayout nodeCard = card(20f, 16, 14);
+        LinearLayout.LayoutParams ncLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ncLp.topMargin = dp(12);
+        nodeCard.setLayoutParams(ncLp);
+
+        LinearLayout nodeHead = new LinearLayout(this);
+        nodeHead.setOrientation(LinearLayout.HORIZONTAL);
+        nodeHead.setGravity(Gravity.CENTER_VERTICAL);
         TextView nodeLabel = new TextView(this);
-        nodeLabel.setText("节点");
-        nodeLabel.setTextSize(13);
-        nodeLabel.setTextColor(muted);
-        root.addView(nodeLabel);
+        nodeLabel.setText("节点选择");
+        nodeLabel.setTextSize(14);
+        nodeLabel.setTypeface(null, Typeface.BOLD);
+        nodeLabel.setTextColor(textPrimaryColor);
+        nodeHead.addView(nodeLabel);
+
+        View ns = new View(this);
+        nodeHead.addView(ns, new LinearLayout.LayoutParams(0, 1, 1f));
+        nodeCountBadge = new TextView(this);
+        nodeCountBadge.setTextSize(11);
+        nodeCountBadge.setTextColor(textMutedColor);
+        nodeCountBadge.setBackground(box(surfaceAltColor, 14f));
+        nodeCountBadge.setPadding(dp(8), dp(3), dp(8), dp(3));
+        nodeHead.addView(nodeCountBadge);
+        nodeCard.addView(nodeHead);
+
+        LinearLayout spBox = new LinearLayout(this);
+        spBox.setOrientation(LinearLayout.HORIZONTAL);
+        spBox.setGravity(Gravity.CENTER_VERTICAL);
+        spBox.setBackground(bordered(surfaceAltColor, strokeColor, 12f));
 
         spinner = new Spinner(this);
         spinner.setContentDescription("选择代理节点");
+        spinner.setBackgroundColor(Color.TRANSPARENT);
+        spinner.setPopupBackgroundDrawable(strokeBorderDrawable(surfaceColor, strokeColor, 14f));
+        spinner.setMinimumHeight(dp(46));
         spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> p, View v, int pos, long id) {
                 if (changingFilter || populating || pos < 0 || pos >= nodeTags.size()) return;
@@ -136,129 +301,124 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             }
             @Override public void onNothingSelected(AdapterView<?> p) {}
         });
-        root.addView(spinner);
+        spBox.addView(spinner, new LinearLayout.LayoutParams(0, dp(46), 1f));
+        TextView chev = makeChevron();
+        spBox.addView(chev, new LinearLayout.LayoutParams(dp(34), dp(46)));
+        spBox.setOnClickListener(v -> spinner.performClick());
+        LinearLayout.LayoutParams splp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(46));
+        splp.topMargin = dp(10);
+        nodeCard.addView(spBox, splp);
 
         searchInput = new EditText(this);
         searchInput.setHint("搜索节点 / 地区 / 协议");
         searchInput.setSingleLine(true);
+        searchInput.setTextSize(13);
+        searchInput.setTextColor(textPrimaryColor);
+        searchInput.setHintTextColor(textMutedColor);
+        searchInput.setBackground(bordered(surfaceAltColor, strokeColor, 12f));
+        searchInput.setPadding(dp(12), 0, dp(12), 0);
         searchInput.setContentDescription("搜索节点");
-        searchInput.setMinimumHeight(dp(48));
+        searchInput.setMinimumHeight(dp(44));
         searchInput.addTextChangedListener(new TextWatcher() {
             @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
             @Override public void afterTextChanged(Editable s) { rebuildSpinner(); }
         });
-        root.addView(searchInput);
+        LinearLayout.LayoutParams silp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        silp.topMargin = dp(8);
+        nodeCard.addView(searchInput, silp);
 
         LinearLayout filterRow = new LinearLayout(this);
         filterRow.setOrientation(LinearLayout.HORIZONTAL);
+        filterRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams frlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, dp(44));
+        frlp.topMargin = dp(8);
+        filterRow.setLayoutParams(frlp);
+
+        LinearLayout fsBox = new LinearLayout(this);
+        fsBox.setOrientation(LinearLayout.HORIZONTAL);
+        fsBox.setGravity(Gravity.CENTER_VERTICAL);
+        fsBox.setBackground(bordered(surfaceAltColor, strokeColor, 12f));
         filterSpinner = new Spinner(this);
-        filterSpinner.setAdapter(new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_item,
-                new String[]{"全部", "收藏", "VLESS", "VMess", "Trojan", "Shadowsocks", "Hysteria2"}));
+        filterSpinner.setAdapter(makeAdapter(new String[]{"全部", "收藏", "VLESS", "VMess", "Trojan", "Shadowsocks", "Hysteria2"}));
         filterSpinner.setContentDescription("按协议或收藏筛选节点");
+        filterSpinner.setBackgroundColor(Color.TRANSPARENT);
+        filterSpinner.setPopupBackgroundDrawable(strokeBorderDrawable(surfaceColor, strokeColor, 14f));
         filterSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
                 if (!changingFilter && !populating) rebuildSpinner();
             }
             @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
-        filterRow.addView(filterSpinner, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        favoriteButton = new Button(this);
-        favoriteButton.setText("☆ 收藏");
-        favoriteButton.setAllCaps(false);
+        fsBox.addView(filterSpinner, new LinearLayout.LayoutParams(0, dp(44), 1f));
+        fsBox.addView(makeChevron(), new LinearLayout.LayoutParams(dp(30), dp(44)));
+        fsBox.setOnClickListener(v -> filterSpinner.performClick());
+        LinearLayout.LayoutParams fslp = new LinearLayout.LayoutParams(0, dp(44), 1f);
+        fslp.rightMargin = dp(8);
+        filterRow.addView(fsBox, fslp);
+
+        favoriteButton = makeSecondaryButton("☆ 收藏", 12.5f);
+        favoriteButton.setBackground(pillButtonBg(brandTonalColor, surfaceAltColor, brandTonalColor, 12f));
+        favoriteButton.setTextColor(brandOnTonalColor);
         favoriteButton.setContentDescription("收藏或取消收藏当前节点");
-        favoriteButton.setMinimumHeight(dp(48));
+        favoriteButton.setMinimumHeight(dp(44));
+        favoriteButton.setPadding(dp(12), 0, dp(12), 0);
         favoriteButton.setOnClickListener(view -> toggleFavorite());
         filterRow.addView(favoriteButton, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-        root.addView(filterRow);
+                LinearLayout.LayoutParams.WRAP_CONTENT, dp(44)));
+        nodeCard.addView(filterRow);
+        root.addView(nodeCard);
 
-        LinearLayout tools = new LinearLayout(this);
-        tools.setOrientation(LinearLayout.HORIZONTAL);
-        tools.setPadding(0, dp(8), 0, 0);
+        // ---- 底部深色专业日志面板 ----
+        LinearLayout logCard = new LinearLayout(this);
+        logCard.setOrientation(LinearLayout.VERTICAL);
+        logCard.setBackground(bordered(logBgColor, logBgColor, 18f));
+        logCard.setPadding(dp(14), dp(10), dp(14), dp(10));
+        LinearLayout.LayoutParams lclp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        lclp.topMargin = dp(12);
+        logCard.setLayoutParams(lclp);
 
-        measureBtn = new Button(this);
-        measureBtn.setText("测速");
-        measureBtn.setTextSize(14);
-        measureBtn.setAllCaps(false);
-        measureBtn.setOnClickListener(v -> {
-            appendLog("开始测速…");
-            Intent i = new Intent(this, ProxyVpnService.class)
-                    .setAction(ProxyVpnService.ACTION_MEASURE);
-            startServiceSafely(i);
-        });
-        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        mp.rightMargin = dp(8);
-        tools.addView(measureBtn, mp);
-
-        gateBtn = new Button(this);
-        gateBtn.setText("AI 闸门");
-        gateBtn.setTextSize(14);
-        gateBtn.setAllCaps(false);
-        // 为什么要单独一个按钮：测速只证明「连得上」，不证明「ChatGPT 认这个出口」。
-        // 挂到 60 秒级自动跑会让免费节点池的 CPU/流量白烧，交给用户按需点一次。
-        gateBtn.setOnClickListener(v -> {
-            gateOk = 0;
-            gateTotal = 0;
-            gateBtn.setText("验证中…");
-            appendLog("验证 AI 出口（ChatGPT / Claude）…");
-            toast("开始验证，约 1-2 分钟");
-            Intent i = new Intent(this, ProxyVpnService.class)
-                    .setAction(ProxyVpnService.ACTION_GATE);
-            startServiceSafely(i);
-        });
-        LinearLayout.LayoutParams gp = new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        gp.rightMargin = dp(8);
-        tools.addView(gateBtn, gp);
-
-        importBtn = new Button(this);
-        importBtn.setText("导入节点 / 订阅");
-        importBtn.setTextSize(14);
-        importBtn.setAllCaps(false);
-        importBtn.setOnClickListener(v -> showImportDialog());
-        tools.addView(importBtn, new LinearLayout.LayoutParams(0,
-                LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        for (int i = 0; i < tools.getChildCount(); i++) {
-            tools.getChildAt(i).setMinimumHeight(dp(48));
-            tools.getChildAt(i).setContentDescription(((Button) tools.getChildAt(i)).getText());
-        }
-        root.addView(tools);
-
-        button = new Button(this);
-        button.setTextSize(18);
-        button.setAllCaps(false);
-        button.setContentDescription("连接或断开代理");
-        LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, dp(56));
-        bp.topMargin = dp(16);
-        bp.bottomMargin = dp(10);
-        button.setLayoutParams(bp);
-        button.setOnClickListener(v -> onButton());
-        root.addView(button);
-
-        traffic = new TextView(this);
-        traffic.setTextSize(13);
-        traffic.setTextColor(accent);
-        traffic.setPadding(0, 0, 0, dp(8));
-        traffic.setText("");
-        root.addView(traffic);
+        LinearLayout logHead = new LinearLayout(this);
+        logHead.setOrientation(LinearLayout.HORIZONTAL);
+        logHead.setGravity(Gravity.CENTER_VERTICAL);
+        TextView logTitle = new TextView(this);
+        logTitle.setText("运行日志");
+        logTitle.setTextSize(12);
+        logTitle.setTypeface(null, Typeface.BOLD);
+        logTitle.setTextColor(Color.parseColor("#93C5FD"));
+        logHead.addView(logTitle);
+        View ls = new View(this);
+        logHead.addView(ls, new LinearLayout.LayoutParams(0, 1, 1f));
+        TextView logLive = new TextView(this);
+        logLive.setText("● LIVE");
+        logLive.setTextSize(10);
+        logLive.setTextColor(Color.parseColor("#64748B"));
+        logHead.addView(logLive);
+        logCard.addView(logHead);
 
         logView = new TextView(this);
-        logView.setTextSize(12);
-        logView.setTextColor(secondary);
+        logView.setTextSize(11.5f);
+        logView.setTypeface(Typeface.MONOSPACE);
+        logView.setTextColor(logTextColor);
+        logView.setLineSpacing(dp(2), 1.02f);
         logView.setTextIsSelectable(true);
+        logView.setPadding(0, dp(6), 0, 0);
         ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(false);
         scroll.addView(logView);
-        root.addView(scroll, new LinearLayout.LayoutParams(
+        logCard.addView(scroll, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        root.addView(logCard);
 
         setContentView(root);
 
         rebuildSpinner();
+        appendLog("欢迎使用 LuHui 手机代理：开启后自动抓取免费节点、实测并维护 ChatGPT / Claude / Gemini 合格出口。");
+        appendLog("提示：公版不内置节点，可直接点「启动代理」自动抓源，或点「导入节点 / 订阅」。");
 
         refresh(ProxyVpnService.state,
                 ProxyVpnService.state == ProxyVpnService.STATE_RUNNING
@@ -324,9 +484,10 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             nodeLabels.add("节点读取失败");
             nodeTags.add("auto");
         }
-        nodeAdapter = new ArrayAdapter<>(this,
-                android.R.layout.simple_spinner_item, nodeLabels);
-        nodeAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        nodeAdapter = makeAdapter(nodeLabels);
+        if (nodeCountBadge != null) {
+            nodeCountBadge.setText(allNodes.size() + " 个节点");
+        }
         spinner.setAdapter(nodeAdapter);
         int idx = nodeTags.indexOf(pendingNode);
         spinner.setSelection(idx < 0 ? 0 : idx);
@@ -951,9 +1112,9 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             if (ok) gateOk++;
             if (done >= total) {
                 gateBtn.setText("AI 闸门");
-                appendLog("AI 闸门结果：" + gateOk + "/" + total
-                        + " 个节点能过 ChatGPT/Claude"
-                        + (gateOk == 0 ? "（这批都不行，换节点源或换网络）" : ""));
+                appendLog("AI 地区闸门结果：" + gateOk + "/" + total
+                        + " 个节点至少通过一个 AI 站（ChatGPT/Claude/Gemini）"
+                        + (gateOk == 0 ? "（这批都不行，换节点源或换网络）" : "；各站单独走自己的合格池"));
                 gateOk = 0;
                 gateTotal = 0;
                 rebuildSpinner();   // 重新读一遍 cg 标记，标签上的 AI✓ 才会更新
@@ -970,25 +1131,208 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
 
     private void refresh(int state, String detail) {
         status.setText(detail);
+        if (statusPill == null) return;
         switch (state) {
             case ProxyVpnService.STATE_RUNNING:
                 button.setText("断开代理");
                 button.setEnabled(true);
+                button.setBackground(pillButtonBg(dangerBgColor, surfaceAltColor, dangerBgColor, 14f));
+                button.setTextColor(dangerColor);
                 spinner.setEnabled(true); // 运行中可直接换节点
-                status.setTextColor(Color.parseColor("#1B7F3B"));
+                status.setTextColor(textPrimaryColor);
+                statusPill.setText("● 运行中");
+                statusPill.setTextColor(successColor);
+                statusPill.setBackground(box(successBgColor, 20f));
                 break;
             case ProxyVpnService.STATE_CONNECTING:
                 button.setText("正在连接…");
                 button.setEnabled(false);
+                button.setBackground(pillButtonBg(surfaceAltColor, surfaceAltColor, surfaceAltColor, 14f));
+                button.setTextColor(textMutedColor);
                 spinner.setEnabled(false);
-                status.setTextColor(Color.parseColor("#B26A00"));
+                status.setTextColor(textPrimaryColor);
+                statusPill.setText("● 连接中");
+                statusPill.setTextColor(warnColor);
+                statusPill.setBackground(box(warnBgColor, 20f));
                 break;
             default:
                 button.setText("启动代理");
                 button.setEnabled(true);
+                button.setBackground(pillButtonBg(brandColor, brandPressedColor, surfaceAltColor, 14f));
+                button.setTextColor(Color.WHITE);
                 spinner.setEnabled(true);
-                status.setTextColor(secondaryColor);
+                if ("未连接".equals(detail)) status.setText("点击启动即可智能选线");
+                status.setTextColor(textPrimaryColor);
+                statusPill.setText("● 未连接");
+                statusPill.setTextColor(textSecondaryColor);
+                statusPill.setBackground(box(surfaceAltColor, 20f));
                 traffic.setText("");
+        }
+    }
+
+    private void initPalette(boolean dark) {
+        secondaryColor = dark ? Color.parseColor("#CBD5E1") : Color.parseColor("#475569");
+        if (dark) {
+            bgColorValue = Color.parseColor("#0B1220");
+            surfaceColor = Color.parseColor("#151E2E");
+            surfaceAltColor = Color.parseColor("#1D2A3E");
+            strokeColor = Color.parseColor("#28364E");
+            textPrimaryColor = Color.parseColor("#F1F5F9");
+            textSecondaryColor = Color.parseColor("#CBD5E1");
+            textMutedColor = Color.parseColor("#94A3B8");
+            brandColor = Color.parseColor("#3B82F6");
+            brandPressedColor = Color.parseColor("#2563EB");
+            brandTonalColor = Color.parseColor("#1B3358");
+            brandOnTonalColor = Color.parseColor("#93C5FD");
+            successColor = Color.parseColor("#4ADE80");
+            successBgColor = Color.parseColor("#14372A");
+            warnColor = Color.parseColor("#FBBF24");
+            warnBgColor = Color.parseColor("#3E2E10");
+            dangerColor = Color.parseColor("#F87171");
+            dangerBgColor = Color.parseColor("#3F1B23");
+            logBgColor = Color.parseColor("#070D19");
+            logTextColor = Color.parseColor("#CBD5E1");
+        } else {
+            bgColorValue = Color.parseColor("#F3F6FB");
+            surfaceColor = Color.parseColor("#FFFFFF");
+            surfaceAltColor = Color.parseColor("#F1F5F9");
+            strokeColor = Color.parseColor("#E2E8F0");
+            textPrimaryColor = Color.parseColor("#0F172A");
+            textSecondaryColor = Color.parseColor("#475569");
+            textMutedColor = Color.parseColor("#64748B");
+            brandColor = Color.parseColor("#2B5CE6");
+            brandPressedColor = Color.parseColor("#1D47C4");
+            brandTonalColor = Color.parseColor("#E6EEFF");
+            brandOnTonalColor = Color.parseColor("#1D47C4");
+            successColor = Color.parseColor("#15803D");
+            successBgColor = Color.parseColor("#DCFCE7");
+            warnColor = Color.parseColor("#B45309");
+            warnBgColor = Color.parseColor("#FEF3C7");
+            dangerColor = Color.parseColor("#DC2626");
+            dangerBgColor = Color.parseColor("#FEE2E2");
+            logBgColor = Color.parseColor("#0F172A");
+            logTextColor = Color.parseColor("#CBD5E1");
+        }
+    }
+
+    private void applyWindowChrome(boolean dark) {
+        try {
+            getWindow().setBackgroundDrawable(new ColorDrawable(bgColorValue));
+            if (Build.VERSION.SDK_INT < 35) {
+                getWindow().setStatusBarColor(bgColorValue);
+                getWindow().setNavigationBarColor(bgColorValue);
+            }
+            int flags = getWindow().getDecorView().getSystemUiVisibility();
+            if (dark) {
+                flags &= ~View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= 26) flags &= ~View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            } else {
+                flags |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR;
+                if (Build.VERSION.SDK_INT >= 26) flags |= View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+            }
+            getWindow().getDecorView().setSystemUiVisibility(flags);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private GradientDrawable box(int color, float radiusDp) {
+        GradientDrawable g = new GradientDrawable();
+        g.setShape(GradientDrawable.RECTANGLE);
+        g.setColor(color);
+        g.setCornerRadius(dp(radiusDp));
+        return g;
+    }
+
+    private GradientDrawable strokeBorderDrawable(int fill, int stroke, float radiusDp) {
+        GradientDrawable g = box(fill, radiusDp);
+        g.setStroke(dp(1), stroke);
+        return g;
+    }
+
+    private GradientDrawable bordered(int fill, int stroke, float radiusDp) {
+        return strokeBorderDrawable(fill, stroke, radiusDp);
+    }
+
+    private StateListDrawable pillButtonBg(int normal, int pressed, int disabled, float radiusDp) {
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_pressed}, box(pressed, radiusDp));
+        s.addState(new int[]{-android.R.attr.state_enabled}, box(disabled, radiusDp));
+        s.addState(new int[]{}, box(normal, radiusDp));
+        return s;
+    }
+
+    private LinearLayout card(float radiusDp, int padH, int padV) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(bordered(surfaceColor, strokeColor, radiusDp));
+        card.setPadding(dp(padH), dp(padV), dp(padH), dp(padV));
+        return card;
+    }
+
+    private Button makeSecondaryButton(String text, float textSp) {
+        Button b = new Button(this);
+        b.setText(text);
+        b.setTextSize(textSp);
+        b.setAllCaps(false);
+        b.setTypeface(null, Typeface.BOLD);
+        b.setTextColor(textPrimaryColor);
+        b.setGravity(Gravity.CENTER);
+        b.setElevation(0);
+        b.setMinHeight(0);
+        b.setMinimumHeight(0);
+        b.setPadding(dp(6), 0, dp(6), 0);
+        b.setBackground(borderedBtnBg(surfaceColor, surfaceAltColor, strokeColor, 14f));
+        return b;
+    }
+
+    private StateListDrawable borderedBtnBg(int normal, int pressed, int stroke, float radiusDp) {
+        StateListDrawable s = new StateListDrawable();
+        s.addState(new int[]{android.R.attr.state_pressed}, bordered(surfaceAltColor, stroke, radiusDp));
+        s.addState(new int[]{-android.R.attr.state_enabled}, bordered(normal, stroke, radiusDp));
+        s.addState(new int[]{}, bordered(normal, stroke, radiusDp));
+        return s;
+    }
+
+    private ArrayAdapter<String> makeAdapter(final List<String> items) {
+        return new ArrayAdapter<String>(this, android.R.layout.simple_spinner_item, items) {
+            @Override public View getView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getView(position, convertView, parent);
+                styleSpinnerRow(tv, false);
+                return tv;
+            }
+            @Override public View getDropDownView(int position, View convertView, ViewGroup parent) {
+                TextView tv = (TextView) super.getDropDownView(position, convertView, parent);
+                styleSpinnerRow(tv, true);
+                return tv;
+            }
+        };
+    }
+
+    private ArrayAdapter<String> makeAdapter(String[] items) {
+        List<String> list = new ArrayList<>();
+        for (String s : items) list.add(s);
+        return makeAdapter(list);
+    }
+
+    private TextView makeChevron() {
+        TextView c = new TextView(this);
+        c.setText("▾");
+        c.setTextSize(15);
+        c.setGravity(Gravity.CENTER);
+        c.setTextColor(textMutedColor);
+        return c;
+    }
+
+    private void styleSpinnerRow(TextView tv, boolean dropdown) {
+        tv.setTextColor(textPrimaryColor);
+        tv.setTextSize(13.5f);
+        tv.setGravity(Gravity.CENTER_VERTICAL);
+        tv.setMaxLines(dropdown ? 2 : 1);
+        tv.setEllipsize(TextUtils.TruncateAt.END);
+        tv.setPadding(dp(12), dropdown ? dp(12) : dp(4), dropdown ? dp(12) : dp(2), dropdown ? dp(12) : dp(4));
+        if (dropdown) {
+            tv.setMinHeight(dp(48));
+            tv.setBackgroundColor(Color.TRANSPARENT);
         }
     }
 
@@ -1022,6 +1366,10 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
     }
 
     private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
     }
 }

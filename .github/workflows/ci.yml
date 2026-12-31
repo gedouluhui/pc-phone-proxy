@@ -102,6 +102,9 @@ jobs:
       - name: 订阅 CRUD / schema PoC（JDK）
         run: python phone/tests/run_catalog_poc.py
 
+      - name: AI 地区闸门真页面判据 PoC（JDK）
+        run: python phone/tests/run_region_gate_poc.py
+
       - name: 发布前防泄漏自检
         run: python phone/check_release.py
 

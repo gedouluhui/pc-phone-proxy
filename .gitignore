@@ -79,3 +79,4 @@ pc/_proxy/singbox_prefilter.json
 pc/_proxy/REBUILD_REQUEST
 pc/_proxy/RESCAN_REQUEST
 pc/_proxy/rescan.lock
+phone/.phoneproxy-build-*/

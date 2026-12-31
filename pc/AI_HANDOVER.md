@@ -68,6 +68,17 @@
    （Google 限流机房 IP），但 delay 探针照样报成功 → 守护把出口钉在 429 的节点上，
    用户看到的是「Gemini 打不开」。`g1` 反而两个面都 200。
    **在 TUN 下想要真正可靠，只能「切过去 → 用真页面复核 → 不行再切下一颗」**，
+   2026-12-31 v4.1.0 已解决此坑（不再是待办）：
+   - `probe_inbound.py` 在运行实例里注入专用回环入站 `in-probe`（127.0.0.1:19094）和
+     `grp-probe` selector，第一条路由规则把 `in-probe` 指到 `grp-probe`。
+     不碰用户任何 selector，也不需要起影子 sing-box（无「节点套节点」）。
+   - `maintenance._verify_via_probe` 把 `grp-probe` 切到候选节点后经探针端口抓真页面，
+     拿到真实状态码（200 vs 429）、跳转 URL、中英文地区封锁正文与 YouTube GL 国家码。
+   - 新增 `site_guard.py`（`SitePinGuard`）给 ChatGPT（`site-chatgpt-codex`）和 Claude
+     （`site-claude`）做与 Google 同级的自动钉出口；落盘按 `server:port` 反查 tag，
+     TUN 重建后仍能恢复，`live_probe` 在钉选新鲜有效时不抢切。
+   - 同时修复：`PoolManager.due` 全量抓取时钟与候选重测混用、TUN 下跳过深测导致池子不更新、
+     全量刷新同步阻塞 `run_once("auto")` 25 分钟占住锁、以及 `AI_PIN_LOCK` 在 str 路径下的 AttributeError。
    纯靠 delay 探针一定会踩这个坑。下次改这里记得先补状态码。
 
    另一个实测数字：**aistudio 冷启动要 21.5 秒**（之后 3.4 秒）。探针超时设 12 秒
