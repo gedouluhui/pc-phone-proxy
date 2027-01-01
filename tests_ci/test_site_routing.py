@@ -83,10 +83,12 @@ class SiteSelectorDefaults(unittest.TestCase):
         gemini = next(item for item in groups if item["tag"] == "site-gemini-aistudio")
         self.assertEqual(gemini["default"], "grp-google")
 
-    def test_no_google_group_falls_back_to_any(self):
+    def test_no_google_group_never_falls_back_to_unverified_any(self):
+        # Google 出口绝不退回未验证地区的 grp-any：退到具体节点，等守卫真页面验证后热切换。
         groups = self.T.site_selectors(["g0"], {}, verified=set(), have_google_group=False)
         gemini = next(item for item in groups if item["tag"] == "site-gemini-aistudio")
-        self.assertEqual(gemini["default"], "grp-any")
+        self.assertEqual(gemini["default"], "g0")
+        self.assertNotEqual(gemini["default"], "grp-any")
 
     def test_stale_verification_expires(self):
         import json

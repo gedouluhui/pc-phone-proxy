@@ -138,7 +138,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
         header.addView(brandText);
 
         TextView verChip = new TextView(this);
-        verChip.setText("v4.1.0");
+        verChip.setText("v" + appVersionName());
         verChip.setTextSize(11);
         verChip.setTypeface(null, Typeface.BOLD);
         verChip.setTextColor(brandOnTonalColor);
@@ -416,8 +416,13 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
 
         setContentView(root);
 
+        if (ProxyVpnService.state == ProxyVpnService.STATE_RUNNING) {
+            pendingNode = ProxyVpnService.currentSelection;
+        } else {
+            pendingNode = ProxyVpnService.savedSelection(this);
+        }
         rebuildSpinner();
-        appendLog("欢迎使用 LuHui 手机代理：开启后自动抓取免费节点、实测并维护 ChatGPT / Claude / Gemini 合格出口。");
+        appendLog("欢迎使用 LuHui 手机代理：AI 出口按站固定到已验证节点（G✓=Gemini 验证通过，AI✓=ChatGPT 验证通过）。");
         appendLog("提示：公版不内置节点，可直接点「启动代理」自动抓源，或点「导入节点 / 订阅」。");
 
         refresh(ProxyVpnService.state,
@@ -456,7 +461,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
         nodeList.clear();
         allNodes.clear();
         favoriteKeys.clear();
-        nodeLabels.add("自动 · 智能选线（故障自动切换）");
+        nodeLabels.add("自动 · 智能钉线（出口稳定，异常才换）");
         nodeTags.add("auto");
         try {
             favoriteKeys.addAll(ConfigBuilder.loadFavorites(this));
@@ -551,7 +556,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
         if (e != null && e.frag && e.ms > 0) suffix += " · 分片";
         // AI✓ = 这个节点实测过得了 ChatGPT/Claude 的地区闸门（AI 域名只走这些）
         return (favoriteKeys.contains(n.key) ? "★ " : "") + n.name
-                + (n.cg ? " · AI✓" : "") + suffix;
+                + (n.gg ? " · G✓" : "") + (n.cg ? " · AI✓" : "") + suffix;
     }
 
     private void refreshLabels() {
@@ -616,7 +621,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
                     if (added > 0) {
                         toast("新增 " + added + " 个能连上的节点");
                         if (ProxyVpnService.state == ProxyVpnService.STATE_RUNNING) {
-                            applyStart(pendingNode, true);
+                            appendLog("新节点已加入池子；当前 AI 钉选出口保持不动、不重启 VPN。");
                         }
                     } else {
                         toast("这次没找到能连上的新节点，稍后或换个网络再试");
@@ -714,7 +719,7 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
                     startServiceSafely(new Intent(this, ProxyVpnService.class)
                             .setAction(ProxyVpnService.ACTION_MEASURE));
                     if (ProxyVpnService.state == ProxyVpnService.STATE_RUNNING) {
-                        applyStart(pendingNode, true); // 强制重启使新节点生效
+                        appendLog("导入的节点已入池并完成实测；当前连接不中断，无需重启代理");
                     }
                 });
             } catch (Exception e) {
@@ -918,6 +923,11 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             }
             return;
         }
+        startWithVpnConsent();
+    }
+
+    /** 统一启动入口：必须先走 VpnService.prepare 授权流程，否则全新安装 establish() 必返回 null。 */
+    private void startWithVpnConsent() {
         if (ProxyVpnService.state == ProxyVpnService.STATE_CONNECTING) return;
         if (allNodes.isEmpty()) {
             appendLog("节点池为空：启动时会自动从公开源抓取并实测，约 1~3 分钟…");
@@ -927,11 +937,19 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             try {
                 startActivityForResult(consent, REQ_VPN);
             } catch (Exception e) {
-                appendLog("无法请求 VPN 授权：" + e.getMessage());
+                appendLog("无法请求 VPN 授权：" + briefError(e));
             }
             return;
         }
         applyStart(pendingNode);
+    }
+
+    private String appVersionName() {
+        try {
+            String vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+            if (vn != null && !vn.isEmpty()) return vn;
+        } catch (Throwable ignored) {}
+        return "4.2.0";
     }
 
     private void showEmptyHint() {
@@ -939,11 +957,16 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
         emptyHinted = true;
         new AlertDialog.Builder(this)
                 .setTitle("还没有节点")
-                .setMessage("这个版本不自带任何节点，避免把别人的节点凭据公开。\n\n"
-                        + "直接点「启动代理」：App 会自动从公开源抓节点、在你当前的网络下逐个实测，"
-                        + "只用能连上的（约 1~3 分钟）。\n\n"
-                        + "也可以点「导入节点 / 订阅」粘贴自己的分享链接或订阅地址。")
-                .setPositiveButton("去导入", (d, w) -> showImportDialog())
+                .setMessage("公版不预置任何他人节点凭据，保护你的账号安全。\n\n"
+                        + "点「立即启动」：App 会自动从公开源抓节点、在当前网络逐个实测，"
+                        + "并先验证 Gemini / ChatGPT / Claude 可用地区出口后再固定连接（首次约 1~3 分钟）。\n\n"
+                        + "已有订阅链接或分享链接？也可以点「去导入」。")
+                .setPositiveButton("立即启动", (d, w) -> {
+                    if (ProxyVpnService.state != ProxyVpnService.STATE_RUNNING) {
+                        startWithVpnConsent();
+                    }
+                })
+                .setNeutralButton("去导入", (d, w) -> showImportDialog())
                 .setNegativeButton("稍后", null)
                 .show();
     }
@@ -1083,7 +1106,12 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             sb.append("↓ ").append(fmtSpeed(downBps))
               .append("   ↑ ").append(fmtSpeed(upBps));
             if (activeTag != null && !activeTag.isEmpty()) {
-                sb.append("   走 ").append(activeTag);
+                String shown = activeTag;
+                for (ConfigBuilder.Node n : allNodes) {
+                    if (activeTag.equals(n.tag)) { shown = n.name; break; }
+                }
+                if ("balancer".equals(shown)) shown = "自动优选";
+                sb.append("   走 ").append(shown);
             }
             traffic.setText(sb.toString());
         });
@@ -1112,9 +1140,9 @@ public class MainActivity extends Activity implements ProxyVpnService.Listener {
             if (ok) gateOk++;
             if (done >= total) {
                 gateBtn.setText("AI 闸门");
-                appendLog("AI 地区闸门结果：" + gateOk + "/" + total
-                        + " 个节点至少通过一个 AI 站（ChatGPT/Claude/Gemini）"
-                        + (gateOk == 0 ? "（这批都不行，换节点源或换网络）" : "；各站单独走自己的合格池"));
+                appendLog("AI 地区闸门结果：本轮 " + gateOk + "/" + total
+                        + " 个候选至少通过一个 AI 站"
+                        + (gateOk == 0 ? "（本轮未测通，已保留原有合格节点资格）" : "；当前可用的钉选出口保持不变"));
                 gateOk = 0;
                 gateTotal = 0;
                 rebuildSpinner();   // 重新读一遍 cg 标记，标签上的 AI✓ 才会更新

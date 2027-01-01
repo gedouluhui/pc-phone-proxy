@@ -18,6 +18,27 @@
 - 除 PAC 外同时写静态代理 `127.0.0.1:2090`，NVIDIA/打印机等只读 ProxyServer 的下载器也能走代理；
 - 一键关闭：撤 PAC/静态代理、杀全部自家进程、还原环境变量，并逐项验证直连。
 
+## v4.2.0：AI 出口粘性钉选，杜绝「后台换好为坏」（2026-12-31）
+
+### 第二轮深度审查加固（2027-01-01）
+
+- **探针切换回读确认**：`maintenance._switch_probe` 在 PUT 后轮询回读 `GET /proxies/grp-probe` 的 `now == tag`，4 次仍不一致即抛错；`_verify_via_probe` 捕获后直接返回 `err(probe_switch_failed)` 且**绝不发起页面抓取**，彻底杜绝“PUT 未生效却拿残留节点结果冒充候选结论”的假验证。
+- **守卫候选对齐 selector 成员表**：`guard_ai_exit` / `guard_site_exit` 的候选只取目标 selector 实际拥有的具体出站节点（排除 `grp-*` 组 tag），`ai_exit_guard` / `site_guard` 内再按 selector 成员二次过滤；`ai_exit_guard` 当前出口若是自动组（非具体节点）立即进入已验证具体节点切换流程，不再拿组 tag 去探测。
+- **分流 PAC 不再劫走 AI 流量**：`pacroute.STEAM` 移除 OpenAI/ChatGPT 全部域名（旧版 PAC 会把 ChatGPT 优先送到 `2096` 美国 Steam 出口，绕开 `site-chatgpt-codex` 守卫）；`GOOGLE_APP` 代理链改为只走主栈解析后的 `general/fast`（不再写死 `2103/2101/2096`，不再探测/优先 2098 旧 GAI 进程），且永不追加 `DIRECT`。
+- **TUN 规则顺序与 Google AI 域范围**：`site_routing.domain_rules()` + `GOOGLE_APP` 提到 `STEAM_TUN`/`DIRECT`/`GOOGLE_FAMILY` 之前；`site-gemini-aistudio` 覆盖共享 `policy.GOOGLE_AI_DOMAINS`（`google.com`、`googleapis.com` 全后缀，登录/OAuth/Gemini API 与页面同 IP），YouTube/下载 CDN 仍走普通池。
+
+
+- **单一出口与单一真相 selector**：所有 Google AI 域（含 `google.com`/`googleapis.com` 鉴权与 API）统一走 `site-gemini-aistudio` 一个 selector，不再拆成 `grp-google` 与 `site-gemini-aistudio` 两路互相覆盖。`ai_exit_guard` 以 `site-gemini-aistudio` 当前出口为准，绝不再拿 `grp-google`（自动测速组）的成员去覆盖它，也绝不再顺带切换 `grp-main`（普通默认流量）。`site-*` 站点 selector 设 `interrupt_exist_connections=true`（仅当该站出口持续确认坏掉/首次钉选时切换，切换时断开该 selector 名下旧连接让浏览器立即重连到新验证节点，不影响其它站点或默认流量）；`grp-main`/`grp-any`/`grp-google`/`grp-probe` 均保持 `interrupt_exist_connections=false`。
+- **三态与持久计数**：`ai_exit_guard` 的 `cur_fails` 与失败冷却表持久化到 `google_pin.json`（旧版每次维护新建实例导致 `_cur_fail` 永远停在 1、冷却表永远为空）。`bad` 记 2 分、`err` 记 1 分，满 3 分才换；候选循环不再先切片再过滤冷却项；当前出口不受冷却豁免，每轮都真复验。
+- **pin 跨重建粘性**：`tun_mode.build_config` 删除「pin 让位给快 2 倍节点」逻辑，按 `server:port` 恢复 `google_pin.json`（允许 TTL 过期沿用，只要不是最近明确 `bad`）；删除「把所有站点 selector 默认值统一改成 `google_pick`」的 bug（它会把 ChatGPT/Claude 自己的 pin 覆盖成 Google 节点）；`bestroute` 分流模式同样按 key 恢复 Google/ChatGPT/Claude 各自 pin。
+- **非破坏后台维护**：
+  - `maintenance.guard_ai_exit` / `guard_site_exit` 在**分流模式和 TUN 模式都运行**（分流配置同样挂了 `in-probe`/`grp-probe`），都通过专用探针入站抓真页面验证（不再退回只看状态码的 delay 探针盲切）。
+  - `live_probe` 对 Gemini/AI Studio/ChatGPT/Claude 只做观测记录，绝不调用 `switch`/`failover`/`release`；`failover` 删除未验证/blocked 二层降级候选。
+  - `_after_pool_refresh` 不再因「新池快 3 倍」或单次 `general` 门禁失败重建隧道；`tun_supervisor` 不再因匿名探测（常 429/跳登录）自动进入停隧道 6~15 分钟的 `maintenance_window`（后台改走不中断隧道的旁路刷新）；新池切换要求 Google 地区闸门 `ok` 数达标（`bad` 不再算可用容量），禁止用速度倍数绕过地区门槛。
+  - `google_gate`：`429/403` 不再判 `ok`，`err` 不覆盖已有 `ok`（`VERDICT_METHOD=3`，`err` 结论仅 10 分钟有效），`guard_google_gate_refresh` 不再把 429 升格为 `ok`。
+  - `watchdog` 在 `TUN_ACTIVE` 存在时不重建分流栈、不改 PAC/环境变量、不 nudge urltest；`tun_supervisor` 每 5 分钟才派生一次维护进程（旧版每 60 秒连续不停地跑）；`ai_guard_interval` 调整为 120s、`live_probe` 观测间隔 180s。
+  - `start_proxy` 与 `tun_mode` 启动完成时立即做一轮 Google 真页面钉选（当前 ok 只复核续期，不合格当场热切到已验证候选）。
+
 ## v4.1.0：TUN 下不用管的自动维护与 AI 出口守护（2026-12-31）
 
 - **专用探针入站**：`probe_inbound.py` 在 TUN 与分流配置里自动附加 `in-probe`（仅监听 `127.0.0.1:19094`）

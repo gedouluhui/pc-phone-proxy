@@ -69,8 +69,9 @@ pc/install-manifest.json
 _audit_new/pyinstaller-spec/
 _audit_new/pyinstaller-work/
 
-# --- releases (upload the APK as a release asset, do not commit it) ---
+# --- releases (upload the APK/zip as release assets, do not commit them) ---
 dist/*.apk
+dist/*.zip
 pc/_proxy/route_map.json
 phone/手机代理.apk
 phone/*.idsig

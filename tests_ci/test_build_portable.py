@@ -45,7 +45,7 @@ class BuildPortableTests(unittest.TestCase):
                            wintun=fake_file(root / "wintun.dll"))
             self.assertTrue((root / "out/build-manifest.json").is_file())
             self.assertTrue((root / "out/启动代理.bat").is_file())
-            self.assertEqual(result["version"], "4.1.0")
+            self.assertEqual(result["version"], "4.2.0")
             manifest = json.loads((root / "out/build-manifest.json").read_text(encoding="utf-8"))
             self.assertIn("_proxy/maintenance.json", manifest["files"])
 
@@ -83,7 +83,7 @@ class BuildPortableTests(unittest.TestCase):
                   wintun=fake_file(root / "wintun.dll"))
             data = (root / "out/启动代理.bat").read_bytes()
             self.assertIn(b"\r\n", data)
-            self.assertIn("PhoneProxy V4.1".encode("gbk"), data)
+            self.assertIn("PhoneProxy V4.2".encode("gbk"), data)
 
 
 if __name__ == "__main__":

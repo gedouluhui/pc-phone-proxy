@@ -290,6 +290,24 @@ public final class ConfigBuilder {
         }
     }
 
+    /** 由内容 key 派生稳定导入 tag（i + 12 位 hex，碰撞时才加序号）。 */
+    static String stableImportedTag(String key, Set<String> used) {
+        String prefix = (key != null && key.length() >= 12)
+                ? key.substring(0, 12)
+                : Integer.toHexString(key == null ? 0 : key.hashCode());
+        String base = "i" + prefix;
+        String tag = base;
+        int n = 2;
+        while (used != null && used.contains(tag)) tag = base + "_" + (n++);
+        return tag;
+    }
+
+    public static Node findByKey(List<Node> list, String key) {
+        if (list == null || key == null || key.isEmpty()) return null;
+        for (Node n : list) if (n != null && key.equals(n.key)) return n;
+        return null;
+    }
+
     private static String sha1hex(String s) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-1");
@@ -344,16 +362,22 @@ public final class ConfigBuilder {
         }
         List<String> uris = loadImportedUris(ctx);
         Set<String> kernelBad = loadKernelBad(ctx);
+        Set<String> usedTags = new HashSet<>();
+        for (Node n : out) usedTags.add(n.tag);
         int idx = 0;
         for (String uri : uris) {
-            String tag = "i" + idx;
-            Node node = nodeFromUri(uri, tag, true);
-            if (node == null) {
-                lastSkips.add("导入第 " + (idx + 1) + " 个无法解析");
-                idx++;
+            idx++;
+            Node parsed = nodeFromUri(uri, "probe", true);
+            if (parsed == null || parsed.key.isEmpty()) {
+                lastSkips.add("导入第 " + idx + " 个无法解析");
                 continue;
             }
-            idx++;
+            // 稳定 tag：由节点内容 key 生成，与导入列表排序无关。
+            // 旧版 i0/i1 按位置编号，NodePool 一重排同一 tag 就指到另一台服务器。
+            String tag = stableImportedTag(parsed.key, usedTags);
+            usedTags.add(tag);
+            try { parsed.outbound.put("tag", "proxy-" + tag); } catch (Exception ignored) {}
+            Node node = new Node(tag, parsed.name, parsed.imported, parsed.cg, parsed.outbound);
             String fp = outboundFingerprint(node.outbound);
             if (fp != null && kernelBad.contains(fp)) {
                 lastSkips.add(tag + " 未通过内核预检");
@@ -367,11 +391,18 @@ public final class ConfigBuilder {
         Set<String> gatedGoogle = loadGoogleGateKeys(ctx);
         Set<String> gatedClaude = loadClaudeGateKeys(ctx);
         Set<String> gatedGrok = loadGrokGateKeys(ctx);
+        Set<String> badGg = loadGateBadKeys(ctx, "google");
+        Set<String> badCg = loadGateBadKeys(ctx, "chatgpt");
+        Set<String> badCc = loadGateBadKeys(ctx, "claude");
         for (Node n : out) {
             if (!n.cg && gated.contains(n.key)) n.cg = true;
             if (!n.gg && gatedGoogle.contains(n.key)) n.gg = true;
             if (!n.cc && gatedClaude.contains(n.key)) n.cc = true;
             if (!n.cr && gatedGrok.contains(n.key)) n.cr = true;
+            // 本机明确测出地区封锁（bad）时，覆盖内置 JSON 里的静态标记，避免把已知地区坏点标成合格
+            if (badCg.contains(n.key)) n.cg = false;
+            if (badGg.contains(n.key)) n.gg = false;
+            if (badCc.contains(n.key)) n.cc = false;
             // v3.1：本机实测发现要分片才能连通的节点（SNI 被封），运行与后续测试都带上分片
             try {
                 NodeHealth.Entry h = NodeHealth.get(ctx, n.key);
@@ -653,6 +684,7 @@ public final class ConfigBuilder {
     /** v4.0：Google AI（Gemini / AI Studio）的独立闸门结果。 */
     private static final String KEY_GATE_GG = "gate_gg";
     private static final String KEY_GATE_CLAUDE = "gate_claude";
+    private static final String KEY_GATE_BAD_PREFIX = "gate_bad_";
     private static final String KEY_GATE_GROK = "gate_grok";
 
     /** 闸门结果有效期（天）。免费节点换手很快，太久以前的结果反而误导。 */
@@ -708,22 +740,112 @@ public final class ConfigBuilder {
         return out;
     }
 
-    /** 记录一个节点的闸门结果；失败就把它从白名单里摘掉。 */
+    /** 旧布尔入口：false 一律按 err（本次未测通）处理，绝不删除已有合格记录。 */
     public static void saveGate(Context ctx, String key, boolean ok) {
-        saveGate(ctx, key, KEY_GATE, ok);
+        saveGateVerdict(ctx, key, "chatgpt", ok ? "ok" : "err");
     }
 
-    /** v4.0：Google AI 闸门结果单独存，不会覆盖 ChatGPT/Claude 的结论。 */
     public static void saveGoogleGate(Context ctx, String key, boolean ok) {
-        saveGate(ctx, key, KEY_GATE_GG, ok);
+        saveGateVerdict(ctx, key, "google", ok ? "ok" : "err");
     }
 
     public static void saveClaudeGate(Context ctx, String key, boolean ok) {
-        saveGate(ctx, key, KEY_GATE_CLAUDE, ok);
+        saveGateVerdict(ctx, key, "claude", ok ? "ok" : "err");
     }
 
     public static void saveGrokGate(Context ctx, String key, boolean ok) {
-        saveGate(ctx, key, KEY_GATE_GROK, ok);
+        saveGateVerdict(ctx, key, "grok", ok ? "ok" : "err");
+    }
+
+    /**
+     * 三态闸门结果写入（唯一真相来源）：
+     * <ul>
+     *   <li>{@code ok}：写入/续期白名单，并清除该节点的 bad 冷却记录；</li>
+     *   <li>{@code bad}：明确地区封锁证据，撤销白名单并记入 2 小时冷却表；</li>
+     *   <li>{@code err}：超时/429/403/挑战页等未测明结论 —— 直接返回，不动白名单。</li>
+     * </ul>
+     * site 取 google / chatgpt / claude / grok（也兼容内部 pref key）。
+     */
+    public static synchronized void saveGateVerdict(Context ctx, String key, String site, String verdict) {
+        if (ctx == null || key == null || key.isEmpty()) return;
+        String prefKey = gatePrefKeyForSite(site);
+        if (prefKey.isEmpty()) return;
+        String badPref = KEY_GATE_BAD_PREFIX + gateSiteName(site);
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        if ("err".equals(verdict) || verdict == null) {
+            // err 不落白名单、也不撤销旧 ok —— 网络抖动不能推翻好节点资格
+            return;
+        }
+        Set<String> next = new HashSet<>();
+        Set<String> bad = new HashSet<>();
+        try {
+            Set<String> got = sp.getStringSet(prefKey, null);
+            if (got != null) {
+                for (String e : got) {
+                    int at = e.lastIndexOf('@');
+                    if (at > 0 && e.substring(0, at).equals(key)) continue;
+                    next.add(e);
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        long now = nowMillis();
+        bad.addAll(loadGateBadEntries(sp, badPref, now));
+        bad.removeIf(e -> e.startsWith(key + "@"));
+        if ("ok".equals(verdict)) {
+            next.add(key + "@" + now);
+        } else {
+            bad.add(key + "@" + now);
+        }
+        sp.edit().putStringSet(prefKey, next).putStringSet(badPref, bad).apply();
+    }
+
+    private static String gateSiteName(String site) {
+        if (KEY_GATE_GG.equals(site)) return "google";
+        if (KEY_GATE.equals(site)) return "chatgpt";
+        if (KEY_GATE_CLAUDE.equals(site)) return "claude";
+        if (KEY_GATE_GROK.equals(site)) return "grok";
+        return site == null ? "" : site;
+    }
+
+    private static String gatePrefKeyForSite(String site) {
+        if (site == null) return "";
+        switch (site) {
+            case "google": case KEY_GATE_GG: return KEY_GATE_GG;
+            case "chatgpt": case KEY_GATE: return KEY_GATE;
+            case "claude": case KEY_GATE_CLAUDE: return KEY_GATE_CLAUDE;
+            case "grok": case KEY_GATE_GROK: return KEY_GATE_GROK;
+            default: return "";
+        }
+    }
+
+    private static Set<String> loadGateBadEntries(SharedPreferences sp, String badPref, long now) {
+        Set<String> out = new HashSet<>();
+        try {
+            Set<String> raw = sp.getStringSet(badPref, null);
+            if (raw == null) return out;
+            for (String e : raw) {
+                int at = e.lastIndexOf('@');
+                if (at <= 0) continue;
+                long stamp = Long.parseLong(e.substring(at + 1));
+                long ms = stamp < 100000000000L ? stamp * 86400000L : stamp;
+                if (now - ms <= PinPolicy.BAD_GATE_COOLDOWN_MS) out.add(e);
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    /** 最近被明确判为地区封锁（bad）的节点 key 集合（2 小时冷却期内不再自动选）。 */
+    public static Set<String> loadGateBadKeys(Context ctx, String site) {
+        String badPref = KEY_GATE_BAD_PREFIX + gateSiteName(site);
+        SharedPreferences sp = ctx.getSharedPreferences(PREFS, Context.MODE_PRIVATE);
+        Set<String> out = new HashSet<>();
+        for (String e : loadGateBadEntries(sp, badPref, nowMillis())) {
+            int at = e.lastIndexOf('@');
+            if (at > 0) out.add(e.substring(0, at));
+        }
+        return out;
     }
 
     private static void saveGate(Context ctx, String key, String prefKey, boolean ok) {
@@ -976,6 +1098,27 @@ public final class ConfigBuilder {
         }
         return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, costs, ggTags,
                 ccTags, crTags);
+    }
+
+    /** 粘性钉选入口：aiPins（站点 google/chatgpt/claude/grok -> 基础 tag）优先于白名单顺序。 */
+    public static String fullConfig(List<Node> nodes, String selected, String fallbackTag,
+                                    java.util.Map<String, Double> costs,
+                                    java.util.Map<String, String> aiPins) throws Exception {
+        if (nodes == null || nodes.isEmpty()) throw new IllegalStateException("没有可用节点");
+        List<JSONObject> proxies = new ArrayList<>();
+        Set<String> cgTags = new HashSet<>();
+        Set<String> ggTags = new HashSet<>();
+        Set<String> ccTags = new HashSet<>();
+        Set<String> crTags = new HashSet<>();
+        for (Node n : nodes) {
+            proxies.add(n.outbound);
+            if (n.cg) cgTags.add(n.tag);
+            if (n.gg) ggTags.add(n.tag);
+            if (n.cc) ccTags.add(n.tag);
+            if (n.cr) crTags.add(n.tag);
+        }
+        return NodeConfigCodec.fullConfig(proxies, cgTags, selected, fallbackTag, costs, ggTags,
+                ccTags, crTags, aiPins);
     }
 
     // ---------------------------------------------------------- 分享链接解析

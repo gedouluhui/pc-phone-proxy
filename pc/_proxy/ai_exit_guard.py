@@ -63,14 +63,14 @@ URL_REGION = region_rules.URL_REGION
 BODY_REGION = region_rules.BODY_REGION
 
 DEFAULT_COOLDOWN = 600      # 刚失败过的节点 10 分钟内不再选（避免在一颗死节点上打转）
-DEFAULT_MIN_INTERVAL = 90   # 两次检查之间至少隔 90s：每次验证都要起 sing-box + 两面实测
-# 一轮里最多验几颗候选。单颗实测 15~20 秒，不设上限会把维护线程堵住几分钟。
-MAX_CANDIDATES_PER_CYCLE = 3
+DEFAULT_MIN_INTERVAL = 120  # 两次检查之间至少隔 120s：给节点喘息，也让失败连击跨足够时间
+# 一轮里最多验几颗候选（只统计真正测了的非冷却候选，不是先切片再过滤）。
+MAX_CANDIDATES_PER_CYCLE = 5
 # 2026-12-10：当前出口是死的（不是「不够快」）时，一轮只试 3 颗不够 ——
 # 实测 10 颗里 3 颗都不通，看门狗要等好几轮（每轮 16 分钟）才换得动，
 # 用户这段时间里 Gemini / AI Studio 全打不开。停机时多试几颗，代价只是
 # 这一轮维护久一点。
-MAX_CANDIDATES_ON_OUTAGE = 6
+MAX_CANDIDATES_ON_OUTAGE = 8
 
 
 def _host(url):
@@ -122,7 +122,8 @@ def classify_surface(status, final_url, body):
         return "bad"
     if any(marker in low for marker in BODY_REGION) or region_rules.looks_region_blocked(raw):
         return "bad"
-    if status == 200 and any(marker in low for marker in _ok_markers(final_url)):
+    if status == 200 and any(marker in low for marker in _ok_markers(final_url)) \
+            and not any(m in low for m in region_rules.CHALLENGE):
         return "ok"
     return "err"
 
@@ -189,6 +190,7 @@ class Guard:
         self.last_error = ""
         self._failed = {}        # tag -> 上次失败时间戳
         self._last_check = 0.0   # 本实例内的节流基准（跨进程靠 state 的 at）
+        self.max_candidates = MAX_CANDIDATES_ON_OUTAGE  # 调用方可对冷启动首轮设更小上限
 
     # ---------- 纯工具 ----------
 
@@ -241,7 +243,9 @@ class Guard:
         # （Google 家族由 site-gemini-aistudio 直接承担）。以前这里只读 grp-google，
         # 分流模式下永远读到 ""，守护直接空转 —— Gemini 就一直停在默认的 g0 上，
         # 而 g0 是不是活的没人管。没有 grp-google 时退到站点 selector。
-        name = self._now(GOOGLE_GROUP) or self._now(SITE_GROUP)
+        # 以真正承接 Gemini/AI Studio 路由的 SITE_GROUP 为准，不再拿 grp-google
+        # （urltest/自动组的当前成员）去覆盖用户正在正常使用的站点出口。
+        name = self._now(SITE_GROUP) or self._now(GOOGLE_GROUP)
         for _ in range(3):            # 最多钻三层，防止配置里出现环
             if not name:
                 return ""
@@ -268,47 +272,50 @@ class Guard:
             return False
 
     def switch(self, tag):
-        """把两个 selector 都切到 tag，并回读确认。返回 bool。
+        """把 Gemini/AI Studio 钉到已验证出口 tag。只动 Google 专用 selector。
 
-        为什么必须两个一起切：Gemini 的会话 Cookie 绑在出口 IP 上，grp-google 换了
-        而 site-gemini-aistudio 没换，用户看到的是「能开但一直转圈」，比被封更难查。
-        回读确认是必须的：PUT 返回 204 不代表 selector 真的动了。
+        - 绝不动 grp-main（默认出口），Google 换节点不再拖累全电脑普通流量。
+        - 先切主 selector 并回读确认；确认失败自动回滚原出口。
+        - grp-google 若存在且包含 tag，只做尽力同步（失败不影响主 selector）。
         """
         if not tag:
             return False
         if self._pin_locked() and tag != self.current():
-            # 钉锁只拦「换到别的节点」；两个 selector 被拆开时要切回**当前这颗**，
-            # 那是修复不是换点，否则锁着就永远修不回来。
             self.log("ai_exit_guard：AI_PIN_LOCK 存在，不自动切换到 %s（需要时手动换）" % tag)
             return False
-        # 只往「当前实例里真的存在」的分组上 PUT。
-        # 2026-12-12：分流模式的 pinned 配置没有 grp-google，以前无条件 PUT 必然失败，
-        # 整个守护在第一跳就返回 False，等于分流模式下自动维护完全没生效。
-        groups = [g for g in (GOOGLE_GROUP, SITE_GROUP) if self._now(g)]
-        if SITE_GROUP not in groups:
+        site_present = bool(self._now(SITE_GROUP))
+        google_present = bool(self._now(GOOGLE_GROUP))
+        primary = SITE_GROUP if site_present else (GOOGLE_GROUP if google_present else "")
+        if not primary:
             self.last_error = "no site selector to switch"
             self.log("ai_exit_guard：当前配置里找不到 %s，无法钉出口" % SITE_GROUP)
             return False
-        # grp-main 由新配置提供；老配置或测试桩里没有它，就不要往不存在的 selector 上 PUT。
-        if self._now(MAIN_GROUP):
-            groups.append(MAIN_GROUP)
-        for group in groups:
-            try:
-                control_api.json_request("PUT", self._url(group), timeout=3,
+        prev = self._now(primary)
+        try:
+            control_api.json_request("PUT", self._url(primary), timeout=4,
+                                     json_body={"name": tag})
+        except Exception as exc:  # noqa: BLE001
+            self.last_error = "%s: %s" % (type(exc).__name__, exc)
+            self.log("ai_exit_guard：切换 %s -> %s 失败（%s）" % (primary, tag, exc))
+            return False
+        now_primary = self._now(primary)
+        if now_primary != tag:
+            self.last_error = "switch unconfirmed: %s=%r" % (primary, now_primary)
+            if prev and prev != tag:
+                try:  # 回滚到切换前出口，绝不把站点悬在半空
+                    control_api.json_request("PUT", self._url(primary), timeout=4,
+                                             json_body={"name": prev})
+                except Exception:
+                    pass
+            self.log("ai_exit_guard：PUT 未生效，已回滚原出口（%s）" % self.last_error)
+            return False
+        if primary == SITE_GROUP and google_present and tag in (self._safe_outbound(GOOGLE_GROUP).get("outbounds") or []):
+            try:  # 尽力让诊断用的 grp-google 也一致，失败不推翻已成功的钉选
+                control_api.json_request("PUT", self._url(GOOGLE_GROUP), timeout=3,
                                          json_body={"name": tag})
-            except Exception as exc:  # noqa: BLE001
-                self.last_error = "%s: %s" % (type(exc).__name__, exc)
-                self.log("ai_exit_guard：切换 %s -> %s 失败（%s）" % (group, tag, exc))
-                return False
-        google_now = self._now(GOOGLE_GROUP) if GOOGLE_GROUP in groups else tag
-        site_now = self._now(SITE_GROUP)
-        if google_now == tag and site_now == tag:
-            return True
-        self.last_error = "switch unconfirmed: %s=%r %s=%r" % (
-            GOOGLE_GROUP, google_now, SITE_GROUP, site_now)
-        self.log("ai_exit_guard：PUT 已发但回读不一致（%s），视为切换未确认"
-                 % self.last_error)
-        return False
+            except Exception:
+                pass
+        return True
 
     # ---------- 状态 ----------
 
@@ -369,10 +376,21 @@ class Guard:
     def _write(self, tag, key, surfaces, now, confirmed=True):
         """原子写：临时文件 + os.replace（参考 google_gate.save）。"""
         failed = {k: float(v) for k, v in self._failed.items()}
-        data = {"tag": tag, "key": key, "at": float(now),
-                "surfaces": dict(surfaces or {}), "confirmed": bool(confirmed),
-                "failed": failed, "start_ts": float(now)}
+        prev = self._load_raw()
+        data = dict(prev) if isinstance(prev, dict) else {}
+        data.update({"tag": tag, "key": key, "at": float(now),
+                     "surfaces": dict(surfaces or {}), "confirmed": bool(confirmed),
+                     "cur_fails": int(getattr(self, "_cur_fail", 0) or 0),
+                     "failed": failed, "start_ts": float(now)})
         return self._atomic_state(data)
+
+    def _save_progress(self, now):
+        """保存连击计数与冷却表，跨进程重启也不丢失。"""
+        prev = self._load_raw()
+        data = dict(prev) if isinstance(prev, dict) else {}
+        data.update({"start_ts": float(now), "cur_fails": int(getattr(self, "_cur_fail", 0) or 0),
+                     "failed": {k: float(v) for k, v in self._failed.items()}})
+        self._atomic_state(data)
 
     # ---------- 决策 ----------
 
@@ -445,127 +463,160 @@ class Guard:
         except Exception:
             return False
 
+    def _concrete_selector_members(self, group_tag):
+        """读取目标 selector 当前的具体出站成员列表（只含具体节点，不含嵌套组）。"""
+        if not group_tag:
+            return []
+        ob = self._safe_outbound(group_tag)
+        raw = ob.get("outbounds") or ob.get("all") or []
+        out = []
+        for t in raw:
+            sub = self._safe_outbound(t)
+            # 嵌套 selector/urltest（有 outbounds 且无 server）跳过，只留具体节点
+            if isinstance(sub, dict) and sub.get("outbounds") and not sub.get("server"):
+                continue
+            if isinstance(sub, dict) and sub and "outbounds" in sub and not sub.get("server"):
+                continue
+            out.append(t)
+        return out
+
+    def _is_concrete(self, tag):
+        if not tag:
+            return False
+        if self._is_group_tag(tag):
+            return False
+        ob = self._safe_outbound(tag)
+        if not isinstance(ob, dict) or not ob:
+            return True  # 不知道详情时不误判为组；探测阶段会给出真实结论
+        return bool(ob.get("server")) or "server_port" in ob
+
+    def _is_group_tag(self, tag):
+        ob = self._safe_outbound(tag)
+        return bool(isinstance(ob, dict) and (ob.get("outbounds") or ob.get("type") in
+                                              ("Selector", "selector", "URLTest", "urltest")) and not ob.get("server"))
+
     def run_once(self):
-        """检查一轮并（必要时）换出口。永不抛异常。"""
+        """检查一轮并（必要时）换出口。永不抛异常。
+
+        粘性原则（2026-12-31）：
+        - 当前出口 `ok`：绝不动，不去管别的节点是不是更快。
+        - 当前出口 `bad`（明确地区拒绝）记 2 分、`err`（超时/429/挑战）记 1 分；
+          累计 >=3 分（2 次地区拒绝或 3 次传输失败）才找替代；计数落盘，跨进程累计。
+        - 替代候选必须现场真页面验证为 `ok` 才切；找不到合格候选就留在原出口继续试，
+          绝不退回 urltest / 未验证组。
+        """
         result = {"action": "error", "from": "", "to": "", "verdict": "",
                   "checked_at": 0.0}
         try:
             now = float(self.now())
             result["checked_at"] = now
-            last = self._last_check
             raw = self._load_raw()
+            # 跨进程恢复冷却表与连续失败计数（短进程模式每轮新建实例，内存字段会清零）
+            stored_failed = {k: float(v) for k, v in (raw.get("failed") or {}).items()
+                            if isinstance(v, (int, float))}
+            stored_failed.update(self._failed)
+            self._failed = stored_failed
+            last = self._last_check
             for key in ("at", "start_ts"):
                 value = raw.get(key)
                 if isinstance(value, (int, float)):
                     last = max(last, float(value))
             if last and now - last < self.min_interval:
                 result["action"] = "throttled"
-                self.log("ai_exit_guard：距上次检查仅 %.0fs（<%.0fs），本轮不验证"
-                         % (now - last, self.min_interval))
                 return result
             self._last_check = now
-            # 立刻落一个「本轮已开始」的标记。两个维护进程同时起来时（实测 01:03
-            # 就发生过一次：两边都读到旧 at，于是各跑了一整轮、把 5 颗节点验了两遍），
-            # 后到的那一轮会被这里挡住，不用等它跑完才写 at。
             self._mark_started(now)
 
+            target_group = SITE_GROUP if self._now(SITE_GROUP) else (
+                GOOGLE_GROUP if self._now(GOOGLE_GROUP) else "")
             cur = self.current()
             result["from"] = cur
             if not cur:
                 result["action"] = "error"
-                self.log("ai_exit_guard：读不到 %s 的当前出口（%s），本轮不动"
-                         % (GOOGLE_GROUP, self.last_error or "空值"))
+                self.log("ai_exit_guard：读不到当前 Google 出口（%s），本轮不动"
+                         % (self.last_error or "空值"))
                 return result
 
-            # 3. 当前出口先验。
-            # 2026-12-14（用户要求）：**能用就不许动**。之前看着「当前出口探测失败」
-            # 就立刻切，结果 03:35 把还在用的 g8 换成了 g2（闸门随后判 bad）——
-            # 用户的正反馈是「能用的，被自动换成了过不了地区的」。
-            # 现在要求「连续两次探测失败」才认定为不可用，单次抖动一律保持现状。
-            if self._cooled(cur, now):
-                self.log("ai_exit_guard：当前出口 %s 在冷却期内刚失败过，直接挑新出口"
-                         % cur)
-                result["verdict"] = "err"
+            cur_is_group = self._is_group_tag(cur) or not self._is_concrete(cur)
+            if cur_is_group:
+                # 当前 selector 指在自动组/嵌套组上，而不是具体已验证节点：
+                # 不做失败分等待，直接进入候选验证，尽快把站点固定到一颗真页面 ok 的节点上。
+                self.log("ai_exit_guard：当前 %s 落在非具体节点/自动组上，直接寻找可钉的具体出口" % cur)
+                cur_res = {"verdict": "err", "surfaces": {}, "detail": {}}
+                result["verdict"] = "group"
+                self._cur_fail = 3
             else:
                 cur_res = self._check(cur, now)
                 result["verdict"] = cur_res["verdict"]
-                if cur_res["verdict"] != "ok":
-                    self._cur_fail = int(getattr(self, "_cur_fail", 0) or 0) + 1
-                    if self._cur_fail < 2:
-                        self.log("ai_exit_guard：当前出口 %s 本次%s（第 %d 次），"
-                                 "先不动，下一轮再确认"
-                                 % (cur, cur_res["verdict"], self._cur_fail))
-                        result["action"] = "keep"
-                        result["to"] = cur
+            prev_fails = max(int(raw.get("cur_fails") or 0),
+                             int(getattr(self, "_cur_fail", 0) or 0))
+            if cur_res["verdict"] == "ok":
+                self._cur_fail = 0
+                # 只有当 selector 当前指向的是某个自动组、或钉选记录缺失时才写入对齐，
+                # 避免每 2 分钟无意义地反复 PUT 重置 selector。
+                direct_now = self._now(SITE_GROUP) if self._now(SITE_GROUP) else cur
+                if direct_now != cur:
+                    if not self.switch(cur):
+                        result.update(action="error", to=direct_now)
+                        self._save_progress(now)
                         return result
+                    result["action"] = "switch"
                 else:
-                    self._cur_fail = 0
-                if cur_res["verdict"] == "ok":
-                    key = pin_key(self._safe_outbound(cur))
-                    site_now = self._now(SITE_GROUP)
-                    confirmed = True
-                    if site_now and site_now != cur:
-                        # 两个 selector 被拆开了：先修回同一个出口，再算 keep。
-                        self.log("ai_exit_guard：%s 与 %s 不在同一出口（%s），补切 %s"
-                                 % (GOOGLE_GROUP, SITE_GROUP, site_now, cur))
-                        confirmed = self.switch(cur)
-                        if not confirmed:
-                            result["action"] = "error"
-                            result["to"] = cur
-                            return result
-                        self._write(cur, key, cur_res.get("surfaces"), now, True)
-                        result["action"] = "switch"
-                        result["to"] = cur
-                        return result
-                    self._write(cur, key, cur_res.get("surfaces"), now, True)
                     result["action"] = "keep"
-                    result["to"] = cur
-                    self.log("ai_exit_guard：%s 两面都拿到真页面，继续钉着" % cur)
-                    return result
-                self.log("ai_exit_guard：当前出口 %s 判定为 %s（%s），开始找替代"
-                         % (cur, cur_res["verdict"], self._describe(cur_res)))
-
-            # 4. 按 members 顺序逐颗验，第一颗 ok 的就切过去（稳定优先，不挑最快）。
-            # 顺序/冷却规则和 pick() 完全一致，这里只是边验边筛的增量版本。
-            # 最多试 3 颗：每颗要起一次临时 sing-box 再打两个页面，实测单颗 15~20 秒，
-            # 不设上限会让一轮检查拖到几分钟，把维护线程堵住。
-            limit = (MAX_CANDIDATES_PER_CYCLE if result.get("verdict") == "ok"
-                     else MAX_CANDIDATES_ON_OUTAGE)
-            for tag in self._members()[:limit]:
-                if tag == cur:
-                    continue
-                if self._cooled(tag, now):
-                    self.log("ai_exit_guard：跳过 %s（冷却期内刚失败过）" % tag)
-                    continue
-                if self._gate_bad(tag):
-                    self.log("ai_exit_guard：跳过 %s（google_gate 判地区不支持，不再试）" % tag)
-                    continue
-                res = self._check(tag, now)
-                if res["verdict"] != "ok":
-                    self.log("ai_exit_guard：候选 %s 不合格（%s）"
-                             % (tag, self._describe(res)))
-                    continue
-                if not self.switch(tag):
-                    # 切不过去也记失败，免得下一轮又在它身上重试到超时。
-                    # 这里**直接收手**、不再试下一颗：PUT 已经发出去了一半，
-                    # 两个 selector 可能正处于分叉状态，继续换只会把分叉叠加得更乱。
-                    # 下一轮（≥min_interval 后）会先修回同一出口。
-                    self._failed[tag] = now
-                    result["action"] = "error"
-                    self.log("ai_exit_guard：%s 切换未确认，本轮停止，保留后续修复机会"
-                             % tag)
-                    return result
-                self._write(tag, pin_key(self._safe_outbound(tag)),
-                            res.get("surfaces"), now, True)
-                result["action"] = "switch"
-                result["to"] = tag
-                self.log("ai_exit_guard：两个 selector 已切到 %s 并回读确认" % tag)
+                result["to"] = cur
+                self._write(cur, pin_key(self._safe_outbound(cur)),
+                            cur_res.get("surfaces"), now, True)
+                self.log("ai_exit_guard：%s Gemini 真页面正常，继续钉着（不换节点）" % cur)
                 return result
 
-            # 5. 一颗合格的都没有：保留现状，绝不切到未验证节点。
-            result["action"] = "no-pin"
-            self.log("ai_exit_guard：没有验证通过的出口，保留 %r 不动（宁可不换，"
-                     "也不把用户的 Google 会话丢到未知节点）" % cur)
+            step = 2 if cur_res["verdict"] == "bad" else 1
+            cur_fails = prev_fails + step
+            self._cur_fail = cur_fails
+            self._save_progress(now)
+            if not cur_is_group and cur_fails < 3:
+                self.log("ai_exit_guard：当前出口 %s 本次 %s（累计失败分 %d/3），先不动，下轮再确认"
+                         % (cur, cur_res["verdict"], cur_fails))
+                result.update(action="keep", to=cur)
+                return result
+
+            self.log("ai_exit_guard：当前出口 %s 持续异常（%s，失败分 %d），开始寻找已验证替代"
+                     % (cur, self._describe(cur_res), cur_fails))
+            limit = max(1, int(getattr(self, "max_candidates", MAX_CANDIDATES_ON_OUTAGE) or MAX_CANDIDATES_ON_OUTAGE))
+            tried = 0
+            switch_error = False
+            members_all = list(self._members() or [])
+            target_members = self._concrete_selector_members(target_group)
+            if target_members:
+                tset = set(target_members)
+                # Prefer selector's own concrete members, plus any member_fn items also in tset
+                members_all = list(dict.fromkeys(
+                    [t for t in target_members if t in set(members_all)] + target_members))
+            for tag in members_all:
+                if tried >= limit:
+                    break
+                if tag == cur or self._cooled(tag, now) or self._gate_bad(tag):
+                    continue
+                tried += 1
+                res = self._check(tag, now)
+                if res["verdict"] != "ok":
+                    self.log("ai_exit_guard：候选 %s 不合格（%s）" % (tag, self._describe(res)))
+                    continue
+                if not self.switch(tag):
+                    self._failed[tag] = now
+                    switch_error = True
+                    self._save_progress(now)
+                    continue
+                self._cur_fail = 0
+                self._write(tag, pin_key(self._safe_outbound(tag)),
+                            res.get("surfaces"), now, True)
+                result.update(action="switch", to=tag, verdict="ok")
+                self.log("ai_exit_guard：已热切换到真页面验证通过的出口 %s（旧连接自然收尾）" % tag)
+                return result
+
+            # 找不到合格替代：保留当前出口，绝不切到未验证节点，也不把失败分清零成失忆。
+            self._save_progress(now)
+            result.update(action="error" if switch_error else "no-pin", to=cur)
+            self.log("ai_exit_guard：暂无真页面验证通过的新出口，保留当前 %s 继续重试（不乱跳）" % cur)
             return result
         except Exception as exc:  # noqa: BLE001 - run_once 契约：永不抛
             self.last_error = "%s: %s" % (type(exc).__name__, exc)
@@ -655,4 +706,12 @@ def verify_outbound(ob, port, timeout=12.0, fetch=None):
         verdicts[name] = classify_surface(status, final_url, body)
         detail[name] = {"status": status, "final_url": final_url or "",
                         "bytes": len(body or b"")}
-    return {"verdict": overall(verdicts), "surfaces": verdicts, "detail": detail}
+    # Gemini 真页面 ok 即可承载 Gemini 会话（AI Studio 匿名根路径常跳登录页，正文标记
+    # 对不上不应一票否决 Gemini）；但任一面明确 bad（地区拒绝）都必须判 bad。
+    if verdicts.get("gemini") == "bad" or verdicts.get("aistudio") == "bad":
+        verdict = "bad"
+    elif verdicts.get("gemini") == "ok":
+        verdict = "ok"
+    else:
+        verdict = "err"
+    return {"verdict": verdict, "surfaces": verdicts, "detail": detail}

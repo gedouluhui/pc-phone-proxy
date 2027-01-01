@@ -73,7 +73,9 @@ class PoolSwitch(unittest.TestCase):
 
     def test_two_live_is_accepted(self):
         # bad = 能连上但 Google 判地区不支持：节点是活的，算数
-        self.assertTrue(self.S.pool_switch_ok({"a": "ok", "b": "bad", "c": "err"}))
+        self.assertTrue(self.S.pool_switch_ok({"a": "ok", "b": "ok", "c": "err"}))
+        # bad（地区不支持）不能算作 Google 可用容量：1 ok + 1 bad 不达 2 个 ok 的门槛。
+        self.assertFalse(self.S.pool_switch_ok({"a": "ok", "b": "bad", "c": "err"}))
 
     def test_no_verdicts_is_rejected(self):
         self.assertFalse(self.S.pool_switch_ok({}))
@@ -146,7 +148,7 @@ class NoRegression(unittest.TestCase):
 
     def test_two_live_rejected_when_current_has_three(self):
         S = self.S
-        v = {"a": "ok", "b": "bad", "c": "err"}
+        v = {"a": "ok", "b": "ok", "c": "err"}
         self.assertTrue(S.pool_switch_ok(v))
         self.assertFalse(S.pool_switch_ok(v, S.switch_min_live(3)))
 

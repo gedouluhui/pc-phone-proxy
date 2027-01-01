@@ -11,7 +11,7 @@
 An auto-selecting proxy for **Windows (portable + installed, sing-box)** and **Android (own app, Xray)**.
 It harvests public nodes, benchmarks them itself (TCP → download → upload → a region gate), picks the
 fastest working egress, switches when a node dies, and keeps domestic traffic direct.
-No account, no telemetry, no paid tier. Current release line: **v4.1.0** (Android versionCode 14).
+No account, no telemetry, no paid tier. Current release line: **v4.2.0** (Android versionCode 15).
 
 > **This repository ships no usable nodes.** Node credentials are someone else's password. The public APK
 > contains no nodes but does contain **one-tap import from public lists** (URLs only, fetched at runtime).
@@ -21,6 +21,21 @@ No account, no telemetry, no paid tier. Current release line: **v4.1.0** (Androi
 > *Import → From public sources* and it fetches a pool, then benchmarks it. Want zero taps after install?
 > Build the private variant yourself (`assets/nodes.json` is git-ignored and must never be committed).
 > Both are signed with the same key, so they install over each other.
+
+**v4.2.0 (2026-12-31)** makes AI exit pinning strictly sticky and removes every mechanism that used to swap a working Gemini/AI exit mid-session.
+
+- **Single concrete egress per AI site**: Android AI domains now route via `outboundTag` directly to one pinned concrete node (no `leastLoad` balancer, no duplicated `gg-*`/`cg-*` outbounds, observatory probes `proxy-` only every 5m). On PC all Google AI domains route to one canonical selector (`site-gemini-aistudio`); `ai_exit_guard` never overrides it from `grp-google` and never moves `grp-main`. Site selectors (`site-*`) use `interrupt_exist_connections=true` so switching away from a persistently failing exit also drops that site's stale HTTP/2 connections (no "log says switched but browser still broken"); `grp-main`/`grp-any`/`grp-probe` stay `false` so unrelated traffic and probes are never interrupted.
+- **Tri-state gate results**: `err` (timeout/429/403/challenge) never revokes a previously verified `ok` (neither Android gate whitelists nor `google_gate.json`), and 429/403 are never classified `ok`. Only explicit region-block evidence (`bad`) revokes eligibility.
+- **Switch only after confirmed failure and pre-verified target**: failure score persists across processes (`bad`=2, `err`=1, switch at >=3), and a replacement is switched in only if it verifies `ok` on real pages right now. If none qualifies, the current exit stays put — never falls back to `grp-any`, an unverified urltest group, or tier-2 `blocked` candidates. Pins survive config rebuilds by `server:port` (PC) and content key (Android), and never yield to a "2x/3x faster" node on background pool refreshes.
+- **Manual actions & background maintenance are non-disruptive**: Android public-source rescan/import and manual speed tests never restart the VPN; pressing AI gate keeps the current connection if the pin is still valid. Manual node selection is respected for all traffic (no `ai-block` blackhole). PC guards run in both TUN and split mode, `live_probe` only observes guarded AI sites, background maintenance windows never stop TUN into direct mode, and cold start runs an immediate Google real-page pin verification before reporting ready.
+
+**v4.2.0 round-2 audit hardening (2027-01-01)** fixes deeper real-world gaps:
+
+- **Android applies pin updates in place with instant rollback**: no full VPN teardown / no pool re-test / no fallback re-pick. Members and the general `fallback` stay untouched; only the kernel is restarted with the updated pin config, and if the new config fails to start it immediately rolls back to the last known-good config JSON. Guards also converge pending `AiPins` drift to the running core (45s coalescing, max 3 auto reloads per 10 minutes).
+- **Android accuracy/UX**: version chip reads `PackageInfo.versionName` dynamically; first-run empty-pool dialog has a one-tap 「立即启动」 CTA; traffic speed and active egress use per-tag byte deltas instead of cumulative totals.
+- **PC split-mode PAC no longer misroutes AI traffic**: OpenAI domains removed from `STEAM` (they no longer detour to Steam port 2096); `GOOGLE_APP` uses only the guarded main instance's `general/fast` endpoints (never hardcoded 2103/2101/2096 or retired 2098, never `DIRECT`).
+- **PC probe switch is read-back confirmed**: `_switch_probe` verifies `grp-probe.now == tag` before fetching; otherwise returns `err(probe_switch_failed)` without sending any request (no stale-node false verdicts).
+- **PC guards only verify/switch concrete members of the target selector**: candidate lists are intersected with the selector's actual member tags; group tags are never probed or kept as pins. TUN rules put `site_routing.domain_rules()` + `GOOGLE_APP` ahead of `STEAM_TUN`/catch-alls, and `site-gemini-aistudio` covers shared `GOOGLE_AI_DOMAINS` (`google.com`/`googleapis.com` auth+API same egress IP as Gemini pages).
 
 **v4.1.0 (2026-12-31)** adds region-verified AI exit pinning and hands-off pool maintenance on both platforms.
 

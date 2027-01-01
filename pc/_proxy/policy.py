@@ -7,6 +7,6 @@ AI_DOMAINS = ["chatgpt.com","openai.com","oaistatic.com","oaiusercontent.com","c
 AI_CHATGPT_DOMAINS = ["chatgpt.com","openai.com","oaistatic.com","oaiusercontent.com","chatgpt.livekit.cloud","sora.chatgpt.com","platform.openai.com"]
 AI_CLAUDE_DOMAINS = ["claude.ai","claude.com","anthropic.com","claudeusercontent.com"]
 AI_GROK_DOMAINS = ["grok.com","x.com","twitter.com","t.co","twimg.com"]
-GOOGLE_AI_DOMAINS = ["aida.googleapis.com","aistudio.google.com","alkalimakersuite-pa.clients6.google.com","antigravity.google","cloudaicompanion.googleapis.com","cloudcode-pa.googleapis.com","daily-cloudcode-pa.googleapis.com","gemini.google.com","generativelanguage.googleapis.com","ggpht.com","google.com","googleapis.com","googleusercontent.com","gstatic.com","gvt1.com","gvt2.com","jetski-webchannel.googleapis.com","labs.google","makersuite.google.com","notebooklm.google.com"]
+GOOGLE_AI_DOMAINS = ["aida.googleapis.com","aistudio.google.com","alkalimakersuite-pa.clients6.google.com","antigravity.google","cloudaicompanion.googleapis.com","cloudcode-pa.googleapis.com","daily-cloudcode-pa.googleapis.com","gemini.google.com","generativelanguage.googleapis.com","google.com","googleapis.com","googleusercontent.com","gstatic.com","jetski-webchannel.googleapis.com","labs.google","makersuite.google.com","notebooklm.google.com"]
 UDP_POLICY = {'allow_user_override': True, 'default': 'reject', 'quic': 'reject'}
 DNS_POLICY = {'domestic': ['223.5.5.5'], 'dot': 'reject', 'ipv6': 'proxy', 'remote': ['https://1.1.1.1/dns-query']}

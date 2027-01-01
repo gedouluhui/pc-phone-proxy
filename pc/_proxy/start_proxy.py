@@ -664,6 +664,19 @@ def main():
         vf = P.verify_applied("127.0.0.1:%d" % FAST)
         vc = P.verify_applied("127.0.0.1:%d" % CLI)
 
+        # ---- 启动首轮 Google 出口钉选 ----------------------------------
+        # 分流栈刚起（或复用）后立刻用 in-probe 抓 Gemini 真页面确认出口：当前出口 ok 就不动，
+        # 不合格则热切到验证通过的候选，避免用户刚开 Gemini 落在未验证的初始节点上。
+        try:
+            import maintenance as _M
+            _mcfg_path = os.path.join(HERE, "maintenance.json")
+            _mcfg = _M.load_config(_mcfg_path)
+            _mr = _M.MaintenanceRunner(HERE, _mcfg)
+            _gres = _mr.guard_ai_exit(force=True, max_candidates=4)
+            log("      Gemini 首轮出口验证: %s" % _gres.get("action"))
+        except Exception as e:
+            log("      [警告] Gemini 首轮出口验证未完成（后台守护会接着做）: %r" % (e,))
+
         # ---- report ------------------------------------------------
         log("[2/3] 浏览器分流 PAC: " + info["url"])
         log("      ChatGPT/Claude -> %d   网页/Git/HF -> %d   Reddit -> %s"

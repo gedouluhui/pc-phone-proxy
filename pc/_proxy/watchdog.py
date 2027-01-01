@@ -446,6 +446,9 @@ def bulk_active(min_mb=20):
 
 
 def rebuild(reason, st, force=False):
+    if os.path.isfile(A.data("TUN_ACTIVE")):
+        log("TUN_ACTIVE 存在：分流看门狗不重建 pinned 栈（交由 tun_supervisor 处理）")
+        return False
     if not enabled():
         log("REBUILD skipped: ENABLED 已被删除（用户已关闭代理）")
         return False
@@ -784,6 +787,14 @@ def main():
                 log("ENABLED removed -> exit（不再写回任何代理设置）")
                 break
             now = time.time()
+            if os.path.isfile(A.data("TUN_ACTIVE")):
+                # TUN 模式接管期间，分流看门狗绝不做端口检查/重建/PAC 回写/环境变量回写，
+                # 否则两套守护互相抢出口、把 TUN 的 PAC 和路由覆盖掉。
+                if now - last.get("status", 0) >= 60:
+                    last["status"] = now
+                    write_status(st)
+                time.sleep(20)
+                continue
 
             # ---- ports -------------------------------------------------
             if now - last.get("ports", 0) >= 60:
@@ -836,7 +847,10 @@ def main():
                            or b"unsupported_country" in body
                            or b"cf-chl-" in body)
                 gok = code == "200" and size > 50000 and not blocked
-                if not gok:
+                n = None
+                # 只在连续第二次失败时才 nudge urltest（nudge 会立即按延迟换出口）；
+                # 单次 000 不强制全组重测换节点，ChatGPT 钉选由 SitePinGuard 负责。
+                if not gok and fails.get("general", 0) >= 1:
                     n = nudge("grp-general")
                     if n >= 0:
                         time.sleep(2)
@@ -857,16 +871,16 @@ def main():
                         log("ChatGPT gate back to OK")
                     fails["general"] = 0
                 else:
-                    dead = ("group dead" in str(code)) or n < 0
+                    dead = ("group dead" in str(code)) or (n is not None and n < 0)
                     gate_fail("general", "%s/%s" % (code, size), dead)
 
                 # HTTPS：80 在 bestroute 里被强制 direct，用它探测等于没走代理
                 fcode, _ = curl_probe("https://www.gstatic.com/generate_204", FAST)
                 fok = fcode in ("204", "200")
-                if not fok:
-                    # bestroute.py 把 in-h-f / in-s-f 路由到 grp-any，不是 grp-fast
-                    n = nudge("grp-any")
-                    if n >= 0:
+                nf = None
+                if not fok and fails.get("fast", 0) >= 1:
+                    nf = nudge("grp-any")
+                    if nf >= 0:
                         time.sleep(2)
                         fcode, _ = curl_probe("https://www.gstatic.com/generate_204",
                                               FAST)
@@ -877,10 +891,9 @@ def main():
                 if fok:
                     fails["fast"] = 0
                 else:
-                    # 只有「Clash API 完全打不通」才算整栈已死（n < 0）：
-                    # n == 0 是「这一轮探针全超时」，免费节点上很常见，
-                    # 用它当「死透了」会让看门狗过度重建，反而把好栈拆掉。
-                    gate_fail("fast", fcode, n < 0)
+                    # 只有「已经 nudge 过且 Clash API 完全打不通」才算整栈已死：
+                    # 单次 curl 失败 / n==0 都可能是免费节点抖动，绝不 force rebuild。
+                    gate_fail("fast", fcode, nf is not None and nf < 0)
 
                 ccode, _ = curl_probe("https://www.gstatic.com/generate_204", CLI)
                 st["gate"]["cli"] = {"code": ccode, "ok": ccode in ("204", "200")}

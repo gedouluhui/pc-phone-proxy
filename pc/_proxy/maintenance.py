@@ -58,6 +58,8 @@ class MaintenanceResult:
 # Cloudflare 挑战，如果把「探测不了」当成「节点坏了」，系统会永远在无意义地切节点；
 # 但完全不降级又会让真故障永远不报，所以留一个上限。
 INCONCLUSIVE_LIMIT = 6
+# 由专用真页面 pin 守卫全权负责切换的站点：live_probe 只做观测记录，绝不改 selector。
+GUARDED_AI_SITES = frozenset({"gemini", "aistudio", "chatgpt", "codex", "claude"})
 
 # 同一站点两次浏览器复核之间的最小间隔（秒）。复核要起一次 sing-box + 一次
 # headless 浏览器，live_probe 默认 60 秒一轮，不限频会一直拉浏览器。
@@ -341,9 +343,9 @@ class MaintenanceRunner:
                 route_state.setdefault("browser_verified", {})[result.node] = now
             # 当前节点「探测不了」但池里已有浏览器验证过可用的 claude 出口时，也升级：
             # 未知不等于好，能确认的出口优先。
-            pin_managed = self._site_pin_fresh(spec.key, now)
+            pin_managed = spec.key in GUARDED_AI_SITES or self._site_pin_fresh(spec.key, now)
             if pin_managed:
-                record["managed_by"] = "site_guard"
+                record["managed_by"] = "pin_guard"
             if (not pin_managed and verdict in ("reachable", "inconclusive")
                     and spec.key == "claude"):
                 verified = [item for item in candidates
@@ -362,54 +364,32 @@ class MaintenanceRunner:
                         "node": replacement, "changed_at": now,
                         "reason": "browser_verified_upgrade"}
                     route_state.setdefault("preferred", {})[spec.key] = replacement
-            if pin_managed and failures >= threshold:
-                # 由 SitePinGuard 负责换出口；这里只保留观测计数，不跟它对着切。
-                failures = 0
-                record["failures"] = 0
-            if failures >= threshold:
+            # Gemini / AI Studio / ChatGPT / Claude 由专用真页面 pin 守卫独占切换权：
+            # live_probe 的 curl 超时/429 只是弱证据，绝不能在这里把守卫钉好的出口换掉。
+            if pin_managed:
+                record["failures"] = min(failures, threshold * 3)
+            elif failures >= threshold:
+                # 仅 grok / x 等无专用 pin 守卫的站点走这条路，且绝不降级切到未验证节点。
                 replacement = self.route.failover(spec.key, result.node, candidates,
                                                   avoid=tuple(used_nodes))
-                if replacement == ESCAPE_TAG:
-                    # 该站点已无任何可用专用出口：释放回通用组，并把 preferred 删掉。
-                    # 绝不能再把坏节点写成默认值 —— 那正是「Claude 永远走那颗 TLS
-                    # 握手就断的节点」的成因。
-                    released = self.route.release(spec.key)
-                    changed = True
-                    failures = 0
-                    record["failures"] = failures
-                    record["reason"] = "no_eligible_exit"
-                    failovers[spec.key] = ESCAPE_TAG
-                    if released:
-                        record["node"] = ANY_GROUP
-                    route_state.setdefault("sites", {})[spec.key] = {
-                        "node": record["node"], "changed_at": now,
-                        "reason": "no_eligible_exit"}
-                    route_state.setdefault("preferred", {}).pop(spec.key, None)
-                    dropped.add(spec.key)
-                    print("[maintenance] %s 没有可用专用出口（failover=%s），"
-                          "已释放回通用出口组；preferred 里的旧节点已删除"
-                          % (spec.key, self.route.last_failover_tier))
-                elif replacement:
-                    changed = True
-                    failures = 0
-                    record["failures"] = failures
-                    failovers[spec.key] = replacement
-                    # 只有「真的换成了另一颗，并且回读确认切换生效」才写 preferred：
-                    # 旧版无条件写，等于把坏节点固化成以后每次重建的默认值。
+                if replacement and replacement != ESCAPE_TAG:
                     confirmed = (replacement != result.node
                                  and self.route.current(spec.key) == replacement)
                     if confirmed:
+                        changed = True
+                        failures = 0
+                        record["failures"] = 0
                         record["node"] = replacement
+                        failovers[spec.key] = replacement
                         route_state.setdefault("sites", {})[spec.key] = {
                             "node": replacement, "changed_at": now,
                             "reason": "live_probe_failure"}
                         route_state.setdefault("preferred", {})[spec.key] = replacement
                     else:
-                        # 切换没被确认（API 抖动或 selector 不认这颗节点）：不要撒谎，
-                        # 让下一轮继续尝试，而不是把 preferred 写成一颗没生效的节点。
                         record["switch_unconfirmed"] = replacement
-                        print("[maintenance] %s 切换 %s 未被确认，暂不写 preferred"
-                              % (spec.key, replacement))
+                else:
+                    # 没有合格替代就保持当前出口（不释放到未验证的 grp-any、不清 preferred）。
+                    record["reason"] = "keep_current_no_verified_replacement"
             sites[spec.key] = record
             if record["node"] not in ("live", "", ANY_GROUP):
                 used_nodes.add(record["node"])
@@ -618,83 +598,18 @@ class MaintenanceRunner:
                 cur = max(cur, speed[server])
         return best, cur
 
-    def _after_pool_refresh(self):
-        if (self.root / "TUN_ACTIVE").is_file():
-            healthy = self._tun_looks_healthy()
-            best, cur = self._speed_gap()
-            # 新池比当前出口快 3 倍以上（或当前出口根本没有测速数据）就换，
-            # 否则保持现状 —— 只「能通」不再等于「值得留」。
-            # 2026-12-14 02:26：这条判据我刚写就闯祸 —— 当前出口没有测速数据时也判
-            # 「值得换」，于是把 02:23 刚起来的隧道拆掉，重建卡在停分流栈那步，
-            # 用户直接没网。现在只有**双方都有数据且快 3 倍**才自动重建；
-            # 情况不明就保持现状，宁可用慢的，也不要把能用的拆掉。
-            worth = best > 0 and cur > 0 and best >= cur * 3
-            if healthy and not worth:
-                print("[maintenance] 新节点池已落盘；当前隧道健康且不慢"
-                      "（新池最快 %.0f KB/s，当前 %.0f KB/s），不重建" % (best, cur),
-                      flush=True)
-                return
-            if healthy and worth:
-                print("[maintenance] 新池快得多（%.0f KB/s vs 当前 %.0f KB/s），重建隧道换出口"
-                      % (best, cur), flush=True)
-            request = self.root / "REBUILD_REQUEST"
-            temporary = request.with_suffix(".tmp")
-            temporary.write_text("maintenance\n", encoding="utf-8")
-            temporary.replace(request)
-            return
-        # 2026-12-08：分流模式下不再「刷新完立刻重建」。
-        #
-        # bestroute --apply 的顺序是「先停旧栈，再起候选」。这个窗口期只要本进程
-        # 被杀掉（切换模式、关掉启动窗口、看门狗重启、用户点关闭代理），就会停在
-        # 「旧栈已停、新栈没起」——而 ENABLED 和系统代理还在，用户看到的就是
-        # 「代理开着但全网上不去」。2026-12-08 22:31 实测正是这样把整台机器弄断的，
-        # 而那次重建本来毫无必要：当时的出口还能开 ChatGPT。
-        #
-        # 现在改成：当前出口确实不可用才重建；健康时只把新节点池落盘，
-        # 由看门狗在它自己的巡检里、用受控的方式切换（它会在重建前先确认必要）。
-        # 2026-12-12：一次 000 就判「不健康」太急。免费节点偶尔一次探测失败，
-        # 就会触发一次「先停旧栈再起候选」的重建 —— 这正是把好好的代理拆掉的原因。
-        # 现在给两次机会，并且把「Gemini/AI Studio 还能打开」也算健康：
-        # 用户真正在意的线没断，就没有理由去动它。
-        healthy = False
-        try:
-            import proxyctl as _P
-            for attempt in range(2):
-                healthy = bool(_P.gate_one("127.0.0.1:2101").get("general"))
-                if healthy:
-                    break
-                if attempt == 0:
-                    time.sleep(3)
-        except Exception:
-            healthy = False
-        if not healthy:
-            try:
-                import watchdog as _W
-                healthy = _W.ai_path_ok()
-                if healthy:
-                    print("[maintenance] ChatGPT 门禁没过，但 Gemini/AI Studio 正常，"
-                          "视为健康", flush=True)
-            except Exception:
-                pass
-        if healthy:
-            print("[maintenance] 新节点池已落盘；当前出口健康，不在这里重建"
-                  "（避免停旧栈/起新栈之间被打断）", flush=True)
-            return
-        # 探针跑完这几秒里用户可能刚好切到 TUN：这时再 bestroute --apply 会
-        # 在旁边另起一套分流出口，和 TUN 抢端口。改成交给 TUN 的重建请求。
-        if (self.root / "TUN_ACTIVE").is_file():
-            request = self.root / "REBUILD_REQUEST"
-            temporary = request.with_suffix(".tmp")
-            temporary.write_text("maintenance\n", encoding="utf-8")
-            temporary.replace(request)
-            print("[maintenance] 已切换到 TUN，新池改为重建请求", flush=True)
-            return
-        try:
-            self.pool._run_script("bestroute.py", ["--apply"], 600)
-        finally:
-            # 重建成功与否都要过这一关：失败时把上一份配置拉回来，
-            # 绝不能留下「旧栈已停、新栈没起」的状态。
-            self._ensure_live_stack()
+    def _after_pool_refresh(self, reason="scheduled"):
+        """后台池子刷新只补充候选与验证数据，绝不主动拆掉正在使用的隧道/分流栈。
+
+        旧机制的问题：TUN 下「新池测速快 3 倍」就写 REBUILD_REQUEST 重建整隧道；
+        分流下 2101 的 general 探针挂两次就 bestroute --apply 先停旧栈再启新栈 ——
+        用户的 Gemini 明明在另一个钉选出口上用得好好的，也被迫跟着断流换节点。
+        现在统一只落盘新候选池：运行中的 AI 出口由 pin 守卫经 Clash API 热切换维护；
+        整栈只在进程真死（看门狗负责）或用户在界面/脚本显式重扫时重建。
+        """
+        print("[maintenance] 新候选池已落盘（reason=%s）；当前运行中的出口保持不动，"
+              "由 AI 钉选守护按需热切换吸收新节点" % reason, flush=True)
+        return
 
     def pool_lock(self):
         """Full pool refresh uses its own lock, never blocking fast AI guards."""
@@ -749,7 +664,7 @@ class MaintenanceRunner:
                 self._guard_log("TUN 模式没有 bootstrap 代理（2103）：本轮按时间预算全量抓取")
                 os.environ.pop("HARVEST_FAST", None)
         report = self.pool.refresh(reason)
-        self._after_pool_refresh()
+        self._after_pool_refresh(reason)
         return MaintenanceResult("pool", True, "node pool refreshed",
                                  {"generation": report.generation,
                                   "candidates": len(report.candidates)})
@@ -856,14 +771,16 @@ class MaintenanceRunner:
         按可用性依次回退，别让「换个模式就没有候选」把守护变成空转。
         """
         data = self._tun_config()
-        for want in ("grp-google", "site-gemini-aistudio", "grp-general"):
+        for want in ("site-gemini-aistudio", "grp-google", "grp-general"):
             for outbound in data.get("outbounds") or []:
                 if isinstance(outbound, dict) and outbound.get("tag") == want:
                     members = [tag for tag in (outbound.get("outbounds") or [])
-                               if isinstance(tag, str) and tag in by_tag]
+                               if isinstance(tag, str) and tag in by_tag
+                               and probe_inbound.is_node_outbound(by_tag[tag])]
                     if members:
                         return members
-        return []
+        # 兜底：所有具体出站节点（绝不包含 urltest / selector 组 tag）
+        return probe_inbound.node_tags_from_config(data)
 
     def _has_probe_inbound(self):
         cfg = self._tun_config() or {}
@@ -876,6 +793,40 @@ class MaintenanceRunner:
         base = _api_base(self.root)
         endpoint = "%s/proxies/%s" % (base, urllib.parse.quote(probe_inbound.PROBE_GROUP, safe=""))
         control_api.json_request("PUT", endpoint, timeout=4, json_body={"name": tag})
+        # 必须回读确认 grp-probe 真的切到了 tag！若 PUT 未生效就发起请求，
+        # 测到的会是 grp-probe 上一轮残留的节点，把「A 的结论」错记到「B」头上。
+        for _ in range(4):
+            try:
+                data = control_api.json_request("GET", endpoint, timeout=3) or {}
+            except Exception:
+                data = {}
+            item = data
+            if isinstance(data, dict) and isinstance(data.get("proxies"), dict):
+                item = data["proxies"].get(probe_inbound.PROBE_GROUP, {})
+            elif isinstance(data, dict) and probe_inbound.PROBE_GROUP in data:
+                item = data[probe_inbound.PROBE_GROUP]
+            if isinstance(item, dict) and item.get("now") == tag:
+                return True
+            time.sleep(0.15)
+        raise RuntimeError("probe selector did not switch to %s" % tag)
+
+    def _selector_member_nodes(self, by_tag, selector_tags):
+        """返回目标 selector 成员表中真实存在的具体出站节点（排除 urltest/嵌套组 tag）。
+
+        selector 的成员表在配置生成时固定，运行时 PUT 一个不在成员表里的 tag 必然失败。
+        守卫只能验证并切换 selector 真正拥有的成员，否则会出现「测通过却切不上」。
+        """
+        data = self._tun_config()
+        for want in selector_tags:
+            for ob in data.get("outbounds") or []:
+                if not (isinstance(ob, dict) and ob.get("tag") == want):
+                    continue
+                members = [t for t in (ob.get("outbounds") or [])
+                           if isinstance(t, str) and t in by_tag
+                           and probe_inbound.is_node_outbound(by_tag[t])]
+                if members:
+                    return members
+        return []
 
     def _fetch_region_gl(self, port):
         """取 YouTube GL（Google 服务端按出口 IP 判定的国家）。"""
@@ -885,7 +836,7 @@ class MaintenanceRunner:
             req = urllib.request.Request(google_gate.YT_URL, headers={
                 "User-Agent": google_gate.UA, "Accept-Language": "en-US,en;q=0.9",
                 "Cookie": "SOCS=CAI; CONSENT=YES+1"})
-            with op.open(req, timeout=12) as resp:
+            with op.open(req, timeout=8) as resp:
                 m = google_gate.GL_RE.search(resp.read(1500000))
                 return m.group(1).decode() if m else None
         except Exception:
@@ -899,20 +850,39 @@ class MaintenanceRunner:
         """
         if not self._has_probe_inbound():
             return None
-        self._switch_probe(tag)
+        try:
+            self._switch_probe(tag)
+        except Exception as exc:
+            # 探针没切过去就绝不发请求（否则会拿旧节点的结果冒充新节点结论）
+            return {"verdict": "err", "surfaces": {},
+                    "detail": {"reason": "probe_switch_failed",
+                               "error": type(exc).__name__}}
+        # 给 selector 切换留出极短生效时间；grp-probe 已设 interrupt_exist_connections=False，
+        # 不会掐断别的请求，这里只是避免紧接着的 connect 撞到旧选择。
+        time.sleep(0.35)
         port = probe_inbound.PROBE_PORT
         if kind == "google":
-            res = ai_exit_guard.verify_outbound({}, port, timeout=25,
-                                                fetch=ai_exit_guard._fetch)
-            # verify_outbound 只需要 port；outbound 参数里的 key 不是判定必需项。
+            gst, gurl, gbody = ai_exit_guard._fetch("https://gemini.google.com/app", port, 12)
+            gem_v = region_rules.classify_site_page("google_gemini", gst, gurl, gbody)
+            surfaces = {"gemini": gem_v}
+            detail = {"google_gemini": {"status": gst, "final_url": gurl, "bytes": len(gbody or b"")}}
+            if gem_v == "bad":
+                return {"verdict": "bad", "surfaces": surfaces, "detail": detail}
             gl = self._fetch_region_gl(port)
-            res["detail"]["gl"] = gl or ""
-            if region_rules.country_ok(gl) is False:
-                res["verdict"] = "bad"
-                res["surfaces"]["gl"] = "bad"
-                return res
-            # GL 读不到时，要求页面证据确实是 ok（verify_outbound 已保证）。
-            return res
+            detail["gl"] = gl or ""
+            gl_ok = region_rules.country_ok(gl)
+            if gl_ok is False:
+                surfaces["gl"] = "bad"
+                return {"verdict": "bad", "surfaces": surfaces, "detail": detail}
+            ast, aurl, abody = ai_exit_guard._fetch("https://aistudio.google.com/", port, 10)
+            ai_v = region_rules.classify_site_page("google_aistudio", ast, aurl, abody)
+            surfaces["aistudio"] = ai_v
+            detail["google_aistudio"] = {"status": ast, "final_url": aurl, "bytes": len(abody or b"")}
+            if ai_v == "bad":
+                return {"verdict": "bad", "surfaces": surfaces, "detail": detail}
+            # Gemini 真页面 ok + GL 非封锁国家 = 可用（AI Studio 跳登录 err 不否决 Gemini）。
+            verdict = "ok" if gem_v == "ok" else "err"
+            return {"verdict": verdict, "surfaces": surfaces, "detail": detail}
         url = ("https://chatgpt.com/" if kind == "chatgpt" else "https://claude.ai/")
         status, final_url, body = ai_exit_guard._fetch(url, port, 20)
         verdict = region_rules.classify_site_page(kind, status, final_url, body)
@@ -922,18 +892,22 @@ class MaintenanceRunner:
 
     def _verify_ai_outbound(self, tag, outbound):
         """先走探针入站拿真实页面；配置还没有探针入站时退回旧路径。"""
-        probed = None
         try:
             probed = self._verify_via_probe(tag, "google")
         except Exception as error:
-            self._guard_log("探针入站验证异常（%s），退回旧探测路径" % type(error).__name__)
+            self._guard_log("探针入站验证异常（%s）" % type(error).__name__)
             probed = None
         if probed is not None:
+            # 同步沉淀 google_gate（err 不覆盖 ok），让持久地区库反映守卫的真页面结论
+            verdict = probed.get("verdict")
+            key = google_gate.node_key(outbound or {})
+            if key and verdict in ("ok", "bad"):
+                try:
+                    google_gate.save({key: verdict})
+                except Exception:
+                    pass
             return probed
-        if (self.root / "TUN_ACTIVE").is_file():
-            return self._verify_via_api(tag)
-        with self._shadow_for(outbound) as port:
-            return ai_exit_guard.verify_outbound(outbound, port)
+        return {"verdict": "err", "surfaces": {}, "detail": {"reason": "probe_unavailable"}}
 
     AI_SURFACE_URLS = (
         ("gemini", "https://gemini.google.com/app"),
@@ -978,7 +952,7 @@ class MaintenanceRunner:
         verdict = "ok" if ok == len(self.AI_SURFACE_URLS) else "err"
         return {"verdict": verdict, "surfaces": surfaces, "detail": detail}
 
-    def guard_ai_exit(self):
+    def guard_ai_exit(self, force=False, max_candidates=None):
         """把 AI / Google 家族钉在一颗实测可用的出口上，掉线就换。
 
         为什么需要它：grp-google 的默认值是 urltest（按延迟选），而被 Google 判
@@ -987,10 +961,24 @@ class MaintenanceRunner:
         是关的，成员变坏后运行期没有任何纠正，只能等十几分钟的重扫。
         这里用 Clash API 热切换（不断流、不重启隧道），每 min_interval 秒最多检查一次。
         """
+        if not self._has_probe_inbound():
+            return {"action": "no-probe", "reason": "运行配置无探针入站，不凭状态码盲切"}
         by_tag = self._tun_outbounds_by_tag()
-        members = self._google_members(by_tag)[:6]
+        sel_members = self._selector_member_nodes(
+            by_tag, ("site-gemini-aistudio", "grp-google"))
+        raw_members = sel_members or self._google_members(by_tag)
+        # 只从目标 selector 真实拥有的具体节点里挑候选（避免验完却因不在成员表切不上）。
+        # 若 selector 里含 urltest 兜底组，其组内具体节点也已在 selector 成员表中的才入选。
+        all_nodes = probe_inbound.node_tags_from_config(self._tun_config())
+        pool = [t for t in all_nodes if (t in set(raw_members))] if sel_members else list(
+            dict.fromkeys(list(raw_members) + all_nodes))
+        gate_ok_keys = {k for k, v in (google_gate.load() or {}).items() if v == "ok"}
+        combined = list(dict.fromkeys(pool))
+        preferred = [t for t in combined if google_gate.node_key(by_tag.get(t) or {}) in gate_ok_keys]
+        others = [t for t in combined if t not in set(preferred)]
+        members = (preferred + others)[:24]
         if not members:
-            return {"action": "no-pin", "reason": "配置里没有 grp-google 成员"}
+            return {"action": "no-pin", "reason": "配置里没有具体候选出口"}
         try:
             secret = get_or_create()
         except Exception:
@@ -1003,8 +991,10 @@ class MaintenanceRunner:
             state_path=str(self.root / "google_pin.json"),
             verify=self._verify_ai_outbound,
             log=self._guard_log,
-            min_interval=int(self.config.get("limits", {}).get("ai_guard_interval", 45)),
+            min_interval=(0 if force else max(90, int(self.config.get("limits", {}).get("ai_guard_interval", 120)))),
         )
+        if max_candidates is not None:
+            guard.max_candidates = max(1, int(max_candidates))
         return guard.run_once()
 
     def guard_google_gate_refresh(self, max_nodes=10):
@@ -1036,7 +1026,13 @@ class MaintenanceRunner:
         for ob in outbounds:
             if isinstance(ob, dict) and ob.get("tag") == "grp-google":
                 preferred = [t for t in (ob.get("outbounds") or []) if t in node_tags]
-        ordered = list(dict.fromkeys(preferred + node_tags))[:max(1, int(max_nodes))]
+        pinned_now = ""
+        try:
+            pinned_now = json.loads((self.root / "google_pin.json").read_text(encoding="utf-8")).get("tag") or ""
+        except Exception:
+            pinned_now = ""
+        ordered_all = [t for t in dict.fromkeys(preferred + node_tags) if t != pinned_now]
+        ordered = ordered_all[:max(1, int(max_nodes))]
         by_tag = {o.get("tag"): o for o in outbounds if isinstance(o, dict)}
         verdicts = {}
         counts = {"ok": 0, "bad": 0, "err": 0}
@@ -1048,12 +1044,7 @@ class MaintenanceRunner:
             v = res.get("verdict")
             if v not in ("ok", "bad", "err"):
                 v = "err"
-            # GL 合格但页面恰好 429：地区成员资格仍算 ok（与 google_gate.decide 一致）
-            if v == "err":
-                status = ((res.get("detail") or {}).get("google_gemini") or {}).get("status")
-                gl_ok = region_rules.country_ok((res.get("detail") or {}).get("gl") or "")
-                if status in (429, 403) and gl_ok is True:
-                    v = "ok"
+            # 注意：429/403/超时一律保持 err，绝不升格成 ok；google_gate.save 也不会用 err 覆盖 ok。
             key = google_gate.node_key(by_tag.get(tag) or {})
             if key:
                 verdicts[key] = v
@@ -1072,7 +1063,7 @@ class MaintenanceRunner:
         "claude": ("site-claude", "claude"),
     }
 
-    def guard_site_exit(self, site_key):
+    def guard_site_exit(self, site_key, force=False):
         """让 ChatGPT / Claude 也有 Google 那样的自动钉出口守护。
 
         以前 ChatGPT 和 Claude 只靠 urltest 探 ``/cdn-cgi/trace`` 与 ``robots.txt``——
@@ -1081,8 +1072,10 @@ class MaintenanceRunner:
         """
         selector_tag, kind = self.SITE_GUARD_KINDS[site_key]
         by_tag = self._tun_outbounds_by_tag()
-        # 候选顺序：配置里 node_tags 的顺序即优先级（已按排名），去掉分组。
-        members = probe_inbound.node_tags_from_config(self._tun_config())
+        # 候选必须来自该 selector 的实际成员表（具体节点，剔除组 tag），
+        # 否则真页面验完 PUT 也会因非成员失败。
+        members = self._selector_member_nodes(by_tag, (selector_tag,)) \
+            or probe_inbound.node_tags_from_config(self._tun_config())
 
         def verify(tag, _ob):
             return self._verify_via_probe(tag, kind)
@@ -1096,7 +1089,7 @@ class MaintenanceRunner:
             state_path=str(self.root / ("site_pin_%s.json" % site_key)),
             verify_fn=verify if self._has_probe_inbound() else None,
             log=self._guard_log,
-            min_interval=int(self.config.get("limits", {}).get("ai_guard_interval", 45)) * 2,
+            min_interval=(0 if force else max(120, int(self.config.get("limits", {}).get("ai_guard_interval", 120)))),
         )
         if not self._has_probe_inbound():
             return {"action": "no-probe", "site": site_key}
@@ -1126,31 +1119,46 @@ class MaintenanceRunner:
         if mode != "auto":
             raise ValueError("unsupported maintenance mode")
         now = time.time()
+        report = {}
         if (self.root / "TUN_ACTIVE").is_file():
             try:
                 import tun_supervisor
                 tun_supervisor.maintain(now)
             except Exception as error:
-                report = {"tun_maintain_error": type(error).__name__}
-            else:
-                report = {}
-            # AI / Google 出口守卫：和隧道维护同一轮跑，但自己有限频。
-            # 放在 TUN 分支里，是因为它依赖运行中的 singbox_tun.json 与 Clash API。
+                report["tun_maintain_error"] = type(error).__name__
+        # 钉选守卫在 TUN 和分流模式下都要跑（分流模式也有 in-probe + Clash API 19090）。
+        for label, fn in (("ai_exit", self.guard_ai_exit),):
             try:
-                report["ai_exit"] = self.guard_ai_exit()
+                report[label] = fn()
             except Exception as error:
-                report["ai_exit_error"] = type(error).__name__
-            for site_key in self.SITE_GUARD_KINDS:
+                report["%s_error" % label] = type(error).__name__
+        for site_key in self.SITE_GUARD_KINDS:
+            try:
+                report["site_guard_%s" % site_key] = self.guard_site_exit(site_key)
+            except Exception as error:
+                report["site_guard_%s_error" % site_key] = type(error).__name__
+        try:
+            report["google_gate"] = self.guard_google_gate_refresh()
+        except Exception as error:
+            report["google_gate_error"] = type(error).__name__
+        # 仅在 Google 守卫确认「当前配置里一个能验证通过的替代都没有」（no-pin），
+        # 且当前隧道 Gemini 真页面也确实不通时，才请求一次整池重建（每小时最多一次）。
+        if ((self.root / "TUN_ACTIVE").is_file()
+                and (report.get("ai_exit") or {}).get("action") == "no-pin"
+                and not self._tun_looks_healthy()):
+            req_marker = self.root / "pool_rebuild_request.json"
+            last_req = 0.0
+            try:
+                last_req = float(json.loads(req_marker.read_text(encoding="utf-8")).get("at") or 0)
+            except Exception:
+                pass
+            if now - last_req >= 3600:
                 try:
-                    report["site_guard_%s" % site_key] = self.guard_site_exit(site_key)
-                except Exception as error:
-                    report["site_guard_%s_error" % site_key] = type(error).__name__
-            try:
-                report["google_gate"] = self.guard_google_gate_refresh()
-            except Exception as error:
-                report["google_gate_error"] = type(error).__name__
-        else:
-            report = {}
+                    req_marker.write_text(json.dumps({"at": now}), encoding="utf-8")
+                    (self.root / "REBUILD_REQUEST").write_text("no_verified_pin", encoding="utf-8")
+                    self._guard_log("当前配置所有候选均验证不过且 Gemini 不通，请求受控重建节点池")
+                except OSError:
+                    pass
         results = []
         health = self._site_health()
         intervals = self.config.get("intervals_seconds", {})

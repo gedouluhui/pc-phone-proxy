@@ -88,18 +88,18 @@ public final class NodePool {
 
     private static final String KEY_LAST_AUTO_GATE = "last_auto_gate";
     private static final String KEY_LAST_AUTO_OK = "last_auto_gate_ok";
-    private static final long AUTO_GATE_GAP_MS = 6L * 3600 * 1000;
+    private static final long AUTO_GATE_GAP_MS = 2L * 3600 * 1000;
     /** 上次一个合格节点都没验出来时的重试间隔。 */
     private static final long AUTO_GATE_RETRY_MS = 30L * 60 * 1000;
 
     /**
-     * 自动 AI 闸门：验出过合格节点就 24 小时一次；一个都没验出来则 30 分钟重试。
+     * 自动 AI 闸门：已验出合格节点（且有钉选守护自我续期）每 2 小时补一轮新血；一个都没验出来则 30 分钟重试。
      *
      * 原来不分结果一律 24 小时。免费节点几小时就换一批，早上验出 0 个合格，
      * 当天就再也不会试了 —— 用户看到的是「AI 一直走通用出口」。
      */
     public static boolean autoGateDue(Context ctx) {
-        long gap = prefs(ctx).getLong(KEY_LAST_AUTO_OK, 1) > 0 ? AUTO_GATE_GAP_MS : AUTO_GATE_RETRY_MS;
+        long gap = prefs(ctx).getLong(KEY_LAST_AUTO_OK, 0) > 0 ? AUTO_GATE_GAP_MS : AUTO_GATE_RETRY_MS;
         return System.currentTimeMillis() - prefs(ctx).getLong(KEY_LAST_AUTO_GATE, 0) >= gap;
     }
 
@@ -160,10 +160,24 @@ public final class NodePool {
     public static List<ConfigBuilder.Node> runtimeMembers(List<ConfigBuilder.Node> alive,
                                                           List<ConfigBuilder.Node> all,
                                                           String selection) {
+        return runtimeMembers(alive, all, selection, null);
+    }
+
+    /** 运行成员：AI 钉选节点（mustInclude）必须在内，哪怕它不在通用测速前 30 名里。 */
+    public static List<ConfigBuilder.Node> runtimeMembers(List<ConfigBuilder.Node> alive,
+                                                          List<ConfigBuilder.Node> all,
+                                                          String selection,
+                                                          List<ConfigBuilder.Node> mustInclude) {
         List<ConfigBuilder.Node> out = new ArrayList<>();
+        Set<String> seenTags = new HashSet<>();
+        if (mustInclude != null) {
+            for (ConfigBuilder.Node n : mustInclude) {
+                if (n != null && seenTags.add(n.tag)) out.add(n);
+            }
+        }
         for (ConfigBuilder.Node n : alive) {
             if (out.size() >= RUNTIME_MAX) break;
-            out.add(n);
+            if (seenTags.add(n.tag)) out.add(n);
         }
         if (selection != null && !selection.isEmpty() && !"auto".equals(selection)) {
             ConfigBuilder.Node sel = ConfigBuilder.find(all, selection);
@@ -211,12 +225,21 @@ public final class NodePool {
 
     /** 删掉连续失败 ≥ minFails 次的导入节点，返回删除数。内置节点不删，只是不进运行配置。 */
     public static int pruneDeadImports(Context ctx, int minFails) {
+        return pruneDeadImports(ctx, minFails, java.util.Collections.emptySet());
+    }
+
+    /** 清理连续失败的导入节点；protectKeys（当前 AI 钉选 / 收藏）绝不清理。 */
+    public static int pruneDeadImports(Context ctx, int minFails, Set<String> protectKeys) {
         synchronized (LOCK) {
             List<String> keep = new ArrayList<>();
             int removed = 0;
             for (String u : ConfigBuilder.loadImportedUris(ctx)) {
                 String k = keyOfUri(u);
                 NodeHealth.Entry e = k == null ? null : NodeHealth.get(ctx, k);
+                if (k != null && protectKeys != null && protectKeys.contains(k)) {
+                    keep.add(u);
+                    continue;
+                }
                 if (k == null || (e != null && e.ms <= 0 && e.fails >= minFails)) {
                     removed++;
                 } else {

@@ -29,6 +29,7 @@ import app_paths as A
 import config_transaction
 import control_secret
 import site_routing
+from pathlib import Path
 import probe_inbound
 import singbox_compat
 import process_identity as I
@@ -310,7 +311,9 @@ def site_selectors(node_tags, defaults, verified=None, have_google_group=True, p
         tag = sel.get("tag")
         fallback = SITE_FALLBACK.get(tag, "grp-any")
         if not have_google_group and fallback == "grp-google":
-            fallback = "grp-any"
+            # Google 出口绝不兜底到 grp-any（未验证地区、urltest 乱跳）：
+            # 退到具体节点，由 ai_exit_guard 经探针验证后用 Clash API 热切换。
+            fallback = node_tags[0] if node_tags else ""
         members = [t for t in (sel.get("outbounds") or []) if isinstance(t, str)]
         if fallback and fallback not in members:
             members = [fallback] + members
@@ -451,38 +454,17 @@ def build_config():
     _ok_tags = [o.get("tag") for o in google_ranked
                 if _gate.get(google_gate.node_key(o)) == "ok" and o.get("tag")]
     google_pick = ""
+    # 粘性钉选：只要 pin 对应的节点（按 server:port key 反查）还在池里，且没有被
+    # 闸门明确判为地区封锁（bad），就一直沿用这颗。TTL 过期、部分刷新缺项、历史测速
+    # 有别人更快，都不能成为换掉一颗正在正常工作的 Gemini 出口的理由。
     if _pin_key:
         for o in google_ranked:
-            if google_gate.node_key(o) == _pin_key and o.get("tag") in _ok_tags:
+            if (google_gate.node_key(o) == _pin_key and o.get("tag")
+                    and _gate.get(google_gate.node_key(o)) != "bad"):
                 google_pick = o.get("tag")
                 break
     if not google_pick and _pin_tag in _ok_tags:
         google_pick = _pin_tag
-    if not google_pick and _pin_key and not _gate:
-        # 2026-12-09：闸门结论只有 6 小时有效期。过期后原来会得到 google_pick=""，
-        # grp-google 于是退回「没验证过」的 urltest —— 等于把 Gemini / AI Studio
-        # 悄悄丢到一颗可能被判「不支持你所在的地区」的节点上，用户只看到转圈。
-        # 过期时沿用上次真正验证过的那一颗，等下一轮闸门刷新再纠正。
-        for o in google_ranked:
-            if google_gate.node_key(o) == _pin_key and o.get("tag"):
-                google_pick = o.get("tag")
-                print("[ai] Google 闸门结论已过期，沿用上次验证过的 %s（%s）"
-                      % (google_pick, _pin_key))
-                break
-    # 「稳定优先」不等于「钉死在一颗慢节点上」：pin 可能已经明显变慢，而池里
-    # 有同样过闸门、快得多的节点。deep 里的 dl_kbps 是实测吞吐，直接用，
-    # 不额外消耗流量。倍率定 2 倍：避免在两个差不多的节点之间来回跳。
-    if google_pick and _ok_tags:
-        _fastest = _ok_tags[0]          # google_ranked 已按深测吞吐降序
-        if _fastest != google_pick:
-            cur_kbps = _speed(next((o for o in google_ranked
-                                    if o.get("tag") == google_pick), {}))
-            fast_kbps = _speed(next((o for o in google_ranked
-                                     if o.get("tag") == _fastest), {}))
-            if fast_kbps > 0 and (cur_kbps <= 0 or fast_kbps >= 2 * cur_kbps):
-                print("[ai] %s 实测 %.0f KB/s，改用更快的 %s（%.0f KB/s）"
-                      % (google_pick, cur_kbps, _fastest, fast_kbps))
-                google_pick = _fastest
     if not google_pick and _ok_tags:
         google_pick = _ok_tags[0]
     GATE_SUMMARY["pick"] = google_pick
@@ -528,16 +510,23 @@ def build_config():
         for _tag in ([google_pick] if google_pick else []) + all_tags:
             if _tag and _tag not in main_members:
                 main_members.append(_tag)
+        _verified_grp_tags = list(dict.fromkeys(
+            ([google_pick] if google_pick else []) + _gate_ok_tags))
+        _grp_pool = (_verified_grp_tags or ([google_pick] if google_pick else [])
+                     or _gate_clean_tags or all_tags)
         outbounds = outbounds + [
             {"type": "urltest", "tag": "grp-google-auto",
              "outbounds": gmembers[:10],
              "url": "https://gemini.google.com/robots.txt",
-             "interval": "60s", "tolerance": 300},
+             "interval": "180s", "tolerance": 500},
             {"type": "selector", "tag": "grp-google",
-             "outbounds": ["grp-google-auto"] + all_tags,
-             # 默认钉到闸门判 ok 的那一颗，而不是 urltest：见 GOOGLE_PIN 的注释。
-             "default": google_pick or "grp-google-auto",
-             "interrupt_exist_connections": True},
+             # 有 ok 时只放已验证具体节点（pin 在最前），自动组只作最后的兼容兜底项；
+             # 默认永远是具体节点，切换不掐断已有连接。
+             "outbounds": list(dict.fromkeys(list(_grp_pool) + ["grp-google-auto"])),
+             "default": (google_pick or (_gate_ok_tags[0] if _gate_ok_tags else "")
+                         or (_gate_clean_tags[0] if _gate_clean_tags else "")
+                         or (all_tags[0] if all_tags else "grp-google-auto")),
+             "interrupt_exist_connections": False},
             # 默认出口 = 普通流量，**不跟着 AI 那颗钉**。
             #
             # AI 组必须钉死一颗（地区闸门跟 IP 走，换来换去会让 Gemini 会话翻车），
@@ -549,7 +538,7 @@ def build_config():
             {"type": "selector", "tag": "grp-main",
              "outbounds": main_members,
              "default": "grp-any",
-             "interrupt_exist_connections": True},
+             "interrupt_exist_connections": False},
             # 每个 AI 站一条专用 urltest：探针必须打在站点自己身上。用 gstatic
             # 探出来的「最快」节点很可能连站点的 TLS 都建不起来，用户看到的就是
             # 「某个站打不开」。连不上的成员由 urltest 自动跳过（见 AI_SITE_PROBES）。
@@ -662,20 +651,13 @@ def build_config():
     # selector 会退到表里的下一个成员 —— 也就是 g0，而 g0 对 chatgpt/claude/
     # grok/x 全是 000（2026-12-09 实测），页面直接打不开，且之后不再跟随组切换。
     # 把已验证过闸门的那一颗紧跟在组后面，退路就变成一颗真能用的节点。
-    if google_pick:
-        for _g in site_groups:
-            _grp = SITE_FALLBACK.get(_g.get("tag"))
-            if not _grp:
-                continue
-            _mem = _g.get("outbounds") or []
-            _rest = [t for t in _mem if t not in (_grp, google_pick)]
-            _g["outbounds"] = ([_grp] if _grp in _mem else []) + [google_pick] + _rest
-            # 默认值直接钉到这一颗，而不是指向组：sing-box 在组还没选出成员的那几秒
-            # 会把 selector 落到成员表里的某个具体节点上（实测落到 g0，一个对
-            # chatgpt/claude/grok/x 全 000 的节点），而且之后不再跟随组的变化。
-            # 钉死一颗已验证的节点，启动即可用；组仍排在成员表第一位，需要时可由
-            # 维护线程 / Clash API 切过去，自愈能力不丢。
-            _g["default"] = google_pick
+    # 每个站点只认自己的 pin（_sel_pins 已按各站 pin 文件与 key 解析好），
+    # 绝不能再像旧版那样把所有站点（含 ChatGPT / Claude）统一改成 google_pick ——
+    # 那会把 ChatGPT/Claude 自己的验证钉选在每次重建时悄悄换成 Google 节点。
+    for _g in site_groups:
+        _own = _sel_pins.get(_g.get("tag"))
+        if _own and _own in (_g.get("outbounds") or []):
+            _g["default"] = _own
     _site_tags = {g.get("tag") for g in site_groups}
     stale = [o for o in outbounds if o.get("tag") in _site_tags]
     if stale:
@@ -778,6 +760,11 @@ def build_config():
                 {"domain_suffix": EXIT_PROBE_DOMAINS, "outbound": "grp-any"},
                 {"domain_suffix": pacroute.DOMESTIC, "outbound": "direct"},
                 {"domain_suffix": pacroute.SENSITIVE, "outbound": "direct"},
+                # AI 站点专用 selector 规则必须排在 STEAM / DIRECT / 家族兜底之前，
+                # 任何泛域名清单都不能把 AI 会话劫到未验证出口。
+                *site_routing.domain_rules(),
+                {"domain_suffix": pacroute.GOOGLE_APP,
+                 "outbound": "site-gemini-aistudio" if any(g.get("tag") == "site-gemini-aistudio" for g in site_groups) else "grp-main"},
                 {"ip_is_private": True, "outbound": "direct"},
                 # DNS 交给上面的 doh 解析器（见 dns 段），UDP/QUIC 仍直连
                 {"protocol": "dns", "action": "hijack-dns"},
@@ -789,24 +776,16 @@ def build_config():
                 # （2026-11-23 日志：142.251.x:80 走 direct 全部 i/o timeout），交给代理；
                 # 其余明文 HTTP 仍按下一条直连，不经过免费节点。
                 {"domain_suffix": GOOGLE_FAMILY, "port": 80,
-                 "outbound": "grp-google" if gmembers else "grp-any"},
+                 "outbound": "site-gemini-aistudio"},
                 {"domain_suffix": GOOGLE_DNS, "port": 80, "outbound": "grp-any"},
                 # 明文 HTTP 不经免费节点（与分流模式一致）
                 {"port": 80, "outbound": "direct"},
                 {"domain_suffix": pacroute.DIRECT, "outbound": "direct"},
                 {"domain_suffix": pacroute.STEAM_DIRECT, "outbound": "direct"},
-                # AI 站必须走合格出口；其余默认走合并组
-                # 站点专用 selector 必须排在 Google 家族 / Amazon / GENERAL 之前：
-                # 以前这三条写在前面，`gemini.google.com` 先命中 GOOGLE_APP 去了 grp-google，
-                # site-gemini-aistudio 这条规则从来没有生效过 —— 维护线程把出口「切换」
-                # 到某颗节点、日志也写着已切，但真实流量根本不看那个 selector。
-                # 顺序：先让「按站点钉出口」赢，再让「按家族兜底」。
-                *site_routing.domain_rules(),
-                {"domain_suffix": pacroute.GOOGLE_APP,
-                 "outbound": "grp-google" if gmembers else "grp-general"},
-                # Google 全家与 AI 子站同一个出口（见 GOOGLE_FAMILY 注释）
+                # 非 AI 的 Google 大流量（YouTube 视频等，不在上面的规则里）走普通默认池，
+                # 既不挤占 Gemini 钉选的节点带宽，也不让 Gemini 跟着视频连接跳 IP。
                 {"domain_suffix": GOOGLE_FAMILY,
-                 "outbound": "grp-google" if gmembers else "grp-any"},
+                 "outbound": "grp-main"},
                 # Amazon 系下载走同源探针的 Amazon 组；没有成员时退回合并组。
                 {"domain_suffix": AMAZON_DL, "outbound": am_out},
                 {"domain_suffix": pacroute.GENERAL, "outbound": "grp-general"},
@@ -1396,6 +1375,16 @@ def start_admin():
             stream.write(time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         start_supervisor()
         register_guard_task()
+        try:
+            # 启动即完成首轮 Google 真页面钉选：当前出口 ok 就只复核续期不动它，
+            # 临时出口/坏出口则当场热切到已验证节点，不让用户第一次打开 Gemini 去试错。
+            import maintenance as _M
+            _cfg = _M.load_config(Path(__file__).resolve().with_name("maintenance.json"))
+            _r = _M.MaintenanceRunner(HERE, _cfg)
+            _res = _r.guard_ai_exit(force=True, max_candidates=4)
+            log("启动首轮 Google 出口验证: %s" % _res)
+        except Exception as _e:
+            log("启动首轮 Google 出口验证异常（不影响隧道，后台守护会继续）: %r" % (_e,))
         return 0, "TUN 已接管全部流量 (pid=%d, %s)" % (state["process"].pid, IFACE)
 
     reason = (getattr(tx, "last_reason", "") or "未知原因").strip()

@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "intervals_seconds": {
-  "live_probe": 60,
+  "live_probe": 180,
   "candidate_probe": 900,
   "harvest": 3600,
   "deep_test": 3600,
@@ -19,7 +19,7 @@
   "lock_wait": 90,
   "hot_switch_target": 2,
   "long_operation_notice": 15,
-  "ai_guard_interval": 45
+  "ai_guard_interval": 120
  },
  "backoff_seconds": [
   10,

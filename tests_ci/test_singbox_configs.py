@@ -280,13 +280,13 @@ class GoogleGate(unittest.TestCase):
         self.assertEqual(G.decide(200, page, "RU"), "bad")                   # 真页面 + 国家不对
         self.assertEqual(G.decide(200, page, None), "ok")                    # 真页面 + 判不出国家
         self.assertEqual(G.decide(200, page, "NL"), "ok")
-        self.assertEqual(G.decide(429, b"", "IR"), "bad")                    # 限流 + 国家不对
-        self.assertEqual(G.decide(429, b"", "US"), "ok")                     # 限流 + 国家合格
+        self.assertEqual(G.decide(429, b"", "IR"), "bad")                    # 限流 + 国家不对 = 地区封锁
+        # 429/403 即使 GL 国家合格也绝不能算 ok：用户浏览器打开就是被限流/人机校验。
+        self.assertEqual(G.decide(429, b"", "US"), "err")
+        self.assertEqual(G.decide(403, b"", "US"), "err")
         self.assertEqual(G.decide(429, b"", None,
                                   [("https://x/?location=unsupported", True)]), "bad")
-        # 跳转探针都拿到了页面、也没有「不支持」标记 → 算通过（旧 classify 语义）
-        self.assertEqual(G.decide(429, b"", None, [("https://x/", False)]), "ok")
-        # 探针什么都没拿到 → 证据不足，不当出口
+        self.assertEqual(G.decide(429, b"", None, [("https://x/", False)]), "err")
         self.assertEqual(G.decide(429, b"", None, [(None, False)]), "err")
 
     def test_needs_rebuild(self):
@@ -305,12 +305,17 @@ class GoogleGate(unittest.TestCase):
         old = G.STORE
         try:
             G.STORE = path
-            G.save({"1.2.3.4:443": "ok", "5.6.7.8:443": "bad"})
-            # 2026-12-01：err 现在也会落盘。闸门同时测「能不能把 Gemini 页面送回来」，
-            # 一次刚测出的 err 是最新的能力证据；保留旧的 ok 会让 AI 组继续收进
-            # 一颗送不回页面的节点（正是那次「Gemini 一直转圈」的成因）。
+            G.save({"1.2.3.4:443": "ok", "5.6.7.8:443": "bad", "9.9.9.9:443": "err"})
+            # 2026-12-31：err 绝不覆盖已有 ok（一次超时不能抹掉实测合格的节点）；
+            # 没历史 ok 的节点 err 会记录但仅 10 分钟有效，bad 正常保留。
             G.save({"1.2.3.4:443": "err"})
-            self.assertEqual(G.load(), {"1.2.3.4:443": "err", "5.6.7.8:443": "bad"})
+            self.assertEqual(G.load(), {"1.2.3.4:443": "ok", "5.6.7.8:443": "bad",
+                                        "9.9.9.9:443": "err"})
+            self.assertEqual(G.load(now=time.time() + 20 * 60),
+                             {"1.2.3.4:443": "ok", "5.6.7.8:443": "bad"})
+            # bad 覆盖 ok 是允许的（明确地区拒绝证据）
+            G.save({"1.2.3.4:443": "bad"})
+            self.assertEqual(G.load()["1.2.3.4:443"], "bad")
             self.assertEqual(G.load(now=time.time() + 7 * 3600), {})
         finally:
             G.STORE = old
@@ -368,11 +373,11 @@ class GoogleGate(unittest.TestCase):
         sel = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
         self.assertEqual(sel["default"], "g2")   # 按 key 反查出来的那颗，不是 tag 写的 g0
 
-    def test_pin_yields_to_much_faster_verified_node(self):
-        """pin 只是「上次验证过的」，不是「永远最快的那颗」。
+    def test_pin_never_yields_to_faster_node_on_rebuild(self):
+        """正在用的 Gemini pin 只要还能用，就绝不因为别的节点历史测速更快而被换掉。
 
-        2026-12-03 实测：隧道钉在一颗 41 KB/s 的出口上（它仍然能打开页面，所以守卫
-        判它 ok），而池里有同过闸门、1564 KB/s 的节点。稳定优先不等于钉死在慢节点上。
+        旧机制（fast_kbps >= 2*cur_kbps 就替换 google_pick）正是用户「明明还在用着、
+        突然自己换节点换到地区不支持」的来源之一：历史下载快不等于 Google 会话稳定。
         """
         need_singbox(self)
         import contextlib
@@ -428,7 +433,9 @@ class GoogleGate(unittest.TestCase):
                 if os.path.exists(x):
                     os.remove(x)
         sel = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
-        self.assertEqual(sel["default"], "g1")   # 900 KB/s 那颗，而不是 pin 写的 g0
+        self.assertEqual(sel["default"], "g0")   # 始终保留 pin 写的 g0，不因别人更快而换走
+        gem = next(o for o in cfg["outbounds"] if o.get("tag") == "site-gemini-aistudio")
+        self.assertEqual(gem["default"], "g0")
 
     def test_general_traffic_is_not_pinned_to_the_ai_node(self):
         """AI 钉一颗（地区门槛跟 IP 走），普通流量必须回到 urltest。
@@ -499,7 +506,8 @@ class GoogleGate(unittest.TestCase):
         self.assertNotIn("g2", anygroup["outbounds"])   # github 不通，不许进
         self.assertIn("g0", anygroup["outbounds"])
         ai = next(o for o in cfg["outbounds"] if o.get("tag") == "grp-google")
-        self.assertEqual(ai["default"], "g2")           # AI 仍挑最快的合格那颗
+        self.assertEqual(ai["default"], "g0")           # AI 保持 pin g0，不追最快那颗 g2
+        self.assertFalse(ai.get("interrupt_exist_connections"))
 
     def test_tun_google_group_uses_only_ok(self):
         need_singbox(self)
@@ -566,7 +574,14 @@ class GoogleGate(unittest.TestCase):
         rules = cfg["route"]["rules"]
         fam = [r for r in rules if r.get("domain_suffix") == tun_mode.GOOGLE_FAMILY and "port" not in r]
         self.assertEqual(len(fam), 1)
-        self.assertEqual(fam[0]["outbound"], "grp-google")
+        # 非 AI 的 Google 大流量（YouTube 等）走普通 grp-main；AI 域由 site-gemini-aistudio 规则先接走
+        self.assertEqual(fam[0]["outbound"], "grp-main")
+        self.assertEqual(fam[0].get("interrupt_exist_connections"), None)
+        self.assertFalse(sel.get("interrupt_exist_connections"))
+        gem_rule = next(r for r in rules
+                        if r.get("outbound") == "site-gemini-aistudio"
+                        and "gemini.google.com" in (r.get("domain_suffix") or []))
+        self.assertIn("googleapis.com", gem_rule["domain_suffix"])
         self.assertIn("google.com", tun_mode.GOOGLE_FAMILY)
         sb_check(self, cfg)
 

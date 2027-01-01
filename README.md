@@ -21,7 +21,34 @@
 <img alt="OpenSSF Scorecard" src="https://api.securityscorecards.dev/projects/github.com/gedouluhui/pc-phone-proxy/badge">
 </p>
 
-**当前版本**：手机端 **v4.1.0（versionCode 14，target SDK 36）** / 电脑端 **v4.1.0 便携版**。Windows 新增最小权限 TUN broker、安装哈希/ACL 核验、DPAPI+Bearer 控制面、原子配置切换、托盘与验签更新暂存；Android 新增 Keystore 凭据加密、DNS 固定 HTTPS 订阅、签名源清单、订阅 CRUD、节点搜索/协议筛选/收藏、按应用分流与取消安全的生命周期。公开发版仍不内置节点。**当前离线构建与 CI 回归通过不等于真机验收；Windows TUN/UAC/升级卸载、Android 真机 VPN/Keystore/网络切换/泄漏/续航仍需按清单实测，正式发布还需非演示签名与 Windows 代码签名。**
+**当前版本**：手机端 **v4.2.0（versionCode 15，target SDK 36）** / 电脑端 **v4.2.0 便携版**。Windows 新增最小权限 TUN broker、安装哈希/ACL 核验、DPAPI+Bearer 控制面、原子配置切换、托盘与验签更新暂存；Android 新增 Keystore 凭据加密、DNS 固定 HTTPS 订阅、签名源清单、订阅 CRUD、节点搜索/协议筛选/收藏、按应用分流与取消安全的生命周期。公开发版仍不内置节点。**当前离线构建与 CI 回归通过不等于真机验收；Windows TUN/UAC/升级卸载、Android 真机 VPN/Keystore/网络切换/泄漏/续航仍需按清单实测，正式发布还需非演示签名与 Windows 代码签名。**
+
+### v4.2.0：AI 钉选粘性保持，绝不「明明能用却胡乱切走」（2026-12-31）
+
+针对用户实测反馈「Gemini 刚开始能用，过一会儿突然提示地区不支持，点 AI 闸门/重扫又能用一阵、随后复发」，双端逐行审计后删掉了所有会把**正在正常工作的出口**自动换掉的机制：
+
+- **AI 出口一律钉在单一具体节点上（按 `outboundTag` 直达）**：手机端不再让 Gemini/ChatGPT/Claude 走 `leastLoad` balancer，也不再复制 `gg-*`/`cg-*` 多份出站让 observatory 每分钟探测上百个副本。Google 登录鉴权（`accounts.google.com` 等）、Gemini 页面与 API、AI Studio 全部走**同一颗钉选节点**，会话不再跨 IP/跨国家；YouTube 视频等大流量走普通池，不挤占 Gemini 出口。
+- **三态判据，`err` 永不撤销合格资格**：只有明确的地区拒绝（`bad`：地区封锁正文/跳转 URL/GL 国家不支持）才撤销白名单；超时、429/403、挑战页一律记 `err` —— `err` 不会覆盖已有 `ok`（手机白名单、PC `google_gate.json` 统一如此），429 也不再被当成 `ok`。
+- **换出口必须先验证、先连击确认**：当前钉选复验 `ok` 绝不动；异常分 `bad` 记 2、`err` 记 1，累计到 **3 分**（连续 2 次地区拒绝或连续 3 次失败）且计数**跨进程持久化**，才去寻找替代。替代必须现场真页面验证为 `ok` 才切；找不到合格替代就留在原节点继续重试，**绝不退回未验证的通用池/urltest/`grp-any`**。
+- **删掉「更快就换」「多套守护互抢」**：
+  - 手机端删除连接后 8 秒自动测速发现快 1.8 倍就重建 VPN 的逻辑；公开源重扫/导入新节点、手动测速**均不再重启 VPN**；网络切换不再拆 TUN 重建，只做钉选后台复验；导入节点 tag 改为由内容哈希生成，不再因池子重排 `i0/i1` 指到另一台服务器。
+  - 手机端手动固定某节点时**所有流量（含 AI）都走该节点**，不再 `ai-block` 黑洞未过闸门的 AI 站。
+  - PC 删除 `google_pick` 在重建配置时「让位给 2 倍速节点」、删除新池快 3 倍就重建整隧道；所有 Google AI 域统一指向唯一 selector `site-gemini-aistudio`，`ai_exit_guard` 不再强绑 `grp-google`/`grp-main`，也不再被 `grp-google` 的自动测速结果覆盖。
+  - PC 的 `live_probe` 只做观测记录，不再与 pin 守卫抢切 Gemini/ChatGPT/Claude；`failover` 删除「切到 blocked/unverified 候选」与「释放到 grp-any 并删 preferred」的降级路径；`bestroute` 与 TUN 配置重建均按 `server:port` 恢复各站自己的 pin，`site-*` 站点 selector 切换时只断开本站点旧连接（避免浏览器 H2 长连接粘在坏 IP 上导致“日志已切、页面仍坏”的假切换），`grp-main`/`grp-any`/`grp-probe` 保持 `interrupt_exist_connections=false`（不动无关流量与探针）。
+  - PC 分流模式下 `guard_ai_exit`/`SitePinGuard` 同样运行（此前只在 TUN 下跑），冷启动/启动代理完成后立即做首轮 Google 真页面钉选。
+- **点「AI 闸门」不等于重启**：手动点 AI 闸门会刷新合格白名单，但只要当前钉选仍有效，就明确提示「保持原出口继续用」而不重载核心。
+
+### v4.2.0 第二轮深度审查加固（2027-01-01）
+
+在第一轮“粘性钉选”基础上再做一轮商用级审计，修掉以下真实链路缺陷：
+
+- **手机端换 AI 出口不再拆 VPN、不再重走完整启动**：新增“原地钉选应用 + 旧配置秒级回滚”——只保留当前成员表与普通默认出口 `fallback` 不变、把新 pin 需要的节点补进成员表后重载内核；内核若启动失败立即用上一份已验证配置快照回滚，绝不把用户从“能用”摔到“启动失败”。守卫每轮还会做 `AiPins` 目标 pin 与运行核心实际出口的收敛自愈，并保留 45 秒合并窗口与 10 分钟 3 次重建上限。
+- **手机端界面/数据准确性**：版本胶囊改为动态读取 `PackageInfo.versionName`（不再写死 v4.1.0）；首次空池弹窗增加「立即启动」主按钮（一键直连，不再只有「去导入/稍后」）；流量速率与“当前走哪个节点”改为按出站累计字节的**相邻增量**计算（旧版把累计值除以 1.5 秒，数值越滚越大且永远显示历史下载大户）。
+- **电脑端分流 PAC 不再把 AI 流量送进旧链路**：PAC 的 `STEAM` 列表移除 `chatgpt.com/openai.com` 等 OpenAI 域名（旧版会把 ChatGPT 优先发给 `2096` 美国 Steam 出口，绕开 `site-chatgpt-codex` 守卫）；`GOOGLE_APP` 代理链不再写死 `2103/2101/2096`，也不再把 2098 旧 GAI 进程排第一，只走主栈 `general/fast` 入站（进入主栈后由排在最前的 `site_routing.domain_rules()` 命中 `site-gemini-aistudio`，且永不回落 `DIRECT`）。
+- **电脑端探针切换必须回读确认**：`_switch_probe` 在 PUT 后轮询回读 `grp-probe.now == tag`，失败直接判 `err(probe_switch_failed)` 且**绝不发起探测请求**——根除“PUT 未生效却拿 `grp-probe` 上一轮残留节点结果冒充新节点结论”的假验证。
+- **电脑端守卫候选严格对齐 selector 成员表**：`guard_ai_exit` / `guard_site_exit` 只从目标 selector 实际拥有的具体出站节点里挑候选（排除 `grp-*` 自动组 tag），`ai_exit_guard` 与 `site_guard` 内也做成员过滤；`ai_exit_guard` 当前出口落在自动组（非具体节点）时立即寻找已验证具体节点切换，不再对组 tag 做无意义探测。
+- **电脑端规则顺序**：TUN 路由把 `site_routing.domain_rules()` + `GOOGLE_APP` 提到 `STEAM_TUN` / `DIRECT` / `GOOGLE_FAMILY` 之前；`site-gemini-aistudio` 域名集合包含共享策略 `GOOGLE_AI_DOMAINS`（含 `google.com`、`googleapis.com` 全后缀：登录、OAuth、Gemini API 与页面同出口 IP），YouTube/下载 CDN 仍走普通池不挤占 Gemini 出口。
+- **手机端网络切换复验竞态修复**：`triggerNetworkPinCheck` 在调度瞬间捕获维护代际与取消令牌，3 秒后确认仍是同一会话才复验，避免用户在 3 秒内断开重连时旧线程干扰新会话。
 
 ### v4.1.0：免费 AI 出口稳定与「开了 TUN 就不用管」（2026-12-31）
 

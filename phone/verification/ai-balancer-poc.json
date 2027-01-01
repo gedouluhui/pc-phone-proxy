@@ -6,7 +6,7 @@
     "src/com/luhui/phoneproxy/RoutingPolicy.java",
     "src/com/luhui/phoneproxy/SubscriptionGuard.java"
   ],
-  "cases": 13,
-  "passed": 13,
+  "cases": 18,
+  "passed": 18,
   "failed": 0
 }

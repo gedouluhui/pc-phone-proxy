@@ -87,3 +87,58 @@ class AndroidProductTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AndroidRound2HardeningTests(unittest.TestCase):
+    def test_version_chip_is_dynamic_not_hardcoded(self):
+        activity = (PHONE / "src" / "com" / "luhui" / "phoneproxy" /
+                    "MainActivity.java").read_text(encoding="utf-8")
+        self.assertNotIn('verChip.setText("v4.', activity)
+        self.assertIn("appVersionName()", activity)
+        self.assertIn("getPackageInfo", activity)
+
+    def test_first_run_empty_dialog_has_immediate_start(self):
+        activity = (PHONE / "src" / "com" / "luhui" / "phoneproxy" /
+                    "MainActivity.java").read_text(encoding="utf-8")
+        self.assertIn('setPositiveButton("立即启动"', activity)
+        # Dialog CTA must use the VPN-consent-aware entry (fresh installs need prepare()).
+        seg = activity.split('setPositiveButton("立即启动"', 1)[1].split("})", 1)[0]
+        self.assertIn("startWithVpnConsent()", seg)
+        self.assertNotIn("applyStart(", seg)
+
+    def test_pin_reload_is_inplace_with_rollback_not_full_restart(self):
+        service = (PHONE / "src" / "com" / "luhui" / "phoneproxy" /
+                   "ProxyVpnService.java").read_text(encoding="utf-8")
+        self.assertIn("applyPinsInPlace", service)
+        self.assertIn("rollbackCoreLocked", service)
+        self.assertIn("lastAppliedConfigJson", service)
+        # pinChangedReload must never force a full startVpn teardown path
+        tail = service.split("private void pinChangedReload", 1)[1].split("}", 1)[0]
+        self.assertNotIn("requestReload", tail)
+        self.assertIn("requestPinApply", tail)
+        # network pin check captures generation before sleeping
+        seg = service.split("private void triggerNetworkPinCheck", 1)[1].split("private void startTrafficPoll", 1)[0]
+        self.assertIn("final int gen = maintGen.get();", seg)
+        self.assertLess(seg.index("final int gen = maintGen.get();"), seg.index("Thread.sleep(3000)"))
+
+    def test_traffic_rate_uses_delta_not_cumulative_totals(self):
+        service = (PHONE / "src" / "com" / "luhui" / "phoneproxy" /
+                   "ProxyVpnService.java").read_text(encoding="utf-8")
+        seg = service.split("private void startTrafficPoll", 1)[1].split("private void stopTrafficPoll", 1)[0]
+        self.assertIn("prevUp", seg)
+        self.assertIn("prevDown", seg)
+        self.assertIn("long delta", seg)
+
+
+class AndroidSecurityAndIdempotencyTests(unittest.TestCase):
+    def test_vpn_service_is_not_exported_and_requires_bind_permission(self):
+        manifest = (PHONE / "AndroidManifest.xml").read_text(encoding="utf-8")
+        seg = manifest.split('android:name=".ProxyVpnService"', 1)[1].split("</service>", 1)[0]
+        self.assertIn('android:exported="false"', seg)
+        self.assertIn('android:permission="android.permission.BIND_VPN_SERVICE"', seg)
+
+    def test_same_selection_start_is_idempotent_guard_present(self):
+        service = (PHONE / "src" / "com" / "luhui" / "phoneproxy" /
+                   "ProxyVpnService.java").read_text(encoding="utf-8")
+        self.assertIn("state == STATE_RUNNING && sel.equals(currentSelection) && !force", service)
+        self.assertIn("代理已在运行且节点未变，保持当前连接", service)

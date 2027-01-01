@@ -235,24 +235,59 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(g.state()["tag"], "g4")
         self.assertEqual(self.calls, ["g4"])  # 当前出口 ok 就不去打扰别的节点
 
-    def test_single_failure_keeps_current(self):
-        """单次探测失败不换点（2026-12-14 用户要求：能用就别动）。
+    def test_err_streak_keeps_until_third_failure_across_processes(self):
+        """err（超时/429/挑战抖动）连续 3 次才换；且失败计数跨进程实例累计。
 
-        03:35 的事故：g8 一次探测没通过就把出口切到 g2，而 g2 闸门随后判 bad，
-        用户看到的是「能用着突然地区不支持」。
+        真实维护每轮都新建 Guard 实例，旧版 _cur_fail 只在内存里，永远停在第 1 次，
+        导致当前节点死透了也不换；或者反过来一次抖动就切走。两种极端都必须钉死。
         """
-        api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"})
-        g = self.make(api, ["g4", "g5"], {"g4": "err", "g5": "ok"})
-        with mock.patch.object(guard_mod.control_api, "json_request", api):
-            result = g.run_once()
-        self.assertEqual(result["action"], "keep")
-        self.assertEqual(result["to"], "g4")
+        api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4",
+                       "grp-main": "grp-any"})
+        clock = [1000.0]
+        verdicts = {"g4": "err", "g5": "ok"}
+
+        def run_new_instance():
+            g = Guard("http://127.0.0.1:19092", "s", lambda: ["g4", "g5"],
+                      self.outbound, self.state_path,
+                      verify=self.verifier(verdicts), log=lambda *_a: None,
+                      now=lambda: clock[0], min_interval=90)
+            with mock.patch.object(guard_mod.control_api, "json_request", api):
+                return g.run_once()
+
+        r1 = run_new_instance()
+        self.assertEqual((r1["action"], r1["to"]), ("keep", "g4"))
         self.assertFalse(api.puts)
-        g.min_interval = 0    # 本轮是「下一轮」，不触发节流
-        with mock.patch.object(guard_mod.control_api, "json_request", api):
-            second = g.run_once()
-        self.assertEqual(second["action"], "switch")
-        self.assertEqual(second["to"], "g5")
+        clock[0] += 130
+        r2 = run_new_instance()
+        self.assertEqual((r2["action"], r2["to"]), ("keep", "g4"))
+        self.assertFalse(api.puts)
+        clock[0] += 130
+        r3 = run_new_instance()
+        self.assertEqual((r3["action"], r3["to"]), ("switch", "g5"))
+        # 只切 Google 站点 selector，绝不动全局默认出口 grp-main
+        self.assertEqual({grp for grp, _ in api.puts}, {"site-gemini-aistudio"})
+        self.assertEqual(api.groups["grp-main"], "grp-any")
+
+    def test_two_consecutive_bad_switch_on_second(self):
+        api = FakeApi({"site-gemini-aistudio": "g4", "grp-main": "grp-any"})
+        clock = [1000.0]
+        verdicts = {"g4": "bad", "g5": "ok"}
+
+        def run_new_instance():
+            g = Guard("http://127.0.0.1:19092", "s", lambda: ["g4", "g5"],
+                      self.outbound, self.state_path,
+                      verify=self.verifier(verdicts), log=lambda *_a: None,
+                      now=lambda: clock[0], min_interval=90)
+            with mock.patch.object(guard_mod.control_api, "json_request", api):
+                return g.run_once()
+
+        self.assertEqual(run_new_instance()["action"], "keep")  # 第一次地区拒绝先复核
+        self.assertFalse(api.puts)
+        clock[0] += 130
+        res = run_new_instance()  # 连续第二次明确地区拒绝才换
+        self.assertEqual(res["action"], "switch")
+        self.assertEqual(api.groups["site-gemini-aistudio"], "g5")
+        self.assertEqual(api.groups["grp-main"], "grp-any")
 
     def test_bad_current_switches_both_selectors_to_next_ok_member(self):
         api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g4"})
@@ -264,7 +299,8 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result["action"], "switch")
         self.assertEqual(result["to"], "g6")
         groups = {group for group, _name in api.puts}
-        self.assertEqual(groups, {"grp-google", "site-gemini-aistudio"})
+        self.assertEqual(groups, {"site-gemini-aistudio"})
+        self.assertNotIn("grp-main", api.groups)
         self.assertTrue(all(name == "g6" for _g, name in api.puts))
         self.assertEqual(self.read_state()["tag"], "g6")
 
@@ -308,14 +344,47 @@ class GuardTests(unittest.TestCase):
             result = g.run_once()
         self.assertEqual(result["to"], "g6")
 
-    def test_split_selector_is_repaired_on_keep(self):
-        # grp-google 好、site 组落在别的节点上 -> 必须补切回同一颗。
-        api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g5"})
+    def test_site_selector_not_overridden_by_grp_google(self):
+        # 关键回归：site-gemini-aistudio 正钉在 g5 上工作正常，grp-google 的自动组选了 g4，
+        # 守卫绝不能再以「两组不一致」为由把 Gemini 从 g5 拽到 g4。
+        api = FakeApi({"grp-google": "g4", "site-gemini-aistudio": "g5",
+                       "grp-main": "grp-any"})
         g = self.make(api, ["g4", "g5"], {"g4": "ok", "g5": "ok"})
         with mock.patch.object(guard_mod.control_api, "json_request", api):
             result = g.run_once()
-        self.assertEqual(result["action"], "switch")
-        self.assertEqual(api.groups["site-gemini-aistudio"], "g4")
+        self.assertEqual(result["action"], "keep")
+        self.assertEqual(result["from"], "g5")
+        self.assertEqual(self.calls, ["g5"])  # 验的是 site selector 正在用的 g5
+        self.assertEqual(api.groups["site-gemini-aistudio"], "g5")
+        self.assertEqual(api.puts, [])
+
+    def test_candidate_cooldown_persists_across_instances(self):
+        # 候选 g5 验证失败一次后进入冷却，下一轮换一个新 Guard 实例也不会反复拿它试错。
+        api = FakeApi({"site-gemini-aistudio": "g4"})
+        clock = [1000.0]
+        verdicts = {"g4": "bad", "g5": "err", "g6": "err"}
+        calls = []
+
+        def verify(tag, ob):
+            calls.append(tag)
+            v = verdicts[tag]
+            return {"verdict": v, "surfaces": {"gemini": v}, "detail": {}}
+
+        actions = []
+        for round_idx in range(3):
+            g = Guard("http://127.0.0.1:19092", "s", lambda: ["g5", "g6"],
+                      self.outbound, self.state_path, verify=verify,
+                      log=lambda *_a: None, now=lambda: clock[0], min_interval=90)
+            with mock.patch.object(guard_mod.control_api, "json_request", api):
+                res = g.run_once()
+            actions.append(res["action"])
+            clock[0] += 130
+        # 第 1 次 bad（2 分）先 keep 复核；第 2、3 次进入候选搜索并得出 no-pin
+        self.assertEqual(actions, ["keep", "no-pin", "no-pin"])
+        # g5 在第 2 轮失败后进入 600s 冷却，第 3 轮换新实例后不再重复测试它
+        self.assertEqual(calls.count("g5"), 1)
+        # 但当前出口 g4 每轮都会被真页面复验（冷却只针对备选候选，不豁免当前出口）
+        self.assertEqual(calls.count("g4"), 3)
 
 
 class StateValidationTests(unittest.TestCase):

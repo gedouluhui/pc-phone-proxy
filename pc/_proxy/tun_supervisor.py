@@ -180,6 +180,14 @@ def _load_health():
         return {}
 
 
+def _gate_has_fresh_ok():
+    try:
+        import google_gate as _GG
+        return any(v == "ok" for v in (_GG.load() or {}).values())
+    except Exception:
+        return False
+
+
 def _save_health(h):
     try:
         os.makedirs(os.path.dirname(HEALTH), exist_ok=True)
@@ -285,7 +293,8 @@ def pool_switch_ok(verdicts, min_live=SWITCH_MIN_LIVE, allow_unknown=False):
     """
     if not verdicts:
         return bool(allow_unknown)
-    live = sum(1 for v in verdicts.values() if v in ("ok", "bad"))
+    # 只把「Google 地区真页面 ok」算作合格出口：bad 是地区不支持，不能算进可用数。
+    live = sum(1 for v in verdicts.values() if v == "ok")
     return live >= min_live
 
 
@@ -506,8 +515,12 @@ def surfaces_ok():
                     ok = True
         except urllib.error.HTTPError as error:
             final = getattr(error, "url", "") or url
-            ok = error.code in accept and not any(
-                m in final.lower() for m in bad_markers)
+            # 429/403 是限流/人机校验，不是地区封锁证据：按「不确定但别触发停网重建」处理。
+            if error.code in (429, 403):
+                ok = True
+            else:
+                ok = error.code in accept and not any(
+                    m in final.lower() for m in bad_markers)
         except Exception:
             ok = False
         detail[name] = ok
@@ -630,30 +643,21 @@ def maintain(now=None):
         # 新节点池（bestroute 刚写的 singbox_pinned.json）先过 Google 地区闸门，再按它重建
         verdicts = {}
         # 当前隧道上一次闸门的「能连上」数：新池不能比它差（run_gate 会覆盖这两个字段，先取出来）
-        need = switch_min_live(int(h.get("gate_ok") or 0) + int(h.get("gate_bad") or 0))
+        # 新池至少要有 >=1~2 颗 Google 地区闸门真页面 ok 的出口，绝不按速度放行到无 Google
+        # 资格的池子（旧版 speed_switch_ok 会在新池快 2 倍时直接换池，Gemini 立刻变地区不支持）。
+        prev_ok = int(h.get("gate_ok") or 0)
+        need = max(1, min(prev_ok if prev_ok > 0 else 1, 2))
+        verdicts = {}
         try:
             verdicts = run_gate(h, now, source="pinned")
         except Exception as e:
             log("新节点池地区闸门出错（拒绝切换，当前隧道保持不动）: %r" % (e,))
-        speed_reason = ""
         if not pool_switch_ok(verdicts, need):
-            cur_kbps = _fastest_kbps(tun_mode.CFG)
-            new_kbps = _fastest_kbps(tun_mode.PINNED)
-            if speed_switch_ok(cur_kbps, new_kbps):
-                speed_reason = ("当前出口最快只有 %.0f KB/s，新池 %.0f KB/s（快 %.1f 倍）"
-                                % (cur_kbps, new_kbps, new_kbps / max(cur_kbps, 1.0)))
-                log("闸门通过数不够（%d/%d，需要 >= %d），但按速度放行切换：%s"
-                    % (sum(1 for v in verdicts.values() if v in ("ok", "bad")),
-                       len(verdicts), need, speed_reason))
-            else:
-                live = sum(1 for v in verdicts.values() if v in ("ok", "bad"))
-                log("新节点池实测只有 %d/%d 个出口能连上（需要 >= %d），拒绝切换，当前隧道保持不动"
-                    % (live, len(verdicts), need))
-                log("  速度参考：当前 %.0f KB/s，新池 %.0f KB/s（未达到 %d 倍且当前不低于 %.0f，所以不换）"
-                    % (_fastest_kbps(tun_mode.CFG), _fastest_kbps(tun_mode.PINNED),
-                       SPEED_SWITCH_RATIO, RUNTIME_SLOW_KBPS))
-                restore_good_pinned()
-                return
+            ok_cnt = sum(1 for v in verdicts.values() if v == "ok")
+            log("新节点池 Google 地区合格出口只有 %d 个（要求 >= %d），拒绝重建，当前隧道保持不动"
+                % (ok_cnt, need))
+            restore_good_pinned()
+            return
         log("收到重建请求（新节点池就绪），按新配置重建隧道")
         if not restart():
             log("重建失败，旧隧道已保留")
@@ -661,11 +665,24 @@ def maintain(now=None):
     requested = os.path.isfile(RESCAN_REQ)
     if requested or now - float(h.get("checked_at") or 0) >= HEALTH_EVERY:
         h["checked_at"] = now
-        try:
-            verdicts = run_gate(h, now)
-        except Exception as e:
-            log("地区闸门出错: %r" % (e,))
-            verdicts = {}
+        # 完整起 sing-box 的 google_gate.check_many 只在用户请求重扫、或探针入站长期没刷新
+        # 地区库（超过 1 小时）时才跑；日常刷新由 maintenance.guard_google_gate_refresh
+        # 通过运行实例内置探针入站完成（零额外进程、不打爆节点）。
+        verdicts = {}
+        if requested or (now - float(h.get("gate_at") or 0) >= 3600 and not _gate_has_fresh_ok()):
+            try:
+                verdicts = run_gate(h, now)
+            except Exception as e:
+                log("地区闸门出错: %r" % (e,))
+                verdicts = {}
+        else:
+            try:
+                import google_gate as _GG
+                cur = _GG.load() or {}
+                gate_ok_cnt = sum(1 for v in cur.values() if v == "ok")
+                h["gate_ok"] = gate_ok_cnt
+            except Exception:
+                pass
         members = running_google_keys()
         if GATE_REBUILD and gate_needs_rebuild(members, verdicts):
             if now - float(h.get("last_gate_rebuild") or 0) >= 1800:
@@ -729,12 +746,11 @@ def maintain(now=None):
     fruitless = int(h.get("window_fruitless") or 0)
     gap = min(MAINT_WINDOW_GAP * (2 ** min(fruitless, 2)), 4 * 3600)
     window_due = streak_ok and now - last_window >= gap
+    # 2026-12-31 用户要求：绝不因后台匿名探测（常吃到 429/登录跳转）自动停掉隧道、
+    # 把用户切成 6~15 分钟直连。maintenance_window 只保留给显式人工调用，后台统一走
+    # 不中断隧道的旁路重扫（start_rescan -> pool_refresh 落盘候选，不拆当前出口）。
     if window_due and rescan_running(now):
-        # 原来这里直接让给「后台重扫」，可后台重扫正是走隧道的精简版，几分钟就设一次
-        # last_rescan，窗口永远排不上 —— 于是每轮都在起一个没用的扫描。
-        # 出口已经不行了就等它跑完，别再起新的。
         return
-    if window_due:
         h["last_maint_window"] = now
         h["last_rescan"] = now
         _save_health(h)
@@ -1015,12 +1031,17 @@ def main():
                     if len(recent) < 5 and rotate_dns_detour():
                         restarts.append(now)
                         dns_fails = 0
-            # Heavy rebuild/rescan/site work runs in the locked background
-            # maintenance process; this loop only monitors and spawns.
-            try:
-                spawn_maintenance()
-            except Exception as error:
-                log("站点维护进程启动失败（隧道未受影响）: %r" % error)
+            # 站点维护每 5 分钟最多派生一次（旧版每 60 秒一轮、上一轮刚结束下一轮就接上，
+            # 等于 7x24 不间断探测，自己把免费节点打到限流再误判节点坏）。
+            now_m = time.time()
+            if now_m - float(_load_health().get("last_maint_spawn") or 0) >= 300:
+                try:
+                    if spawn_maintenance():
+                        hh = _load_health()
+                        hh["last_maint_spawn"] = now_m
+                        _save_health(hh)
+                except Exception as error:
+                    log("站点维护进程启动失败（隧道未受影响）: %r" % error)
         continue
     try:
         os.remove(SUP_PID)

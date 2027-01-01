@@ -38,7 +38,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(HERE, "bin", "sing-box.exe")
 STORE = A.data("google_gate.json")
 TUN_CFG = A.data("singbox_tun.json")
-FRESH = 6 * 3600          # 结论 6 小时内有效（Google 的地理库变化慢，但节点会换 IP）
+FRESH = 6 * 3600          # ok/bad 结论 6 小时内有效（Google 地理库变化慢）
+ERR_TTL = 10 * 60         # err（超时/429/SSL 抖动）只是短时状态：10 分钟后允许重试，且绝不覆盖 ok
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/131.0 Safari/537.36")
 PROBES = (
@@ -77,8 +78,9 @@ REGION_MARKERS = (b"isn't currently supported in your country",
                   "目前不支持你所在的国家/地区".encode("utf-8"),
                   "无法在你所在的国家/地区使用".encode("utf-8"),
                   "在你所在的地区不可用".encode("utf-8"))
-# 结论口径版本：判据变过就必须让旧结论失效，否则 6 小时内还在用「只看 GL」的错判。
-VERDICT_METHOD = 2
+# 结论口径版本：判据变过就必须让旧结论失效，否则 6 小时内还在用旧错判。
+# v3（2026-12-31）：取消「429/403 + GL ok 算 ok」，也不再允许一次 err 抹掉 ok。
+VERDICT_METHOD = 3
 
 
 def node_key(ob):
@@ -189,30 +191,31 @@ def decide(status, body, gl, probes=()):
 
     | status | 页面 | GL  | 结论 | 理由 |
     |---|---|---|---|---|
-    | 0 | - | - | err | 传输层就断了（SSL EOF/超时），出口送不回 Gemini |
-    | 200 | 地区封锁文案 | - | bad | 页面自己说不支持 |
-    | 200 | 无 gemini 标记 | - | err | 200 但拿到的不是 Gemini（拦截页/门户） |
-    | 200 | 有 gemini | bad | bad | 能拿到页面，但 Google 认为出口在封锁地区 |
-    | 200 | 有 gemini | 非 bad | ok | 页面证据充分 |
-    | 429/403 | - | bad | bad | 被限流但国家不对 |
-    | 429/403 | - | ok | ok | 请求到了 Google，只是风控限流 |
-    | 429/403 | - | 判不出 | 看 probes | 证据不足才退回跳转探针 |
+    | 0 | - | - | err | 传输层断了（SSL EOF/超时），出口送不回 Gemini |
+    | 任意 | 地区封锁文案 | - | bad | 页面自己说不支持 |
+    | 任意 | - | bad | bad | Google 认为出口在不支持国家 |
+    | 200 | 有 gemini 非挑战 | 非 bad | ok | 真页面回来了且地区合格 |
+    | 200 | 无 gemini/挑战 | 非 bad | err | 200 但不是可用 Gemini 页面（拦截页/门户） |
+    | 429/403 | - | ok/判不出 | err | 被限流/人机校验：暂时不能用，但也不是地区封锁 |
+
+    关键原则：``ok`` 必须证明「现在真能打开 Gemini 页面」，429/403 永远不是 ``ok``；
+    ``err`` 由 ``save`` 保证不覆盖已有 ``ok``。
     """
     body = body or b""
     low = body.lower()
+    cv = country_verdict(gl)
     if status == 0:
         return "err"
-    if any(marker in low for marker in REGION_MARKERS):
+    if any(marker in low for marker in REGION_MARKERS) or cv == "bad":
         return "bad"
-    page_ok = status == 200 and any(marker in low for marker in REACH_MARKERS)
-    if status == 200 and not page_ok:
+    if status != 200:
+        # 明确跳转到不支持地区页（跳转探针拿到 URL 证据）仍是地区封锁；其余 429/403/5xx 判 err。
+        if any(hit for _, hit in (probes or ())):
+            return "bad"
         return "err"
-    cv = country_verdict(gl)
-    if cv == "bad":
-        return "bad"
-    if page_ok or cv == "ok":
-        return "ok"
-    return classify(list(probes))
+    page_ok = (any(marker in low for marker in REACH_MARKERS)
+               and not any(m in low for m in (b"just a moment", b"challenge-platform", b"cf-chl-")))
+    return "ok" if page_ok else "err"
 
 
 def check_outbound(ob, timeout=12.0):
@@ -273,10 +276,10 @@ def check_outbound(ob, timeout=12.0):
 
 
 def load(now=None):
-    """{key: verdict}，只返回 FRESH 内、且判据版本一致的结论。
+    """{key: verdict}，返回有效期内且判据版本一致的结论。
 
-    判据版本不一致的旧结论必须当场作废：2026-12-01 之前只看 YouTube GL，
-    把「地区合格但 Gemini 页面根本打不开」的节点判成了 ok，正是那次故障的源头。
+    ``ok``/``bad`` 有效期 FRESH（6h）；``err`` 只有 ERR_TTL（10 分钟），
+    避免一次超时把节点在候选池里封禁 6 小时。
     """
     now = now or time.time()
     try:
@@ -284,9 +287,15 @@ def load(now=None):
             raw = json.load(f) or {}
     except Exception:
         return {}
-    return {k: v.get("verdict") for k, v in raw.items()
-            if isinstance(v, dict) and v.get("m") == VERDICT_METHOD
-            and now - float(v.get("at") or 0) <= FRESH}
+    out = {}
+    for k, v in raw.items():
+        if not isinstance(v, dict) or v.get("m") != VERDICT_METHOD:
+            continue
+        verdict = v.get("verdict")
+        ttl = ERR_TTL if verdict == "err" else FRESH
+        if verdict in ("ok", "bad", "err") and now - float(v.get("at") or 0) <= ttl:
+            out[k] = verdict
+    return out
 
 
 def save(verdicts, now=None):
@@ -297,13 +306,19 @@ def save(verdicts, now=None):
     except Exception:
         raw = {}
     for k, v in verdicts.items():
-        # 2026-12-01：err 也要落盘。旧策略是「err 不覆盖已有结论」，理由是
-        # 「节点一时不通不代表地区变了」—— 那是只看国家时的说法。现在闸门同时
-        # 测「能不能把 Gemini 页面送回来」，一次刚测出的 err 就是最新的能力证据；
-        # 不写就会留下一个 6 小时前的 ok，让 AI 组继续收进一颗送不回页面的节点。
-        # err 的 TTL 与 ok/bad 相同（FRESH=6 小时），下一轮闸门会自动纠正。
-        if v in ("ok", "bad", "err"):
+        # 2026-12-31 用户反馈「原本能用，后台一测就被切走/换坏」的根因修复：
+        # err 只代表「这一次没测通」（超时、拥塞、429、挑战页），绝不代表地区资格变了，
+        # 更不能推翻之前实测通过的 ok。ok 只能被 ok（续期）或明确的 bad（地区拒绝）改写。
+        if v in ("ok", "bad"):
             raw[k] = {"verdict": v, "at": now, "m": VERDICT_METHOD}
+        elif v == "err":
+            prev = raw.get(k) or {}
+            if prev.get("verdict") != "ok":
+                raw[k] = {"verdict": "err", "at": now, "m": VERDICT_METHOD}
+            else:
+                # 保留旧 ok 的证据，仅记录最近一次 err 供冷却参考
+                prev["last_err_at"] = now
+                raw[k] = prev
     # 只留最近 3 天，避免无限增长
     raw = {k: v for k, v in raw.items() if now - float(v.get("at") or 0) <= 3 * 86400}
     tmp = STORE + ".tmp"

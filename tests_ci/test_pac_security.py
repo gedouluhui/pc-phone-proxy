@@ -67,6 +67,8 @@ class PacSecurity(unittest.TestCase):
         # Removing protection from any earlier Steam/HK/dynamic branch must fail here.
         protected = self.p["GENERAL"]
         self.assertTrue({"chatgpt.com", "openai.com", "claude.ai"}.issubset(protected))
+        # OpenAI domains must never be hijacked by the Steam exit chain (port 2096).
+        self.assertFalse({"chatgpt.com", "openai.com", "auth.openai.com"} & set(self.p["STEAM"]))
         for steam, hk, dyn in itertools.product((None, S), (None, H), (False, True)):
             with self.subTest(steam=steam, hk=hk, dyn=dyn):
                 pac = self.render(steam=steam, hk=hk,
@@ -92,11 +94,21 @@ class PacSecurity(unittest.TestCase):
         # 以前会落到带 `; DIRECT` 的兜底规则上 —— 三个代理只要有一个连不上，浏览器就直连，
         # 用国内 IP 访问 Google，返回「Gemini 目前不支持你所在的地区」，用户看到的是
         # 地区封锁而不是连接失败。地区受限的服务宁可报错，也不能静默直连。
-        google = chain(F, G, S)
+        google = chain(G, F)
         self.assertNotIn("DIRECT", google.split("; "))
         self.assertEqual(routes, [chain(F, G, direct=True), chain(S, F, G, direct=True),
                                 chain(H, F, G, direct=True)] + ["DIRECT"] * 12 +
                                 [google, google, chain(H, F, G, direct=True), chain(D, F, G, direct=True)])
+
+
+    def test_google_app_ignores_legacy_2098_and_2096_even_if_given(self):
+        pac = self.render(gai="127.0.0.1:2098", steam="127.0.0.1:2096")
+        routes = execute(pac, ["gemini.google.com", "chatgpt.com"])["routes"]
+        for r in routes:
+            self.assertNotIn("2098", r)
+            self.assertNotIn("2096", r)
+            self.assertNotIn("DIRECT", r)
+            self.assertEqual(r, chain(G, F))
 
     def test_google_family_never_falls_back_to_direct(self):
         # 回归：GOOGLE_APP 必须走「受保护」分支（无 DIRECT），不管它是否在 GENERAL 里。
@@ -113,8 +125,14 @@ class PacSecurity(unittest.TestCase):
             with self.subTest(name=name):
                 self.p[name] = self.p[name] + ["chatgpt.com"]
                 route = execute(self.render(steam=S), ["chatgpt.com"])["routes"][0]
-                # Preserve Google support-region priority when that list overlaps.
-                expected = chain(F, G, S) if name == "GOOGLE_APP" else chain(S, F, G)
+                # chatgpt.com is no longer in STEAM (it never detours to Steam port 2096).
+                # Google chain is [general, fast] on the guarded main instance only.
+                if name == "GOOGLE_APP":
+                    expected = chain(G, F)
+                elif name == "FAST":
+                    expected = chain(F, G)
+                else:
+                    expected = chain(G, F)
                 self.assertEqual(route, expected)
                 self.p = load_pac()
         self.p["GENERAL"] += ["protected.local", "protected.cn"]

@@ -118,29 +118,25 @@ class RouteController:
         return ""
 
     def failover(self, site_key, failed_node, candidates, avoid=()):
-        """给站点换一颗出口；永远不返回 None —— 最差返回 ESCAPE_TAG。
+        """只切到「该站点实测 verdict 合格」的候选；没有合格候选就返回 ESCAPE_TAG 但**不改 selector**。
 
-        为什么分级：
-          1. 有站点级 verdict（usable，claude 额外允许 reachable）的候选时用它；
-          2. 候选池里没有一个满足 verdict 时（免费节点换手快，verdict 往往是
-             几个小时前的），退一步用任何「不是未验证兜底」的候选；
-          3. 连这个都没有，返回 ESCAPE_TAG 让调用方把站点释放回通用组。
-        旧版三层都不满足就返回 None，调用方于是「不做任何事」——站点继续钉在
-        坏节点上，failures 一路涨，用户看到的就是「Claude 没网」。
+        旧版的第二层 tier2 会从「非 fallback_unverified」的候选里挑 —— 里面混着
+        该站 verdict 为 failed/blocked（包括地区封锁）的节点，一切过去用户就撞上
+        「地区不支持」。现在删掉 tier2：宁可保持当前出口等待守护验证新候选，
+        也不拿用户的会话去试未验证节点。调用方收到 ESCAPE_TAG 时保留现状即可。
         """
         self.last_failover_tier = ""
         tier1 = self._ranked(self._eligible(site_key, candidates), site_key,
                              failed_node, avoid)
-        tier1 = [item for item in tier1 if not item.fallback_unverified]
+        def _good(item):
+            if item.fallback_unverified:
+                return False
+            v = item.site_verdicts.get(site_key)
+            return v == "usable" or (site_key == "claude" and v == "reachable")
+        tier1 = [item for item in tier1 if _good(item)]
         node = self._apply(site_key, tier1)
         if node:
             self.last_failover_tier = "site_verdict"
-            return node
-        tier2 = self._ranked([item for item in candidates if not item.fallback_unverified],
-                             site_key, failed_node, avoid)
-        node = self._apply(site_key, tier2)
-        if node:
-            self.last_failover_tier = "unverified"
             return node
         self.last_failover_tier = "escape"
         return ESCAPE_TAG

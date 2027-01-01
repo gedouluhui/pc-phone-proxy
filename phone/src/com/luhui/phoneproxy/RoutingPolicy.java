@@ -10,7 +10,7 @@ public final class RoutingPolicy {
   public static final String[] AI_CHATGPT_DOMAINS = {"chatgpt.com", "openai.com", "oaistatic.com", "oaiusercontent.com", "chatgpt.livekit.cloud", "sora.chatgpt.com", "platform.openai.com"};
   public static final String[] AI_CLAUDE_DOMAINS = {"claude.ai", "claude.com", "anthropic.com", "claudeusercontent.com"};
   public static final String[] AI_GROK_DOMAINS = {"grok.com", "x.com", "twitter.com", "t.co", "twimg.com"};
-  public static final String[] GOOGLE_AI_DOMAINS = {"aida.googleapis.com", "aistudio.google.com", "alkalimakersuite-pa.clients6.google.com", "antigravity.google", "cloudaicompanion.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "gemini.google.com", "generativelanguage.googleapis.com", "ggpht.com", "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "gvt1.com", "gvt2.com", "jetski-webchannel.googleapis.com", "labs.google", "makersuite.google.com", "notebooklm.google.com"};
+  public static final String[] GOOGLE_AI_DOMAINS = {"aida.googleapis.com", "aistudio.google.com", "alkalimakersuite-pa.clients6.google.com", "antigravity.google", "cloudaicompanion.googleapis.com", "cloudcode-pa.googleapis.com", "daily-cloudcode-pa.googleapis.com", "gemini.google.com", "generativelanguage.googleapis.com", "google.com", "googleapis.com", "googleusercontent.com", "gstatic.com", "jetski-webchannel.googleapis.com", "labs.google", "makersuite.google.com", "notebooklm.google.com"};
   public static final String UDP_QUIC = "reject";
   public static final String UDP_DEFAULT = "reject";
   public static final String DNS_IPV6 = "proxy";

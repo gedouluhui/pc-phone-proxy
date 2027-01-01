@@ -160,12 +160,13 @@ class SitePinGuardTests(unittest.TestCase):
         self.assertEqual(res["action"], "no-pin")
         self.assertEqual(self.current["tag"], "grp-chatgpt-auto")
 
-    def test_two_consecutive_failures_required_before_switching_pinned_node(self):
+    def test_persistent_failures_required_before_switching_pinned_node(self):
         guard = self.make_guard()
         self.verdicts.update(g0="ok", g1="ok", g2="ok")
         guard.run_once()  # pins g0
         self.assertEqual(self.current["tag"], "g0")
 
+        # err（超时/挑战抖动）前两次都保持不动，第三次才换
         self.verdicts["g0"] = "err"
         self.now[0] += 120
         res1 = guard.run_once()
@@ -174,7 +175,24 @@ class SitePinGuardTests(unittest.TestCase):
 
         self.now[0] += 120
         res2 = guard.run_once()
-        self.assertEqual(res2["action"], "switch")
+        self.assertEqual(res2["action"], "keep")
+        self.assertEqual(self.current["tag"], "g0")
+
+        self.now[0] += 120
+        res3 = guard.run_once()
+        self.assertEqual(res3["action"], "switch")
+        self.assertEqual(self.current["tag"], "g1")
+
+    def test_two_explicit_bad_strikes_switch_on_second(self):
+        guard = self.make_guard()
+        self.verdicts.update(g0="ok", g1="ok")
+        guard.run_once()
+        self.assertEqual(self.current["tag"], "g0")
+        self.verdicts["g0"] = "bad"
+        self.now[0] += 120
+        self.assertEqual(guard.run_once()["action"], "keep")
+        self.now[0] += 120
+        self.assertEqual(guard.run_once()["action"], "switch")
         self.assertEqual(self.current["tag"], "g1")
 
     def test_lock_file_prevents_auto_switch(self):

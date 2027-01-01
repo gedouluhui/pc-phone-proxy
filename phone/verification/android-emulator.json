@@ -1,83 +1,148 @@
 {
-  "kind": "android-emulator-verification",
-  "recorded": "2026-12-31",
-  "limitation": "Android emulator (Medium_Phone_API_36, Android 16 / API 36, x86_64), not a physical handset. Host network is partially restricted, but fresh public nodes connected and served real pages.",
-  "device": {
-    "model": "Medium_Phone_API_36",
-    "sdk": 36,
-    "abi": "x86_64"
+  "versionName": "4.2.0",
+  "versionCode": 15,
+  "package": "com.luhui.phoneproxy",
+  "started_at": "2027-01-01T05:15:09Z",
+  "device": "sdk_gphone64_x86_64 / Android 16",
+  "checks": {
+    "first_run_dialog_has_start": true,
+    "version_chip_dynamic": true,
+    "ui_auto_sticky_label": true,
+    "cold_start_connected": true,
+    "idle_no_vpn_rebuild": true,
+    "idle_pin_unchanged": true,
+    "gate_keeps_vpn_connected": true,
+    "gate_no_unnecessary_reload": true,
+    "import_never_restarts_vpn": true,
+    "service_not_exported": true,
+    "vpn_foreground_service_active": true,
+    "second_gate_tap_keeps_vpn": true,
+    "rotation_keeps_connection": true,
+    "no_crash_or_anr": true
   },
-  "apk": {
-    "path": "phone/手机代理.apk",
-    "versionName": "4.1.0",
-    "versionCode": 14,
-    "bytes": 57025743,
-    "sha256": "398ace21794a735ed9352e726e3aa2a2df39bf415beb50bdf76485a401b64f62",
-    "build": "PROXY_NODES_JSON=<empty [] file> python phone/build_apk.py --public (public build, assets/nodes.json=[], signed with existing CN=PhoneProxy keystore)",
-    "signer_subject": "CN=PhoneProxy (same certificate as previously installed build; verified via install -r in-place upgrade)",
-    "embedded_nodes": 0
+  "details": {
+    "first_run_dialog_texts": [
+      "还没有节点",
+      "公版不预置任何他人节点凭据，保护你的账号安全。\n\n点「立即启动」：App 会自动从公开源抓节点、在当前网络逐个实测，并先验证 Gemini / ChatGPT / Claude 可用地区出口后再固定连接（首次约 1~3 分钟）。\n\n已有订阅链接或分享链接？也可以点「去导入」。",
+      "去导入",
+      "稍后",
+      "立即启动"
+    ],
+    "version_chip": "v4.2.0",
+    "initial_auto_label": "自动 · 智能钉线（出口稳定，异常才换）",
+    "button_coords": {
+      "启动代理": [
+        540,
+        596
+      ],
+      "测速": [
+        201,
+        807
+      ],
+      "AI 闸门": [
+        540,
+        807
+      ],
+      "导入节点 / 订阅": [
+        879,
+        807
+      ]
+    },
+    "dialog_start_tapped": "立即启动",
+    "consent_taps": [
+      "OK"
+    ],
+    "cold_start_status": "connected",
+    "cold_start_sec": 202.5,
+    "cold_start_logs_tail": [
+      "I/PhoneProxy(23978): 新节点实测 300/480",
+      "I/PhoneProxy(23978): 新节点实测 325/480",
+      "I/PhoneProxy(23978): 新节点实测 350/480",
+      "I/PhoneProxy(23978): 新节点实测 375/480",
+      "I/PhoneProxy(23978): 新节点实测 400/480",
+      "I/PhoneProxy(23978):   · 源清单：APK 内置签名清单 v1（12 个源）",
+      "I/PhoneProxy(23978):   · 源清单：没有更新的有效签名清单，使用 APK 内置 v1",
+      "I/PhoneProxy(23978):   · peasoft：545 条，收下 80",
+      "I/PhoneProxy(23978):   · ermaozi：601 条，收下 80",
+      "I/PhoneProxy(23978):   · tony163：1366 条，收下 80",
+      "I/PhoneProxy(23978):   · Barabama：4654 条，收下 80",
+      "I/PhoneProxy(23978):   · free18：4 条，收下 4",
+      "I/PhoneProxy(23978):   · aiboboxx-sub：19 条，收下 9",
+      "I/PhoneProxy(23978):   · Pawdroid：13 条，收下 11",
+      "I/PhoneProxy(23978):   · ripaojiedian：19 条，收下 8",
+      "I/PhoneProxy(23978):   · freefq：15 条，收下 14",
+      "I/PhoneProxy(23978):   · barry-far：494 条，收下 80",
+      "I/PhoneProxy(23978):   · mahdibland：4420 条，收下 34",
+      "I/PhoneProxy(23978):   · ALIILAPRO 失败：hostname resolution failed",
+      "I/PhoneProxy(23978):   · 其中 Hysteria2 候选 48 个",
+      "I/PhoneProxy(23978):   · 候选 480 个（已去重、已排除池内已有），在本机网络逐个实测…",
+      "I/PhoneProxy(23978):   · 实测 420/480：能连上 3 个，新入池 3（其余在后台继续测，测通的会自动入池）",
+      "I/PhoneProxy(23978): 连接前先快速验证 AI 地区出口（最多 6 个候选，找到即固定）…",
+      "I/RegionProbe(23978): probe core status 0: Started successfully, running",
+      "I/PhoneProxy(23978): 新节点实测 425/480",
+      "I/RegionProbe(23978): probe core status 0: Core stopped",
+      "I/PhoneProxy(23978): 连接前快验结果：ChatGPT 2 · Claude 0 · Gemini 1",
+      "I/PhoneProxy(23978): AI 出口：2 个 ChatGPT / 0 个 Claude / 1 个 Gemini / 0 个 Grok+X 已验证节点，各站只走自己的池",
+      "I/PhoneProxy(23978): core status 0: Started successfully, running",
+      "I/PhoneProxy(23978): VPN 已启动，国内外自动分流；首选 probe · socks 103.248.150.50 286ms"
+    ],
+    "soak_states": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "soak_rebuild_count": 0,
+    "soak_rollback_count": 0,
+    "soak_pin_logs": [],
+    "gate_completed": false,
+    "gate_marker": null,
+    "status_after_gate": "vpn_active",
+    "gate_key_logs": [
+      "I/PhoneProxy(23978): Gemini/Google 钉选出口 probe · vless 62.83.199.138 本次复验为 err（异常分 1/3），保持原出口继续观察",
+      "I/PhoneProxy(23978): ChatGPT 钉选出口 probe · socks 103.248.150.50 本次复验为 err（异常分 1/3），保持原出口继续观察"
+    ],
+    "gate_rebuild_count": 0,
+    "import_dialog_tap": null,
+    "import_done_within_window": false,
+    "import_states": [
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true,
+      true
+    ],
+    "import_rebuild_count": 0,
+    "import_tail_logs": [
+      "I/PhoneProxy(23978): Gemini/Google 钉选出口 probe · vless 62.83.199.138 本次复验为 err（异常分 2/3），保持原出口继续观察",
+      "I/PhoneProxy(23978): Gemini/Google 钉选出口 probe · vless 62.83.199.138 本次复验为 err（异常分 3/3），保持原出口继续观察",
+      "I/PhoneProxy(23978): Gemini/Google 暂无真页面验证通过的新出口，保留原钉选节点继续重试（不乱切到未验证节点）",
+      "I/PhoneProxy(23978): ChatGPT 钉选出口 probe · socks 103.248.150.50 复验恢复正常，继续保持"
+    ],
+    "service_dumpsys_snippet": "ACTIVITY MANAGER SERVICES (dumpsys activity services)\n  User 0 active services:\n  * ServiceRecord{97896ca u0 com.luhui.phoneproxy/.ProxyVpnService c:com.luhui.phoneproxy}\n    intent={act=com.luhui.phoneproxy.START cmp=com.luhui.phoneproxy/.ProxyVpnService}\n    packageName=com.luhui.phoneproxy\n    pr",
+    "second_gate_logs": [
+      "I/PhoneProxy(23978): AI 地区闸门：7 个候选（优先当前钉选与未测新节点），并行抓三站真页面…"
+    ],
+    "crash_buffer_lines": [],
+    "anr_lines": []
   },
-  "checks": [
-    {
-      "name": "in_place_upgrade_13_to_14",
-      "result": "pass",
-      "evidence": "adb install -r succeeded over existing PhoneProxy-signed build. dumpsys package reports versionCode=14 versionName=4.1.0, flags=[ HAS_CODE ALLOW_CLEAR_USER_DATA ] (no ALLOW_BACKUP)."
-    },
-    {
-      "name": "manual_ai_gate_24_nodes_no_crash",
-      "result": "pass",
-      "evidence": "Tapped AI 闸门 on UI. RegionProbe temporary CoreController started and stopped cleanly for every 6-node batch ('Started successfully, running' -> 'Core stopped'). Completed 24/24 without FATAL/ANR, pid alive."
-    },
-    {
-      "name": "public_source_harvest_and_prescreen",
-      "result": "pass",
-      "evidence": "导入节点 / 订阅 -> 从公开源导入 fetched from the 12 signed manifest sources, screened to 479 fresh candidates, and ran NodeTester to completion (实测 479/479). UI progress updated live; zero crashes."
-    },
-    {
-      "name": "vpn_tunnel_established_and_auto_maintenance",
-      "result": "pass",
-      "evidence": "启动代理 started VPN from freshly harvested live nodes: UI '已连接 · 自动选线（14 个可用节点）', dumpsys isForeground=true types=0x40000000 (SPECIAL_USE). Speed test and hot reload to faster exit (977 KB/s node) ran automatically; background maintenance pruned 2 failing imports on schedule."
-    },
-    {
-      "name": "real_page_region_gate_on_live_nodes",
-      "result": "pass",
-      "evidence": "On the final public APK (assets/nodes.json=[], 0 built-in nodes) after live public-source import: manual AI gate verified ChatGPT 7 ok, Google AI 1 ok out of 11 candidates via real HTTPS page bodies and YouTube GL. Tapping 启动代理 then logged 'AI 出口：7 个 ChatGPT / 0 个 Claude / 1 个 Gemini / 5 个 Grok+X 已验证节点，各站只走自己的池', started VPN with a 524 KB/s preferred exit (UI '已连接', isForeground=true), and disconnected cleanly with identical pid and 0 FATAL. A separate private-pool build of identical code also passed 5 ChatGPT exits during live VPN background maintenance."
-    },
-    {
-      "name": "region_gate_transport_verified_on_host_jvm",
-      "result": "pass",
-      "evidence": "RegionGate.fetchViaSocks through a real forwarding SOCKS5 server on host fetched https://github.com/ with HTTP 200 and 533289 bytes HTML containing 'github', and raw.githubusercontent.com with HTTP 200 (38191 bytes) — proving SOCKS5 domain CONNECT + TLS SNI/hostname verification + HTTP framing works end-to-end."
-    },
-    {
-      "name": "revoke_notifications_and_lifecycle_recovery",
-      "result": "pass",
-      "evidence": "Revoking POST_NOTIFICATIONS triggered Android's expected process restart ('am_kill: permissions revoked'); ProxyVpnService restarted and restored foreground VPN automatically. Home/resume, landscape/portrait rotation, and speed test while VPN connected all passed with 0 FATAL/ANR. Disconnect ('断开代理') cleanly stopped the service (no ServiceRecord, UI '未连接')."
-    },
-    {
-      "name": "ui_redesign_light_and_dark_themes",
-      "result": "pass",
-      "evidence": "Installed the final UI build and inspected screenshots: Material-style header with app icon and v4.1.0 chip, rounded hero card with status pill and state-aware CTA (blue 启动代理 / coral 断开代理 / disabled 正在连接), three bordered secondary buttons, node card with chevron dropdowns and rounded search box, dark LIVE terminal card with initial welcome hints. Both light and night palettes render cleanly (values/styles.xml + values-night/styles.xml, PhoneTheme)."
-    },
-    {
-      "name": "ui_dropdown_and_rounded_dialogs",
-      "result": "pass",
-      "evidence": "Tapping the node spinner opens a rounded white/dark dropdown with padded items (labels, latency, speed, AI✓ tags). 导入节点 dialog renders as a 22dp rounded card in both light (#FFFFFF) and dark (#182236) themes via PhoneDialog + alertDialogTheme."
-    },
-    {
-      "name": "ui_connected_state_transition",
-      "result": "pass",
-      "evidence": "Tapping 启动代理 on this final APK started foreground VPN, updated hero card to green '● 运行中' pill, '已连接 · 自动选线（14 个可用节点）' title, live speed line and coral '断开代理' button, with log 'AI 出口：8 个 ChatGPT / 0 个 Claude / 1 个 Gemini / 5 个 Grok+X 已验证节点'. Tapping 断开代理 returned cleanly to disconnected state. Same PID throughout, 0 FATAL exceptions."
-    }
-  ],
-  "screenshots": [
-    "evidence/proxy-4.1.0-ui-home-light.png",
-    "evidence/proxy-4.1.0-ui-connected.png",
-    "evidence/proxy-4.1.0-ui-dialog-light.png",
-    "evidence/proxy-4.1.0-ui-dialog-dark.png"
-  ],
-  "not_verified": [
-    "Physical handset VPN behaviour (no physical device attached to adb).",
-    "IPv6/WebRTC leak tests, multi-day battery drain, TalkBack accessibility.",
-    "Long-term stability of individual free public nodes (they churn within hours; guards re-verify automatically)."
-  ]
+  "pass": true,
+  "install_rc": 0,
+  "finished_at": "2027-01-01T05:30:33Z"
 }

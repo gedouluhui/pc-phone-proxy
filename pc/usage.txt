@@ -1,4 +1,15 @@
-PhoneProxy V4.1.0 portable package
+PhoneProxy V4.2.0 第二轮深度审查加固：
+  - 分流 PAC 的 Google AI / ChatGPT / Claude 全部只走主栈 general/fast 入口（域名分流命中各自 site-* selector，绝不回退 DIRECT、不再写死 2096/2098 旧端口）。
+  - 探针入站切换候选后必须回读确认 grp-probe.now == tag 才发起验证请求，否则判 err 不发请求。
+  - AI 出口守卫候选严格取 selector 实际成员表；site-* 切换只断开本站旧连接，grp-main/grp-any/grp-probe 永不断开无关连接。
+  - 所有 Google AI 域（含 google.com / googleapis.com 鉴权与 API）统一走 site-gemini-aistudio，同一出口 IP。
+
+PhoneProxy V4.2.0 重要变化：AI 钉选稳定优先，不再自动换走能用的出口
+  - Gemini/AI Studio 全家与鉴权统一走 site-gemini-aistudio 钉选出口，切节点不掐断旧连接、不影响默认流量。
+  - 超时/429/挑战页不再抹掉已验证合格记录；连续多次确认异常且找到验证通过的新节点才切换。
+  - 后台重扫/池子刷新不再因“更快”拆掉正在使用的隧道，也不再自动停隧道转直连。
+
+PhoneProxy V4.2.0 portable package
 
 Entry points (all in this folder):
   启动代理.bat     choose 1 = split mode (recommended), 2 = TUN global mode
@@ -16,7 +27,8 @@ seconds it silently picks 1 (split). Use 启动TUN.bat when you want TUN.
 Stop with 关闭代理.bat. User state stays under _proxy and must not be shared.
 
 Automatic maintenance (no manual rescan needed):
-  - live probe: every 60s.
+  - AI pin guards (real-page via in-probe): min interval 120s (both TUN and split mode).
+  - live probe (observation only for AI guarded sites): every 180s.
   - candidate rotation / member re-probe: every 15m.
   - FULL public-source re-harvest + deep_test: every 60m, run in a SEPARATE
     detached subprocess (`maintenance.py --once pool`) guarded by its own

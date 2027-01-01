@@ -123,6 +123,9 @@ class SitePinGuard:
             if locked:
                 result.update(action="keep", to=cur)
                 return result
+            if self.verify_fn is None:
+                result.update(action="no-probe", to=cur)
+                return result
             cur_fails = int(raw.get("cur_fails") or 0)
 
             def cooled(tag):
@@ -142,23 +145,36 @@ class SitePinGuard:
                     result["action"] = "keep"
                     result["to"] = cur
                     return result
-                cur_fails += 1
-                # 单次失败可能只是抖动：连续两次才换；AI_PIN_LOCK 存在时也绝不自动换。
-                if locked or cur_fails < 2:
+                # bad（明确地区拒绝）权重 2、err（超时/挑战/429 抖动）权重 1；
+                # 累计 >=3（连续 2 次地区拒绝或连续 3 次 err）才换，计数持久化在 state 里。
+                cur_fails += 2 if res["verdict"] == "bad" else 1
+                if locked or cur_fails < 3:
                     raw.update(cur_fails=cur_fails, failed=failed_map)
                     self._save(raw)
                     result["action"] = "keep"
                     result["to"] = cur
                     return result
                 failed_map[cur] = now
-                self.log("%s 当前出口 %s 连续两次不可用（%s），找替代"
-                         % (self.site_key, cur, res["verdict"]))
+                self.log("%s 当前出口 %s 持续异常（%s，失败分 %d），找替代"
+                         % (self.site_key, cur, res["verdict"], cur_fails))
 
-            # 2. Try candidates in preference order.
+            # 2. Try candidates in preference order (only tags that the selector actually has).
             try:
                 members = list(dict.fromkeys(self.members_fn() or []))
             except Exception:
                 members = []
+            try:
+                sel_ob = self.outbound_fn(self.selector_tag) or {}
+                raw_sel = sel_ob.get("outbounds") or sel_ob.get("all") or []
+                if raw_sel:
+                    allowed = set()
+                    for t in raw_sel:
+                        sub = self.outbound_fn(t) or {}
+                        if isinstance(sub, dict) and not sub.get("outbounds"):
+                            allowed.add(t)
+                    members = [t for t in members if t in allowed]
+            except Exception:
+                pass
             tried = 0
             for tag in members:
                 if tag == cur or cooled(tag) or not self._is_node_tag(tag):

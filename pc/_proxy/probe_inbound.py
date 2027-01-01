@@ -63,7 +63,7 @@ def attach(cfg):
     if tags:
         outbounds.append({"type": "selector", "tag": PROBE_GROUP,
                           "outbounds": tags, "default": tags[0],
-                          "interrupt_exist_connections": True})
+                          "interrupt_exist_connections": False})
     cfg["outbounds"] = outbounds
 
     route = cfg.setdefault("route", {})

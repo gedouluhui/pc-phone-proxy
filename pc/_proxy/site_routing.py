@@ -86,7 +86,11 @@ def selector_outbounds(node_tags, defaults):
             "tag": group,
             "outbounds": tags,
             "default": default,
-            "interrupt_exist_connections": False,
+            # 站点 selector 只在「持续确认当前出口坏了 / 冷启动首次钉选」时才切换。
+            # 切的时候必须断开经由【本 selector】的旧连接：否则浏览器 HTTP/2 长连接
+            # 继续复用旧出口 IP，出现「后台日志已切、用户刷出来还是地区不支持」的假切换。
+            # 影响范围严格限定在本站点 selector 名下连接，不影响 grp-main 或其他站点。
+            "interrupt_exist_connections": True,
         })
     return output
 
@@ -102,4 +106,18 @@ def domain_rules():
         for domain in spec.domains:
             if domain not in existing["domain_suffix"]:
                 existing["domain_suffix"].append(domain)
+    # Google AI 会话一致：所有 Google AI / 鉴权域都进同一个 site-gemini-aistudio selector，
+    # 绝不一部分走 site-gemini-aistudio、另一部分走 grp-google 或 grp-any 导致跨 IP。
+    try:
+        import policy
+        google_doms = list(policy.GOOGLE_AI_DOMAINS)
+    except Exception:
+        google_doms = []
+    target = next((r for r in rules if r["outbound"] == "site-gemini-aistudio"), None)
+    if target is None:
+        target = {"domain_suffix": [], "outbound": "site-gemini-aistudio"}
+        rules.append(target)
+    for domain in google_doms:
+        if domain not in target["domain_suffix"]:
+            target["domain_suffix"].append(domain)
     return rules

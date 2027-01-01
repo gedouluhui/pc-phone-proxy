@@ -4,6 +4,7 @@ import android.app.Notification;
 import android.app.NotificationChannel;
 import android.app.NotificationManager;
 import android.app.PendingIntent;
+import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ServiceInfo;
 import android.net.ConnectivityManager;
@@ -22,6 +23,7 @@ import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
@@ -90,13 +92,22 @@ public class ProxyVpnService extends VpnService {
     private static final long START_TEST_BUDGET_MS = 45000L;
     private static final long START_REFRESH_BUDGET_MS = 120000L;
     private static final long MEASURE_BUDGET_MS = 240000L;
-    private static final long MAINT_FIRST_DELAY_MS = 3L * 60 * 1000;
-    private static final long MAINT_INTERVAL_MS = 20L * 60 * 1000;
-    private static final long MAINT_TEST_BUDGET_MS = 6L * 60 * 1000;
+    private static final long MAINT_FIRST_DELAY_MS = 45L * 1000;
+    /** 维护循环轻量 tick：每 2 分钟看一眼钉选是否需要复验（单站有各自的最小间隔节流）。 */
+    private static final long MAINT_INTERVAL_MS = 2L * 60 * 1000;
+    private static final long PIN_RELOAD_MIN_GAP_MS = 45_000L;
+    /** 整池通用连通性复测间隔（与 2 分钟轻量 tick 分开）。 */
+    private static final long POOL_TEST_INTERVAL_MS = 20L * 60 * 1000;
+    private static final long MAINT_TEST_BUDGET_MS = 90L * 1000;
     private static final long MAINT_REFRESH_BUDGET_MS = 4L * 60 * 1000;
-    private static final long RELOAD_MIN_GAP_MS = 8L * 60 * 1000;
+    /** 非强制内部重载的最小间隔（正常只有钉选真的变了才会调用）。 */
+    private static final long RELOAD_MIN_GAP_MS = 2L * 60 * 1000;
+    private static final long PIN_CHECK_GAP_GOOGLE_MS = 2L * 60 * 1000;
+    private static final long PIN_CHECK_GAP_OTHER_MS = 3L * 60 * 1000;
+    private static final String KEY_LAST_SELECTION = "last_selection";
 
-    private final ExecutorService worker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.ScheduledExecutorService worker =
+            java.util.concurrent.Executors.newSingleThreadScheduledExecutor();
     /** STOP uses an independent channel so it never queues behind a blocking start. */
     private final ExecutorService stopper = Executors.newSingleThreadExecutor();
     private final Object coreLock = new Object();
@@ -112,8 +123,13 @@ public class ProxyVpnService extends VpnService {
     /** 一次闸门最多验证多少个节点。 */
     private static final int GATE_MAX = 24;
     private volatile boolean gating = false;
-    private CoreController controller;
-    private ParcelFileDescriptor tunFd;
+    private volatile CoreController controller;
+    private volatile ParcelFileDescriptor tunFd;
+    /** 最近一次确认在内核里成功运行起来的完整配置 JSON：pin 热更新失败时用它秒级回滚。 */
+    private volatile String lastAppliedConfigJson = "";
+    private volatile String lastAppliedSelection = "auto";
+    private volatile long lastPinReloadAt = 0L;
+    private volatile boolean pinApplyRetryScheduled = false;
     private volatile boolean starting = false;
     private ConnectivityManager.NetworkCallback netCallback;
     private volatile boolean trafficPolling = false;
@@ -129,8 +145,8 @@ public class ProxyVpnService extends VpnService {
     private volatile boolean aiReloadDone = false;
     /** 最近几次自动重建的时间戳。用来识别「重建 → 网络变化 → 再重建」的死循环。 */
     private final java.util.ArrayDeque<Long> reloadTimes = new java.util.ArrayDeque<>();
-    private static final long LOOP_WINDOW_MS = 90L * 1000;
-    private static final int LOOP_MAX_RELOADS = 3;
+    private static final long LOOP_WINDOW_MS = 10L * 60 * 1000;
+    private static final int LOOP_MAX_RELOADS = 4;
     /** 当前内核里的出口（Node.key），维护线程据此判断要不要重建。 */
     private final Set<String> memberKeys = Collections.synchronizedSet(new HashSet<String>());
     /** 当前配置的兜底出口（Node.key）与它当时的评分，测速后据此判断要不要换。 */
@@ -146,12 +162,19 @@ public class ProxyVpnService extends VpnService {
     private static final long HARVEST_INTERVAL_MS = 90L * 60 * 1000;
     private static final String KEY_LAST_PUBLIC_HARVEST = "last_public_harvest_at";
     /** 单批（最多 6 个候选并发）真页面探测的时间预算。 */
-    private static final long GATE_BATCH_BUDGET_MS = 75000L;
-    /** 每轮测速最多测几个节点（Wi-Fi / 计费网络）。 */
-    private static final int SPEED_TOP_WIFI = 10;
-    private static final int SPEED_TOP_METERED = 4;
-    /** 自动 AI 闸门验证的节点数（手动按钮仍是 24）。 */
-    private static final int AUTO_GATE_MAX = 12;
+    private static final long GATE_BATCH_BUDGET_MS = 70000L;
+    /** 自动 AI 闸门每轮验证的候选节点数（手动按钮为 GATE_MAX=24）。 */
+    private static final int AUTO_GATE_MAX = 16;
+    /** 钉选守护串行执行锁，防止维护线程与网络切换触发的检查并发跑两轮。 */
+    private final java.util.concurrent.atomic.AtomicBoolean pinGuardRunning =
+            new java.util.concurrent.atomic.AtomicBoolean(false);
+    /** 当前运行配置中各 AI 站实际指向的基础 tag（用于判断新结果是否真的需要重载）。 */
+    private final Map<String, String> runningAiTags = new java.util.HashMap<>();
+    private volatile List<ConfigBuilder.Node> runningMembers = new ArrayList<>();
+    private volatile String runningFallbackBase = "";
+    private volatile long lastPoolTestAt = 0L;
+    private volatile boolean skipPreGateOnce = false;
+    private final Map<String, Long> lastNoPinLog = new java.util.HashMap<>();
 
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
@@ -201,13 +224,22 @@ public class ProxyVpnService extends VpnService {
             stopSelf();
             return START_NOT_STICKY;
         }
-        String node = intent != null ? intent.getStringExtra(EXTRA_NODE) : "auto";
+        boolean explicitNode = intent != null && intent.hasExtra(EXTRA_NODE);
+        String node = intent != null ? intent.getStringExtra(EXTRA_NODE) : null;
+        if (node == null || node.isEmpty()) {
+            node = getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE)
+                    .getString(KEY_LAST_SELECTION, currentSelection);
+        }
         final String sel = node == null || node.isEmpty() ? "auto" : node;
         final boolean force = intent != null && intent.getBooleanExtra(EXTRA_FORCE, false);
+        if (explicitNode || "auto".equals(sel) || !sel.equals(currentSelection)) {
+            getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE).edit()
+                    .putString(KEY_LAST_SELECTION, sel).apply();
+        }
 
         synchronized (coreLock) {
             if (state == STATE_RUNNING && sel.equals(currentSelection) && !force) {
-                log("已在运行中");
+                log("代理已在运行且节点未变，保持当前连接（不重启）");
                 return START_STICKY;
             }
             if (starting) {
@@ -230,6 +262,18 @@ public class ProxyVpnService extends VpnService {
             });
         }
         return START_STICKY;
+    }
+
+    /** 界面初始化下拉框时读取上次用户选择的节点 tag（避免重开界面闪回 auto）。 */
+    public static String savedSelection(Context ctx) {
+        try {
+            String v = ctx.getApplicationContext()
+                    .getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE)
+                    .getString(KEY_LAST_SELECTION, "auto");
+            return v == null || v.isEmpty() ? "auto" : v;
+        } catch (Throwable t) {
+            return "auto";
+        }
     }
 
     private static final class Cancelled extends Exception {
@@ -323,7 +367,18 @@ public class ProxyVpnService extends VpnService {
                         + "可以稍后重试、切换 Wi-Fi/流量，或导入自己的订阅");
             }
 
-            List<ConfigBuilder.Node> members = NodePool.runtimeMembers(alive, nodes, selection);
+            // 解析各 AI 站钉选：有 pin 且未被明确判 bad 就沿用；冷启动某站完全没 pin 时，
+            // 在连 VPN 前先用临时探针内核做一轮快速真页面验证（只针对缺失的站，已经固定好的绝不动）。
+            Map<String, String> pinTags = resolvePins(nodes, selection, true, session.control);
+            nodes = ConfigBuilder.loadNodes(this);
+            alive = NodePool.aliveFresh(this, nodes);
+            pinTags = resolvePins(nodes, selection, false, session.control);
+            List<ConfigBuilder.Node> mustInclude = new ArrayList<>();
+            for (Map.Entry<String, String> e : pinTags.entrySet()) {
+                ConfigBuilder.Node pn = ConfigBuilder.find(nodes, e.getValue());
+                if (pn != null) mustInclude.add(pn);
+            }
+            List<ConfigBuilder.Node> members = NodePool.runtimeMembers(alive, nodes, selection, mustInclude);
             ConfigBuilder.Node best = alive.get(0);
             getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE).edit()
                     .putString(KEY_LAST_GOOD, best.key).apply();
@@ -344,11 +399,12 @@ public class ProxyVpnService extends VpnService {
             }
 
             String config = ConfigBuilder.fullConfig(members, selection, fallback,
-                    NodePool.costsFor(this, members));
+                    NodePool.costsFor(this, members), pinTags);
             synchronized (coreLock) {
                 ensureCurrent(session);
             tunFd = buildTun();
-            if (tunFd == null) throw new IllegalStateException("VPN 建立失败（未授权？）");
+            if (tunFd == null) throw new IllegalStateException(
+                    "VPN 建立失败：请确认已授权 VPN 权限，并关闭系统或其他 VPN 应用后重试");
 
             controller = newController();
             try {
@@ -380,7 +436,7 @@ public class ProxyVpnService extends VpnService {
                 if (ConfigBuilder.find(members, selection) == null) selection = "auto";
                 best = members.get(0);
                 config = ConfigBuilder.fullConfig(members, selection, "proxy-" + best.tag,
-                        NodePool.costsFor(this, members));
+                        NodePool.costsFor(this, members), pinTags);
 
                 tunFd = buildTun();
                 if (tunFd == null) throw new IllegalStateException("VPN 重建失败");
@@ -389,6 +445,9 @@ public class ProxyVpnService extends VpnService {
                 controller.startLoop(config, tunFd.getFd());
             }
             if (!controller.getIsRunning()) throw new IllegalStateException("内核启动失败");
+            lastAppliedConfigJson = config;
+            lastAppliedSelection = selection;
+            lastPinReloadAt = System.currentTimeMillis();
             ensureCurrent(session);
 
             currentSelection = selection;
@@ -411,13 +470,24 @@ public class ProxyVpnService extends VpnService {
             fallbackScore = NodePool.score(NodeHealth.get(this, best.key), System.currentTimeMillis());
             ConfigBuilder.Node sel = ConfigBuilder.find(members, selection);
             if (sel != null && !sel.cg) {
-                log("注意：固定节点 " + sel.name + " 没通过 AI 闸门，ChatGPT/Claude 可能 403");
+                log("提示：当前固定使用 " + sel.name + "（未通过 ChatGPT 白名单验证，将直接用它尝试访问）");
             }
             if (sel != null && NodePool.msOf(this, sel) <= 0) {
                 log("注意：固定节点 " + sel.name + " 最近实测不可用，打不开网页就切回「自动」");
             }
-            runningNode = sel != null ? sel.name
-                    : ("自动选线（" + members.size() + " 个可用节点）");
+            if (sel != null) {
+                runningNode = sel.name;
+            } else {
+                ConfigBuilder.Node gn = findByTag(members, pinTags.get(AiPins.SITE_GOOGLE));
+                runningNode = gn != null ? "智能钉线 · Gemini " + shortName(gn)
+                        : "智能钉线（自动验证中）";
+            }
+            synchronized (runningAiTags) {
+                runningAiTags.clear();
+                runningAiTags.putAll(effectiveAiTags(members, fallback, pinTags));
+            }
+            runningMembers = new ArrayList<>(members);
+            runningFallbackBase = best.tag;
             setState(STATE_RUNNING, "已连接 · " + runningNode);
             vpnUpAt = System.currentTimeMillis();
             registerUnderlyingNetwork();
@@ -427,7 +497,6 @@ public class ProxyVpnService extends VpnService {
                     : "，固定节点 " + runningNode));
             startTrafficPoll();
             startMaintenance();
-            kickPostStart();
             }
         } catch (Cancelled cancelled) {
             // STOP or a newer session invalidated this start; never build state.
@@ -495,66 +564,17 @@ public class ProxyVpnService extends VpnService {
         }
     }
 
-    /**
-     * v3.1：连上之后在后台做两件事，都不阻塞连接——
-     * ① 对最快的几个节点测下行带宽（2 小时内测过的跳过），换算成 leastLoad 代价系数；
-     *    测完发现明显更好的节点（评分好 1.8 倍以上）就重建一次出口；
-     * ② 当前出口里一个 AI 合格节点都没有、且今天还没自动验证过，就自动跑一次 AI 闸门，
-     *    验出合格节点后重建出口，ChatGPT/Claude 不用用户手动点就能走合格出口。
-     */
-    private void kickPostStart() {
-        final int gen = maintGen.get();
-        final TaskControl control = registerTask(new TaskControl());
-        Thread t = new Thread(() -> {
-            try {
-                Thread.sleep(8000);
-                if (control.isCancelled() || gen != maintGen.get() || state != STATE_RUNNING) return;
-                speedAndMaybeReload(gen, "连接后测速", control);
-                if (control.isCancelled() || gen != maintGen.get() || state != STATE_RUNNING) return;
-                if ((!configHasChatgpt || !configHasGoogle || NodePool.autoGateDue(this))
-                        && !gating && !control.isCancelled()) {
-                    NodePool.markAutoGate(this);
-                    log("自动验证 AI 地区闸门（抓真页面正文 + Google 国家码）…");
-                    kickGate(false, true, AUTO_GATE_MAX, control);
-                }
-            } catch (Throwable e) {
-                Log.w(TAG, "post-start", e);
-            } finally {
-                unregisterTask(control);
-            }
-        }, "post-start");
-        t.setDaemon(true);
-        t.start();
+    private String shortName(ConfigBuilder.Node n) {
+        if (n == null) return "";
+        String s = n.name == null ? n.tag : n.name;
+        return s.length() > 16 ? s.substring(0, 16) : s;
     }
 
-    /** 测带宽；若发现评分明显更好的兜底节点就重建出口。返回是否已请求重建。 */
-    private boolean speedAndMaybeReload(int gen, String label, Cancellation cancellation) {
-        final Cancellation cancel = cancellation == null ? () -> false : cancellation;
-        if (cancel.isCancelled() || !"auto".equals(currentSelection)) return false;
-        List<ConfigBuilder.Node> nodes = ConfigBuilder.loadNodes(this);
-        List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, nodes);
-        boolean m = metered();
-        List<ConfigBuilder.Node> todo = NodePool.speedCandidates(this, alive,
-                m ? SPEED_TOP_METERED : SPEED_TOP_WIFI);
-        if (todo.isEmpty()) return false;
-        log(label + "：测 " + todo.size() + " 个节点的下行带宽（" + (m ? "移动数据，每个 128 KB" : "Wi-Fi，每个 256 KB") + "）…");
-        int ok = NodeTester.speedTest(this, todo, m, cancel);
-        if (cancel.isCancelled() || gen != maintGen.get() || state != STATE_RUNNING) return false;
-        alive = NodePool.aliveFresh(this, nodes);
-        notifyNodesChanged();
-        if (alive.isEmpty()) return false;
-        ConfigBuilder.Node top = alive.get(0);
-        long topScore = NodePool.score(NodeHealth.get(this, top.key), System.currentTimeMillis());
-        log("测速完成：" + ok + "/" + todo.size() + " 个下载成功；当前最优 " + top.name + speedText(top));
-        if (!top.key.equals(fallbackKey) && (double) topScore * 1.8 < (double) fallbackScore) {
-            requestReload("测速后找到明显更快的节点");
-            return true;
-        }
-        // 评分变化不大：不打断连接，下次重建时新系数自然生效
-        return false;
+    private static ConfigBuilder.Node findByTag(List<ConfigBuilder.Node> list, String tag) {
+        if (list == null || tag == null) return null;
+        for (ConfigBuilder.Node n : list) if (tag.equals(n.tag)) return n;
+        return null;
     }
-
-    // ------------------------------------------------------------ 后台维护
 
     private void startMaintenance() {
         final int gen = maintGen.incrementAndGet();
@@ -595,86 +615,586 @@ public class ProxyVpnService extends VpnService {
 
     private void maintainOnce(int gen, Cancellation cancellation) {
         final Cancellation cancel = cancellation == null ? () -> false : cancellation;
-        if (cancel.isCancelled() || state != STATE_RUNNING || NodeTester.busy()) return;
-        List<ConfigBuilder.Node> nodes = ConfigBuilder.loadNodes(this);
-        NodeTester.run(this, nodes, MAINT_TEST_BUDGET_MS, 0, null, null, cancel);
-        if (cancel.isCancelled() || gen != maintGen.get()) return;
+        if (cancel.isCancelled() || state != STATE_RUNNING || starting || gating) return;
 
-        int pruned = NodePool.pruneDeadImports(this, NodeHealth.PRUNE_FAILS);
-        if (pruned > 0) log("后台维护：清理 " + pruned + " 个连续失败的导入节点");
-        NodePool.resort(this);
-        nodes = ConfigBuilder.loadNodes(this);
-        List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, nodes);
+        // ① 每 2 分钟轻量复验钉选（单站内部再按 2~3 分钟间隔节流）——只通过真页面探针判 ok/bad/err，
+        //    绝不用普通 204 延迟判断 AI 出口好坏。
+        guardPins(gen, cancel);
+        if (gen != maintGen.get() || state != STATE_RUNNING || cancel.isCancelled()) return;
 
-        boolean lowPool = alive.size() < NodePool.MIN_ALIVE_AUTOREFRESH;
-        long sinceHarvest = System.currentTimeMillis() - getSharedPreferences(
-                ConfigBuilder.PREFS, MODE_PRIVATE).getLong(KEY_LAST_PUBLIC_HARVEST, 0L);
-        boolean scheduledHarvest = sinceHarvest >= HARVEST_INTERVAL_MS;
-        if ((lowPool || scheduledHarvest) && NodePool.refreshAllowed(this)) {
-            getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE).edit()
-                    .putLong(KEY_LAST_PUBLIC_HARVEST, System.currentTimeMillis()).apply();
-            log(lowPool ? ("后台维护：可用节点只剩 " + alive.size() + " 个，从公开源补充…")
-                    : "后台维护：定期从公开源重扫全网新节点…");
-            List<String> logs = new ArrayList<>();
-            NodePool.refreshFromPublic(this, logs, MAINT_REFRESH_BUDGET_MS, 0, null,
-                    this::notifyNodesChanged, cancel);
+        // ② 每 20 分钟做一次整池通用连通性维护与定期公开源补充（只入池，不重启当前 VPN！）
+        long nowMs = System.currentTimeMillis();
+        if (nowMs - lastPoolTestAt >= POOL_TEST_INTERVAL_MS && !NodeTester.busy()) {
+            lastPoolTestAt = nowMs;
+            List<ConfigBuilder.Node> nodes = ConfigBuilder.loadNodes(this);
+            NodeTester.run(this, nodes, MAINT_TEST_BUDGET_MS, 0, null, null, cancel);
             if (cancel.isCancelled() || gen != maintGen.get()) return;
-            for (String l : logs) log("  · " + l);
-            nodes = ConfigBuilder.loadNodes(this);
-            alive = NodePool.aliveFresh(this, nodes);
-        }
-        notifyNodesChanged();
-        if (gen != maintGen.get() || state != STATE_RUNNING) return;
 
-        Set<String> aliveKeys = new HashSet<>();
-        for (ConfigBuilder.Node n : alive) aliveKeys.add(n.key);
-        int live = 0;
-        int dead = 0;
-        synchronized (memberKeys) {
-            for (String k : memberKeys) {
-                if (aliveKeys.contains(k)) live++;
-                else dead++;
+            Set<String> protect = new HashSet<>(AiPins.allPinKeys(this));
+            try { protect.addAll(ConfigBuilder.loadFavorites(this)); } catch (Throwable ignored) {}
+            int pruned = NodePool.pruneDeadImports(this, NodeHealth.PRUNE_FAILS, protect);
+            if (pruned > 0) log("后台维护：清理 " + pruned + " 个连续失败的非钉选导入节点");
+            NodePool.resort(this);
+            nodes = ConfigBuilder.loadNodes(this);
+            List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, nodes);
+            notifyNodesChanged();
+
+            boolean lowPool = alive.size() < NodePool.MIN_ALIVE_AUTOREFRESH;
+            long sinceHarvest = nowMs - getSharedPreferences(
+                    ConfigBuilder.PREFS, MODE_PRIVATE).getLong(KEY_LAST_PUBLIC_HARVEST, 0L);
+            boolean scheduledHarvest = sinceHarvest >= HARVEST_INTERVAL_MS;
+            if ((lowPool || scheduledHarvest) && NodePool.refreshAllowed(this)) {
+                getSharedPreferences(ConfigBuilder.PREFS, MODE_PRIVATE).edit()
+                        .putLong(KEY_LAST_PUBLIC_HARVEST, nowMs).apply();
+                log(lowPool ? ("后台维护：通用可用节点偏少（" + alive.size() + " 个），从公开源补充候选…")
+                        : "后台维护：定期从公开源抓取新候选（只补充池子，不动当前连接）…");
+                List<String> logs = new ArrayList<>();
+                NodePool.refreshFromPublic(this, logs, MAINT_REFRESH_BUDGET_MS, 0, null,
+                        this::notifyNodesChanged, cancel);
+                if (cancel.isCancelled() || gen != maintGen.get()) return;
+                for (String l : logs) log("  · " + l);
             }
         }
-        String why = null;
-        if (live == 0 && !alive.isEmpty()) why = "当前出口全部失效";
-        else if (dead > live && alive.size() > live) why = "过半出口失效";
-        else if (live < 3 && alive.size() >= 3) why = "可用出口太少";
-        if (why == null && !configHasCg) {
-            for (ConfigBuilder.Node n : alive) {
-                if (n.cg) {
-                    why = "AI 出口已验证，接入 ChatGPT/Claude 专用出口";
-                    break;
+
+        // ③ 定期补充 AI 真页面闸门白名单（三态写库：err 绝不撤销旧 ok）
+        if (gen == maintGen.get() && state == STATE_RUNNING && !gating
+                && NodePool.autoGateDue(this) && !cancel.isCancelled()) {
+            NodePool.markAutoGate(this);
+            gating = true;
+            int[] gateRes;
+            try {
+                log("后台闸门：补充验证 AI 合格候选（err 只记本次未通，不撤销已有合格资格）…");
+                List<ConfigBuilder.Node> cand = selectGateNodes(AUTO_GATE_MAX);
+                gateRes = runGateInline(cand, AUTO_GATE_MAX, cancel);
+            } finally {
+                gating = false;
+            }
+            if (cancel.isCancelled() || gen != maintGen.get() || state != STATE_RUNNING) return;
+            NodePool.markAutoGateResult(this, Math.max(gateRes[0], Math.max(gateRes[1], gateRes[2])));
+            if ("auto".equals(currentSelection)) {
+                reconcilePinsAfterGate();
+                requestPinApply("后台闸门补齐钉选", false);
+            } else {
+                log("后台闸门完成：当前 AI 钉选出口保持不变");
+            }
+        }
+    }
+
+    /**
+     * 钉选守护：复验当前 pin；ok 就续期白名单并清零异常分；bad/err 累计到阈值后，
+     * 只切到「现场真页面验证 ok」的新出口，找不到合格替代就留在原出口不乱跳。
+     */
+    private void guardPins(int gen, Cancellation cancel) {
+        if (!pinGuardRunning.compareAndSet(false, true)) return;
+        try {
+            if (!"auto".equals(currentSelection) || state != STATE_RUNNING || starting || gating) return;
+            // 收敛自愈：若目标 pin 已写入 AiPins 但运行核心还没应用（例如上次重载被限频合并），
+            // 在真正做网络探测前先对齐一次，保证「已写入的 pin」与「实际生效的出口」不脱节。
+            if (desiredPinsDifferFromRunning()) {
+                requestPinApply("钉选状态对齐", false);
+            }
+            String[] checkSites = {AiPins.SITE_GOOGLE, AiPins.SITE_CHATGPT, AiPins.SITE_CLAUDE};
+            for (String site : checkSites) {
+                if (cancel != null && cancel.isCancelled()) return;
+                if (gen != maintGen.get() || state != STATE_RUNNING) return;
+                long minGap = AiPins.SITE_GOOGLE.equals(site)
+                        ? PIN_CHECK_GAP_GOOGLE_MS : PIN_CHECK_GAP_OTHER_MS;
+                long nowMs = System.currentTimeMillis();
+                if (nowMs - AiPins.lastChecked(this, site) < minGap) continue;
+
+                List<ConfigBuilder.Node> all = ConfigBuilder.loadNodes(this);
+                String pinKey = AiPins.getPinKey(this, site);
+                ConfigBuilder.Node pinNode = ConfigBuilder.findByKey(all, pinKey);
+
+                if (pinNode == null) {
+                    // 还没钉上（例如冷启动首轮闸门没找到合格节点）：尝试从候选里验出一颗固定下来
+                    AiPins.markChecked(this, site);
+                    List<ConfigBuilder.Node> cands = pickPinCandidates(all, site, null, 4);
+                    if (!cands.isEmpty()) {
+                        List<RegionProbeRunner.Verdict> vs = RegionProbeRunner.probeBatch(
+                                this, cands, cancel, GATE_BATCH_BUDGET_MS, site);
+                        for (int i = 0; i < cands.size() && i < vs.size(); i++) {
+                            if (cancel != null && cancel.isCancelled()) return;
+                            ConfigBuilder.Node cn = cands.get(i);
+                            String cv = vs.get(i).verdictFor(site);
+                            ConfigBuilder.saveGateVerdict(this, cn.key, site, cv);
+                            if ("ok".equals(cv)) {
+                                AiPins.setPin(this, site, cn.key);
+                                log(siteLabel(site) + " 已固定到真页面验证通过的出口：" + cn.name
+                                        + "（之后只有持续异常才会换）");
+                                pinChangedReload(gen);
+                                return;
+                            } else {
+                                AiPins.markCandidateFailed(this, site, cn.key);
+                            }
+                        }
+                    }
+                    Long lastLog = lastNoPinLog.get(site);
+                    if (lastLog == null || nowMs - lastLog > 15L * 60 * 1000) {
+                        lastNoPinLog.put(site, nowMs);
+                        log(siteLabel(site) + " 暂未找到真页面验证通过的固定出口，继续使用当前临时出口并在后台重试");
+                    }
+                    continue;
+                }
+
+                AiPins.markChecked(this, site);
+                String v = RegionProbeRunner.probeSingleSite(this, pinNode, site, cancel);
+                if (cancel != null && cancel.isCancelled()) return;
+                if (gen != maintGen.get() || state != STATE_RUNNING) return;
+                int prevFails = AiPins.getFails(this, site);
+                int fails = AiPins.recordPinCheck(this, site, v);
+                if ("ok".equals(v)) {
+                    ConfigBuilder.saveGateVerdict(this, pinNode.key, site, "ok");
+                    if (prevFails > 0) {
+                        log(siteLabel(site) + " 钉选出口 " + pinNode.name + " 复验恢复正常，继续保持");
+                    }
+                    continue;
+                }
+                log(siteLabel(site) + " 钉选出口 " + pinNode.name + " 本次复验为 " + v
+                        + "（异常分 " + fails + "/3），保持原出口继续观察");
+                if (!PinPolicy.shouldSwitch(fails)) continue;
+
+                // 达到切换阈值：先验证替代候选，只有 ok 才换
+                List<ConfigBuilder.Node> cands = pickPinCandidates(all, site, pinNode.key, 6);
+                List<RegionProbeRunner.Verdict> vs = cands.isEmpty() ? new ArrayList<>()
+                        : RegionProbeRunner.probeBatch(this, cands, cancel, GATE_BATCH_BUDGET_MS, site);
+                ConfigBuilder.Node replacement = null;
+                for (int i = 0; i < cands.size() && i < vs.size(); i++) {
+                    if (cancel != null && cancel.isCancelled()) return;
+                    ConfigBuilder.Node cn = cands.get(i);
+                    String cv = vs.get(i).verdictFor(site);
+                    ConfigBuilder.saveGateVerdict(this, cn.key, site, cv);
+                    if ("ok".equals(cv)) {
+                        replacement = cn;
+                        break;
+                    }
+                    AiPins.markCandidateFailed(this, site, cn.key);
+                }
+                if (replacement != null && gen == maintGen.get() && state == STATE_RUNNING) {
+                    AiPins.setPin(this, site, replacement.key);
+                    ConfigBuilder.saveGateVerdict(this, replacement.key, site, "ok");
+                    log(siteLabel(site) + " 原钉选出口持续异常，已验证并切换到新出口：" + replacement.name);
+                    pinChangedReload(gen);
+                    return;
+                } else {
+                    log(siteLabel(site) + " 暂无真页面验证通过的新出口，保留原钉选节点继续重试（不乱切到未验证节点）");
                 }
             }
+        } finally {
+            pinGuardRunning.set(false);
         }
-        log("后台维护：可用 " + alive.size() + " 个，当前出口 " + live + "/" + (live + dead) + " 可用");
-        if (why != null && "auto".equals(currentSelection)) {
-            requestReload(why);
-            return;
+    }
+
+    private void pinChangedReload(int gen) {
+        if (gen == maintGen.get() && state == STATE_RUNNING && "auto".equals(currentSelection)) {
+            requestPinApply("钉选出口已验证更新", false);
         }
-        // 定期重验 AI 地区合格池（免费节点几小时就可能被改判地区，不能验一次管一天）
-        if (gen == maintGen.get() && state == STATE_RUNNING && !gating
-                && alive.size() >= 3 && NodePool.autoGateDue(this) && !cancel.isCancelled()) {
-            NodePool.markAutoGate(this);
-            log("后台维护：定期重验 AI 地区合格池（真页面正文 + 国家码）…");
-            int[] gateRes = runGateInline(alive, AUTO_GATE_MAX, cancel);
-            if (!cancel.isCancelled() && gen == maintGen.get() && state == STATE_RUNNING) {
-                NodePool.markAutoGateResult(this, Math.max(gateRes[0], Math.max(gateRes[1], gateRes[2])));
-                boolean gained = (!configHasChatgpt && gateRes[0] > 0)
-                        || (!configHasClaude && gateRes[1] > 0)
-                        || (!configHasGoogle && gateRes[2] > 0);
-                if (gained && "auto".equals(currentSelection)) {
-                    requestReload("AI 地区闸门找到新合格出口", false);
+    }
+
+    private static String siteLabel(String site) {
+        if (AiPins.SITE_GOOGLE.equals(site)) return "Gemini/Google";
+        if (AiPins.SITE_CHATGPT.equals(site)) return "ChatGPT";
+        if (AiPins.SITE_CLAUDE.equals(site)) return "Claude";
+        return "Grok";
+    }
+
+    private static boolean siteGateOk(ConfigBuilder.Node n, String site) {
+        if (n == null) return false;
+        if (AiPins.SITE_GOOGLE.equals(site)) return n.gg;
+        if (AiPins.SITE_CHATGPT.equals(site)) return n.cg;
+        if (AiPins.SITE_CLAUDE.equals(site)) return n.cc;
+        if (AiPins.SITE_GROK.equals(site)) return n.cr;
+        return false;
+    }
+
+    /** 替代候选：白名单合格且非 bad 冷却的优先，再补通用可用未冷却节点。 */
+    private List<ConfigBuilder.Node> pickPinCandidates(List<ConfigBuilder.Node> all, String site,
+                                                      String excludeKey, int max) {
+        Set<String> bad = ConfigBuilder.loadGateBadKeys(this, site);
+        List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, all);
+        List<ConfigBuilder.Node> out = new ArrayList<>();
+        Set<String> keys = new HashSet<>();
+        long now = System.currentTimeMillis();
+        // 1) 已验证白名单合格且在 alive 里的
+        for (ConfigBuilder.Node n : alive) {
+            if (out.size() >= max) break;
+            if (!siteGateOk(n, site) || bad.contains(n.key)) continue;
+            if (excludeKey != null && excludeKey.equals(n.key) || keys.contains(n.key)) continue;
+            if (AiPins.isCandidateCooled(this, site, n.key, now)) continue;
+            out.add(n); keys.add(n.key);
+        }
+        // 2) 通用可用、不在 bad 冷却、未冷却的新节点
+        for (ConfigBuilder.Node n : alive) {
+            if (out.size() >= max) break;
+            if (bad.contains(n.key) || keys.contains(n.key)) continue;
+            if (excludeKey != null && excludeKey.equals(n.key)) continue;
+            if (AiPins.isCandidateCooled(this, site, n.key, now)) continue;
+            out.add(n); keys.add(n.key);
+        }
+        return out;
+    }
+
+    private List<ConfigBuilder.Node> selectGateNodes(int max) {
+        List<ConfigBuilder.Node> all = ConfigBuilder.loadNodes(this);
+        List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, all);
+        List<String> pinTags = new ArrayList<>();
+        for (String site : AiPins.SITES) {
+            String pk = AiPins.getPinKey(this, site);
+            ConfigBuilder.Node pn = ConfigBuilder.findByKey(all, pk);
+            if (pn != null && !pinTags.contains(pn.tag)) pinTags.add(pn.tag);
+        }
+        Set<String> badGoogle = ConfigBuilder.loadGateBadKeys(this, "google");
+        List<String> knownOk = new ArrayList<>();
+        List<String> fresh = new ArrayList<>();
+        for (ConfigBuilder.Node n : alive) {
+            if (n.cg || n.cc || n.gg || n.cr) knownOk.add(n.tag);
+            else if (!badGoogle.contains(n.key)) fresh.add(n.tag);
+        }
+        List<String> ordered = PinPolicy.interleaveGateCandidates(pinTags, knownOk, fresh, max);
+        List<ConfigBuilder.Node> out = new ArrayList<>();
+        Set<String> tags = new HashSet<>();
+        for (String t : ordered) {
+            ConfigBuilder.Node n = ConfigBuilder.find(all, t);
+            if (n != null && tags.add(t)) out.add(n);
+        }
+        // 如果 alive 太少不够 max，用非 bad 节点补足
+        if (out.size() < max) {
+            for (ConfigBuilder.Node n : all) {
+                if (out.size() >= max) break;
+                if (badGoogle.contains(n.key) || tags.contains(n.tag)) continue;
+                if (AiPins.isCandidateCooled(this, AiPins.SITE_GOOGLE, n.key, System.currentTimeMillis())) continue;
+                out.add(n); tags.add(n.tag);
+            }
+        }
+        return out;
+    }
+
+    /** 解析配置里的钉选 tag（site -> 基础 tag）。allowPreGate=true 时仅对缺失的站做一轮连接前快验。 */
+    private Map<String, String> resolvePins(List<ConfigBuilder.Node> all, String selection,
+                                           boolean allowPreGate, Cancellation cancel) {
+        Map<String, String> out = new HashMap<>();
+        if (!"auto".equals(selection)) return out;
+        for (String site : AiPins.SITES) {
+            String pk = AiPins.getPinKey(this, site);
+            ConfigBuilder.Node pinNode = ConfigBuilder.findByKey(all, pk);
+            if (pinNode != null && !ConfigBuilder.loadGateBadKeys(this, site).contains(pinNode.key)) {
+                out.put(site, pinNode.tag);
+                continue;
+            }
+            // 没有 pin（或原 pin 已明确 bad/被清理）：从该站白名单合格节点里挑一个固定的
+            List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, all);
+            ConfigBuilder.Node chosen = null;
+            for (ConfigBuilder.Node n : alive) {
+                if (siteGateOk(n, site) && !ConfigBuilder.loadGateBadKeys(this, site).contains(n.key)) {
+                    chosen = n; break;
+                }
+            }
+            if (chosen == null) {
+                for (ConfigBuilder.Node n : all) {
+                    if (siteGateOk(n, site) && !ConfigBuilder.loadGateBadKeys(this, site).contains(n.key)) {
+                        chosen = n; break;
+                    }
+                }
+            }
+            if (chosen != null) {
+                AiPins.setPin(this, site, chosen.key);
+                out.put(site, chosen.tag);
+            }
+        }
+
+        boolean missingAny = false;
+        for (String site : new String[]{AiPins.SITE_GOOGLE, AiPins.SITE_CHATGPT, AiPins.SITE_CLAUDE}) {
+            if (!out.containsKey(site)) missingAny = true;
+        }
+        boolean doPreGate = allowPreGate && !skipPreGateOnce;
+        skipPreGateOnce = false;
+        if (missingAny && doPreGate && (cancel == null || !cancel.isCancelled())) {
+            // 冷启动首轮：用临时探针内核直接验最多 6 个最快可用候选（并行三站，每站独立时限），
+            // 让用户第一次连上时 AI 就已经走验证通过的出口，而不是先连普通节点再后台换。
+            List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, all);
+            if (!alive.isEmpty()) {
+                log("连接前先快速验证 AI 地区出口（最多 6 个候选，找到即固定）…");
+                int n = Math.min(RegionProbeRunner.BATCH_SIZE, alive.size());
+                List<ConfigBuilder.Node> batch = new ArrayList<>(alive.subList(0, n));
+                List<RegionProbeRunner.Verdict> vs = RegionProbeRunner.probeBatch(
+                        this, batch, cancel, 60000L, null);
+                int cgOk = 0, ccOk = 0, ggOk = 0;
+                for (int i = 0; i < batch.size() && i < vs.size(); i++) {
+                    ConfigBuilder.Node bn = batch.get(i);
+                    RegionProbeRunner.Verdict v = vs.get(i);
+                    ConfigBuilder.saveGateVerdict(this, bn.key, "chatgpt", v.cgVerdict);
+                    ConfigBuilder.saveGateVerdict(this, bn.key, "claude", v.ccVerdict);
+                    ConfigBuilder.saveGateVerdict(this, bn.key, "google", v.ggVerdict);
+                    if (v.chatgpt) cgOk++;
+                    if (v.claude) ccOk++;
+                    if (v.google) ggOk++;
+                    for (String site : new String[]{AiPins.SITE_GOOGLE, AiPins.SITE_CHATGPT, AiPins.SITE_CLAUDE}) {
+                        if (!out.containsKey(site) && "ok".equals(v.verdictFor(site))) {
+                            AiPins.setPin(this, site, bn.key);
+                            out.put(site, bn.tag);
+                        }
+                    }
+                }
+                log("连接前快验结果：ChatGPT " + cgOk + " · Claude " + ccOk + " · Gemini " + ggOk);
+                notifyNodesChanged();
+            }
+        }
+        return out;
+    }
+
+    private Map<String, String> effectiveAiTags(List<ConfigBuilder.Node> members, String fallbackFullTag,
+                                               Map<String, String> pinTags) {
+        Map<String, String> out = new HashMap<>();
+        String fbBase = fallbackFullTag != null && fallbackFullTag.startsWith("proxy-")
+                ? fallbackFullTag.substring(6) : fallbackFullTag;
+        for (String site : AiPins.SITES) {
+            String pin = pinTags.get(site);
+            String chosen = null;
+            if (pin != null && findByTag(members, pin) != null) chosen = pin;
+            if (chosen == null) {
+                for (ConfigBuilder.Node n : members) {
+                    if (siteGateOk(n, site)) { chosen = n.tag; break; }
+                }
+            }
+            if (chosen == null) chosen = fbBase;
+            out.put(site, chosen);
+        }
+        return out;
+    }
+
+    /** 闸门结束后对齐 pin：只给「缺 pin / pin 已明确 bad」的站挑新白名单出口；健康 pin 一律不动。 */
+    private void reconcilePinsAfterGate() {
+        if (!"auto".equals(currentSelection)) return;
+        List<ConfigBuilder.Node> all = ConfigBuilder.loadNodes(this);
+        List<ConfigBuilder.Node> alive = NodePool.aliveFresh(this, all);
+        for (String site : AiPins.SITES) {
+            Set<String> bad = ConfigBuilder.loadGateBadKeys(this, site);
+            String curKey = AiPins.getPinKey(this, site);
+            ConfigBuilder.Node curPin = ConfigBuilder.findByKey(all, curKey);
+            if (curPin != null && !bad.contains(curPin.key)) continue;
+            ConfigBuilder.Node chosen = null;
+            for (ConfigBuilder.Node n : alive) {
+                if (siteGateOk(n, site) && !bad.contains(n.key)) { chosen = n; break; }
+            }
+            if (chosen == null) {
+                for (ConfigBuilder.Node n : all) {
+                    if (siteGateOk(n, site) && !bad.contains(n.key)) { chosen = n; break; }
+                }
+            }
+            if (chosen != null) {
+                AiPins.setPin(this, site, chosen.key);
+                log(siteLabel(site) + " 钉选目标已指向已验证节点：" + chosen.name);
+            }
+        }
+    }
+
+    /** 计算「如果把 AiPins 里的目标 pin 应用到当前运行配置上」各 AI 站实际会走的基础 tag。 */
+    private Map<String, String> computeDesiredRunningAiTags(List<ConfigBuilder.Node> outMembers) {
+        List<ConfigBuilder.Node> all = ConfigBuilder.loadNodes(this);
+        List<ConfigBuilder.Node> members = outMembers != null
+                ? new ArrayList<>(outMembers) : new ArrayList<>(runningMembers);
+        Map<String, String> pinTags = new HashMap<>();
+        for (String site : AiPins.SITES) {
+            String pk = AiPins.getPinKey(this, site);
+            ConfigBuilder.Node pn = ConfigBuilder.findByKey(all, pk);
+            if (pn == null) continue;
+            if (ConfigBuilder.loadGateBadKeys(this, site).contains(pk)) continue;
+            if (ConfigBuilder.find(members, pn.tag) == null) members.add(pn);
+            pinTags.put(site, pn.tag);
+        }
+        String fbBase = runningFallbackBase;
+        if (fbBase == null || fbBase.isEmpty() || ConfigBuilder.find(members, fbBase) == null) {
+            fbBase = members.isEmpty() ? "" : members.get(0).tag;
+        }
+        if (fbBase.isEmpty()) return new HashMap<>();
+        return effectiveAiTags(members, "proxy-" + fbBase, pinTags);
+    }
+
+    private boolean desiredPinsDifferFromRunning() {
+        try {
+            if (!"auto".equals(currentSelection) || state != STATE_RUNNING) return false;
+            Map<String, String> desired = computeDesiredRunningAiTags(null);
+            if (desired.isEmpty()) return false;
+            synchronized (runningAiTags) {
+                return !PinPolicy.pinsUnchanged(runningAiTags, desired);
+            }
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private void requestPinApply(String why, boolean force) {
+        if (state != STATE_RUNNING || !"auto".equals(currentSelection)) return;
+        worker.submit(() -> applyPinsInPlace(why, force));
+    }
+
+    /**
+     * 原地应用 AI 钉选变更（不拆 VPN 重走完整 startVpn、不重抓池子、不改普通默认出口）：
+     *  - 保留当前 runningMembers 顺序与 runningFallbackBase，只把新 pin 需要的节点补进成员表；
+     *  - 只重载内核进程并换一张新 TUN fd，UI 始终保持「已连接」，不闪「未连接/正在连接」；
+     *  - 一旦新配置内核启动失败，立即用 lastAppliedConfigJson 回滚原可用配置，绝不让用户掉线。
+     */
+    private void applyPinsInPlace(String why, boolean force) {
+        synchronized (coreLock) {
+            if (state != STATE_RUNNING || starting || !"auto".equals(currentSelection)) return;
+            if (!force && gating) {
+                if (!pinApplyRetryScheduled) {
+                    pinApplyRetryScheduled = true;
+                    worker.schedule(() -> {
+                        pinApplyRetryScheduled = false;
+                        try { applyPinsInPlace("闸门结束后补齐钉选", false); } catch (Throwable ignored) {}
+                    }, 15_000L, java.util.concurrent.TimeUnit.MILLISECONDS);
+                }
+                return;
+            }
+            long now = System.currentTimeMillis();
+            long minGap = force ? 5000L : PIN_RELOAD_MIN_GAP_MS;
+            if (now - lastPinReloadAt < minGap) {
+                // 非强制请求若在 45s 窗口内，调度一个延迟收敛任务而不是直接丢弃
+                if (!force) {
+                    final long wait = minGap - (now - lastPinReloadAt) + 300L;
+                    if (!pinApplyRetryScheduled) {
+                        pinApplyRetryScheduled = true;
+                        worker.schedule(() -> {
+                            pinApplyRetryScheduled = false;
+                            try { applyPinsInPlace("延迟合并钉选更新", false); } catch (Throwable ignored) {}
+                        }, wait, java.util.concurrent.TimeUnit.MILLISECONDS);
+                    }
+                }
+                return;
+            }
+            while (!reloadTimes.isEmpty() && now - reloadTimes.peekFirst() > LOOP_WINDOW_MS) {
+                reloadTimes.pollFirst();
+            }
+            if (!force && reloadTimes.size() >= LOOP_MAX_RELOADS) {
+                log("10 分钟内自动调整 AI 出口已达上限，保持当前连接；稍后由守护继续观察");
+                return;
+            }
+
+            Map<String, String> desiredEff = computeDesiredRunningAiTags(null);
+            synchronized (runningAiTags) {
+                if (desiredEff.isEmpty() || PinPolicy.pinsUnchanged(runningAiTags, desiredEff)) {
                     return;
                 }
             }
+            // 组装真正要下发的完整成员与 pinTags（与 computeDesiredRunningAiTags 完全同源）
+            List<ConfigBuilder.Node> all = ConfigBuilder.loadNodes(this);
+            List<ConfigBuilder.Node> effMembers = new ArrayList<>(runningMembers);
+            Map<String, String> pinTags = new HashMap<>();
+            for (String site : AiPins.SITES) {
+                String pk = AiPins.getPinKey(this, site);
+                ConfigBuilder.Node pn = ConfigBuilder.findByKey(all, pk);
+                if (pn == null || ConfigBuilder.loadGateBadKeys(this, site).contains(pk)) continue;
+                if (ConfigBuilder.find(effMembers, pn.tag) == null) effMembers.add(pn);
+                pinTags.put(site, pn.tag);
+            }
+            String fbBase = runningFallbackBase;
+            if (fbBase == null || fbBase.isEmpty() || ConfigBuilder.find(effMembers, fbBase) == null) {
+                fbBase = effMembers.isEmpty() ? "" : effMembers.get(0).tag;
+            }
+            if (fbBase.isEmpty()) return;
+            final String fbFull = "proxy-" + fbBase;
+            String newCfg;
+            try {
+                newCfg = ConfigBuilder.fullConfig(effMembers, currentSelection, fbFull,
+                        NodePool.costsFor(this, effMembers), pinTags);
+            } catch (Throwable t) {
+                log("生成钉选配置失败，保持原出口不变：" + brief(t));
+                return;
+            }
+            if (newCfg.equals(lastAppliedConfigJson)) return;
+
+            String oldCfg = lastAppliedConfigJson;
+            int expectedGen = lifecycle.currentId();
+            log("应用 AI 出口验证更新（" + why + "）：仅重载 AI 钉选，普通默认出口不变…");
+            stopTrafficPoll();
+            boolean ok = false;
+            try {
+                CoreController old = controller;
+                if (old != null) {
+                    try { old.stopLoop(); } catch (Throwable ignored) {}
+                }
+                controller = null;
+                closeTun();
+                if (lifecycle.currentId() != expectedGen || state != STATE_RUNNING) return;
+
+                tunFd = buildTun();
+                if (tunFd == null) throw new IllegalStateException("TUN 建立失败");
+                CoreController nc = newController();
+                controller = nc;
+                nc.startLoop(newCfg, tunFd.getFd());
+                if (!nc.getIsRunning()) throw new IllegalStateException("新内核未在运行");
+                ok = true;
+            } catch (Throwable e) {
+                Log.w(TAG, "pin apply failed", e);
+                log("新钉选配置未能启动（" + brief(e) + "），立即回滚原可用配置…");
+            }
+
+            if (ok) {
+                lastAppliedConfigJson = newCfg;
+                lastPinReloadAt = now;
+                reloadTimes.addLast(now);
+                runningMembers = effMembers;
+                runningFallbackBase = fbBase;
+                synchronized (runningAiTags) {
+                    runningAiTags.clear();
+                    runningAiTags.putAll(effectiveAiTags(effMembers, fbFull, pinTags));
+                }
+                registerUnderlyingNetwork();
+                startTrafficPoll();
+                Map<String, String> effNow;
+                synchronized (runningAiTags) { effNow = new HashMap<>(runningAiTags); }
+                ConfigBuilder.Node gnNow = findByTag(effMembers, effNow.get(AiPins.SITE_GOOGLE));
+                if (gnNow != null) runningNode = "智能钉线 · Gemini " + shortName(gnNow);
+                setState(STATE_RUNNING, "已连接 · " + runningNode);
+                log("AI 钉选出口已生效（Gemini / ChatGPT / Claude 各走自己的验证节点，其余连接参数未变）");
+            } else {
+                boolean rolled = rollbackCoreLocked(oldCfg);
+                if (rolled) {
+                    lastPinReloadAt = now; // 回滚后稍作喘息，防连续撞同一坏节点
+                    registerUnderlyingNetwork();
+                    startTrafficPoll();
+                    log("已秒级回滚到原可用 AI 出口，代理保持连接");
+                } else {
+                    log("原配置回滚未成功，执行完整恢复重启…");
+                    teardownCore(false);
+                    final String sel = currentSelection;
+                    final LifecycleState.Session session = lifecycle.begin();
+                    registerTask(session.control);
+                    starting = true;
+                    setState(STATE_CONNECTING, "正在恢复 AI 代理…");
+                    worker.submit(() -> {
+                        if (lifecycle.isCurrent(session)) startVpn(sel, session);
+                    });
+                }
+            }
         }
-        // 出口都还健康：顺带补测过期的带宽（2 小时一次），有明显更优的才重建
-        if (gen == maintGen.get() && state == STATE_RUNNING) speedAndMaybeReload(gen, "后台维护", cancel);
     }
 
-    /** 用最新实测结果重建内核（短暂断流 1~2 秒）。只在维护线程判定需要时调用。 */
+    private boolean rollbackCoreLocked(String goodCfg) {
+        if (goodCfg == null || goodCfg.isEmpty()) return false;
+        try {
+            CoreController cur = controller;
+            if (cur != null) {
+                try { cur.stopLoop(); } catch (Throwable ignored) {}
+            }
+            controller = null;
+            closeTun();
+            tunFd = buildTun();
+            if (tunFd == null) return false;
+            CoreController nc = newController();
+            controller = nc;
+            nc.startLoop(goodCfg, tunFd.getFd());
+            if (!nc.getIsRunning()) return false;
+            lastAppliedConfigJson = goodCfg;
+            return true;
+        } catch (Throwable t) {
+            Log.w(TAG, "rollbackCoreLocked failed", t);
+            return false;
+        }
+    }
+
+    /** 用最新实测结果重建内核（短暂断流 1~2 秒）。只在钉选确实变化或内核真退出时调用。 */
     private void requestReload(String why) {
         requestReload(why, false);
     }
@@ -684,15 +1204,11 @@ public class ProxyVpnService extends VpnService {
             if (starting || state != STATE_RUNNING) return;
             long now = System.currentTimeMillis();
             if (!force && now - lastReloadAt < RELOAD_MIN_GAP_MS) return;
-            // 熔断：force 会绕过上面的最小间隔，而「自己的 VPN 网卡被当成底层网络变化」
-            // 会让 startVpn -> onChange -> force reload -> startVpn 变成无限循环
-            // （2026-12-08 用户手机就是一直「已连接 → 重建出口」）。
-            // 90 秒内已经重建 3 次就不再自动重建，宁可停在当前出口也不要转圈。
             while (!reloadTimes.isEmpty() && now - reloadTimes.peekFirst() > LOOP_WINDOW_MS) {
                 reloadTimes.pollFirst();
             }
             if (reloadTimes.size() >= LOOP_MAX_RELOADS) {
-                log("检测到重建循环（90 秒内已重建 " + reloadTimes.size()
+                log("检测到重建循环（10 分钟内已重建 " + reloadTimes.size()
                         + " 次），暂停自动重建，保持当前出口");
                 return;
             }
@@ -704,8 +1220,9 @@ public class ProxyVpnService extends VpnService {
             stopMaintenance();
             registerTask(session.control);
             starting = true;
-            log("节点池有变化（" + why + "），重建出口…");
-            setState(STATE_CONNECTING, "正在更新节点…");
+            skipPreGateOnce = true;
+            log("应用 AI 钉选变更（" + why + "），仅重建一次内核…");
+            setState(STATE_CONNECTING, "正在更新 AI 出口…");
             final String sel = currentSelection;
             worker.submit(() -> {
                 synchronized (coreLock) {
@@ -780,35 +1297,36 @@ public class ProxyVpnService extends VpnService {
         new Thread(() -> {
             try {
                 if (control.isCancelled()) return;
-                List<ConfigBuilder.Node> nodes = ConfigBuilder.loadNodes(this);
-                if (nodes.isEmpty()) {
+                List<ConfigBuilder.Node> cand = selectGateNodes(max);
+                if (cand.isEmpty()) {
                     log("没有节点可验证");
                     return;
                 }
-                List<ConfigBuilder.Node> cand = NodePool.aliveFresh(this, nodes);
-                if (cand.isEmpty()) cand = NodePool.sortedForDisplay(this, nodes);
                 final int total = Math.min(cand.size(), max);
-                log("AI 地区闸门：" + total + "/" + nodes.size()
-                        + " 个候选，抓取 ChatGPT / Claude / Gemini / AI Studio 真页面与 Google 国家码…");
+                log("AI 地区闸门：" + total + " 个候选（优先当前钉选与未测新节点），并行抓三站真页面…");
                 int[] res = runGateInline(cand, max, control);
                 if (control.isCancelled()) return;
                 NodePool.markAutoGateResult(this, Math.max(res[0], Math.max(res[1], res[2])));
-                log("AI 地区闸门完成：ChatGPT 合格 " + res[0] + "，Claude 合格 " + res[1]
-                        + "，Google AI 合格 " + res[2] + "（已验 " + res[3] + "/" + total + "）"
-                        + ((res[0] + res[1] + res[2]) == 0
-                        ? "。这批节点都过不了地区闸门，换节点源或换网络再试"
-                        : "。各站只走自己的合格池"));
+                log("AI 地区闸门完成：本轮实测通过 ChatGPT " + res[0] + " · Claude " + res[1]
+                        + " · Gemini " + res[2] + "（已验 " + res[3] + "/" + total
+                        + "）；超时/限流节点保留原合格资格不误删");
 
-                // 任一之前空缺的池这次验出了节点，才需要热切换生效；非 force，受 8 分钟
-                // 最小间隔与 90 秒 3 次熔断约束，绝不会进入「验证→重建→再验证」死循环。
-                boolean gained = (!configHasChatgpt && res[0] > 0)
-                        || (!configHasClaude && res[1] > 0)
-                        || (!configHasGoogle && res[2] > 0);
-                if (state == STATE_RUNNING && "auto".equals(currentSelection) && gained) {
-                    if (reloadOnSuccess) {
-                        requestReload("AI 地区闸门找到新合格出口", false);
+                if (state == STATE_RUNNING && "auto".equals(currentSelection)) {
+                    reconcilePinsAfterGate();
+                    if (reloadOnSuccess && desiredPinsDifferFromRunning()) {
+                        requestPinApply("AI 闸门已验证新出口", true);
                     } else {
-                        log("已刷新 AI 合格池；下次重连或维护时生效");
+                        log("当前 AI 钉选出口仍可用，保持原出口继续用（不重启 VPN）");
+                    }
+                } else if (state == STATE_RUNNING) {
+                    log("已刷新各站合格标签；当前为手动固定节点模式，仍走你选择的节点");
+                    ConfigBuilder.Node selByTag = ConfigBuilder.find(ConfigBuilder.loadNodes(this), currentSelection);
+                    if (selByTag != null) {
+                        log("你当前固定的节点 " + selByTag.name + "：ChatGPT "
+                                + (selByTag.cg ? "✓" : "未验过") + " · Claude "
+                                + (selByTag.cc ? "✓" : "未验过") + " · Gemini "
+                                + (selByTag.gg ? "✓" : "未验过/不支持")
+                                + (selByTag.gg ? "" : "（如需自动切到 Gemini 合格出口，请将节点选择切回「自动」）"));
                     }
                 }
             } catch (Throwable e) {
@@ -825,8 +1343,8 @@ public class ProxyVpnService extends VpnService {
     }
 
     /**
-     * 在当前线程顺序执行分批真页面探测（每批最多 6 个并发），结果实时写入 ConfigBuilder。
-     * 返回 int[]{chatgptOk, claudeOk, googleOk, tested}。取消发生时立即收尾返回。
+     * 在当前线程顺序执行分批真页面探测（三态写库：ok 续期、bad 撤销并冷却、err 保留原资格）。
+     * 返回 int[]{chatgptOk, claudeOk, googleOk, tested}（本轮新验证 ok 的数量）。
      */
     private int[] runGateInline(List<ConfigBuilder.Node> cand, int max, Cancellation cancel) {
         final Cancellation c = cancel == null ? () -> false : cancel;
@@ -838,7 +1356,6 @@ public class ProxyVpnService extends VpnService {
             List<ConfigBuilder.Node> slice = new ArrayList<>(cand.subList(start, end));
             List<RegionProbeRunner.Verdict> verdicts = RegionProbeRunner.probeBatch(
                     this, slice, c, GATE_BATCH_BUDGET_MS);
-            // Grok/X 的非地区延迟探针并行跑（原来串行测，死节点上要 6×20 秒 = 两分钟）
             final List<Future<Boolean>> grokFutures = new ArrayList<>();
             ExecutorService grokPool = Executors.newFixedThreadPool(Math.max(1, slice.size()));
             for (int i = 0; i < slice.size(); i++) {
@@ -855,10 +1372,10 @@ public class ProxyVpnService extends VpnService {
                 try {
                     grok = Boolean.TRUE.equals(grokFutures.get(i).get(14, TimeUnit.SECONDS));
                 } catch (Throwable ignored) {}
-                try { ConfigBuilder.saveGate(this, n.key, v.chatgpt); } catch (Throwable ignored) {}
-                try { ConfigBuilder.saveClaudeGate(this, n.key, v.claude); } catch (Throwable ignored) {}
-                try { ConfigBuilder.saveGrokGate(this, n.key, grok); } catch (Throwable ignored) {}
-                try { ConfigBuilder.saveGoogleGate(this, n.key, v.google); } catch (Throwable ignored) {}
+                ConfigBuilder.saveGateVerdict(this, n.key, "chatgpt", v.cgVerdict);
+                ConfigBuilder.saveGateVerdict(this, n.key, "claude", v.ccVerdict);
+                ConfigBuilder.saveGateVerdict(this, n.key, "google", v.ggVerdict);
+                ConfigBuilder.saveGateVerdict(this, n.key, "grok", grok ? "ok" : "err");
                 if (v.chatgpt) cgOk++;
                 if (v.claude) ccOk++;
                 if (v.google) ggOk++;
@@ -866,7 +1383,7 @@ public class ProxyVpnService extends VpnService {
                 Listener l = listener;
                 if (l != null) l.onGate(n.tag, v.chatgpt || v.claude || v.google, tested, total);
             }
-            log("  · 地区闸门进度 " + tested + "/" + total + "：ChatGPT " + cgOk
+            log("  · 地区闸门进度 " + tested + "/" + total + "：本轮通过 ChatGPT " + cgOk
                     + " · Claude " + ccOk + " · Google AI " + ggOk);
             notifyNodesChanged();
         }
@@ -897,11 +1414,34 @@ public class ProxyVpnService extends VpnService {
 
     // ------------------------------------------------------------ 流量统计
 
+    private void triggerNetworkPinCheck() {
+        if (state != STATE_RUNNING) return;
+        // 立即捕获当前维护代际与取消令牌，绝不在 3 秒后才去读最新的 maintGen ——
+        // 否则用户在 3 秒内断开重连，旧线程会拿到新代际去干扰刚建立的新会话。
+        final int gen = maintGen.get();
+        final TaskControl mc = maintenanceControl;
+        if (mc == null) return;
+        Thread t = new Thread(() -> {
+            try {
+                Thread.sleep(3000); // 等切换后的网络稳定 3 秒再验
+            } catch (InterruptedException e) {
+                return;
+            }
+            if (gen != maintGen.get() || mc.isCancelled() || state != STATE_RUNNING || starting) return;
+            guardPins(gen, mc);
+        }, "net-pin-check");
+        t.setDaemon(true);
+        t.start();
+    }
+
     private void startTrafficPoll() {
         stopTrafficPoll();
         trafficPolling = true;
         trafficThread = new Thread(() -> {
             long prevT = System.currentTimeMillis();
+            CoreController lastSeenCore = null;
+            java.util.Map<String, Long> prevUp = new java.util.HashMap<>();
+            java.util.Map<String, Long> prevDown = new java.util.HashMap<>();
             while (trafficPolling) {
                 String raw = null;
                 CoreController c = controller;
@@ -930,27 +1470,33 @@ public class ProxyVpnService extends VpnService {
                     // 这个窗口内一律不重建：真机上的自触发循环就是从这里进来的。
                     log("刚连接，忽略一次网络变化");
                 } else if (networkChange != null && state == STATE_RUNNING) {
+                    // 网络切换不拆 VPN：setUnderlyingNetworks 已通知系统底层网络变化，新连接自动走新网卡；
+                    // 只对当前钉选出口做一次后台复验，确认它们在新网络下是否仍可用。
                     if (NetworkDebouncer.LOST.equals(networkChange)) {
-                        log("底层网络已断开，等待网络恢复后重建…");
+                        log("底层网络暂时断开：保持隧道等待网络恢复（不重建）");
                     } else {
-                        requestReload("底层网络变化", true);
+                        log("底层网络已切换：保持当前钉选出口并做一次后台复验");
+                        triggerNetworkPinCheck();
                     }
                 }
 
+                if (c != lastSeenCore) {
+                    prevUp.clear();
+                    prevDown.clear();
+                    lastSeenCore = c;
+                }
                 long up = 0, down = 0, activeMax = 0;
                 String active = "";
                 if (raw != null && !raw.isEmpty()) {
+                    // queryAllOutboundTrafficStats 返回的是累计字节：速率必须算相邻两次的增量，
+                    // 「当前出口」也必须按本轮增量最大的节点判断（按累计字节永远显示历史下载大户）。
                     for (String part : raw.split(";")) {
                         part = part.trim();
                         if (part.isEmpty()) continue;
                         String[] f = part.split(",");
                         if (f.length < 3) continue;
                         String tag = f[0].trim();
-                        // 自动模式的实际流量记在 balancer / cg-balancer 上，
-                        // 固定模式记在 proxy-<tag> 上，两者都要算进来。
-                        boolean counted = tag.startsWith("proxy-") || tag.startsWith("cg-")
-                                || "balancer".equals(tag) || "cg-balancer".equals(tag);
-                        if (!counted) continue;
+                        if (!tag.startsWith("proxy-")) continue;
                         long v;
                         try {
                             v = Long.parseLong(f[2].trim());
@@ -958,11 +1504,14 @@ public class ProxyVpnService extends VpnService {
                             continue;
                         }
                         boolean isUp = "uplink".equalsIgnoreCase(f[1].trim());
-                        if (isUp) up += v; else down += v;
-                        if (v > activeMax) {
-                            activeMax = v;
-                            active = tag.startsWith("proxy-") ? tag.substring(6)
-                                    : tag.startsWith("cg-") ? tag.substring(3) : tag;
+                        java.util.Map<String, Long> prevMap = isUp ? prevUp : prevDown;
+                        long prev = prevMap.getOrDefault(tag, v);
+                        long delta = v >= prev ? (v - prev) : v;
+                        prevMap.put(tag, v);
+                        if (isUp) up += delta; else down += delta;
+                        if (delta > activeMax) {
+                            activeMax = delta;
+                            active = tag.substring(6);
                         }
                     }
                 }

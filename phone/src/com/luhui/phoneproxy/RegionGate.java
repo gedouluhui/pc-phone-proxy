@@ -466,6 +466,7 @@ public final class RegionGate {
                         + "Accept: text/html,application/xhtml+xml,*/*;q=0.8\r\n"
                         + "Accept-Language: en-US,en;q=0.9\r\n"
                         + "Accept-Encoding: identity, gzip\r\n"
+                        + "Cookie: SOCS=CAI; CONSENT=YES+1\r\n"
                         + "Connection: close\r\n\r\n";
                 out.write(req.getBytes(UTF8));
                 out.flush();

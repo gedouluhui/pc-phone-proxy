@@ -166,15 +166,15 @@ class FailoverEscapeTests(unittest.TestCase):
                              ESCAPE_TAG)
         self.assertFalse(any(call.args[0] == "PUT" for call in request.call_args_list))
 
-    def test_ineligible_candidates_are_used_in_the_second_tier(self):
-        # 候选全被站点判 blocked（免费节点换手快，verdict 常常过期）：第二层仍要
-        # 换出去，而不是返回 None 让站点永远钉在坏节点上。
+    def test_blocked_candidates_never_used_in_failover(self):
+        # blocked（含地区封锁/被拒）候选绝不作为第二层降级目标切过去：宁可留在当前节点，
+        # 由真页面守卫去验证新候选，也不能把会话丢到已知被拒的节点上。
         blocked = candidate("g1", verdict="blocked")
         with mock.patch("route_controller.json_request") as request:
-            request.side_effect = [{}, {"name": "site-grok", "type": "Selector", "now": "g1"}]
             controller = RouteController("http://127.0.0.1:19092", {})
-            self.assertEqual(controller.failover("grok", "g0", [blocked]), "g1")
-            self.assertEqual(controller.last_failover_tier, "unverified")
+            self.assertEqual(controller.failover("grok", "g0", [blocked]), ESCAPE_TAG)
+            self.assertEqual(controller.last_failover_tier, "escape")
+            self.assertFalse(any(call.args[0] == "PUT" for call in request.call_args_list))
 
     def test_avoid_prefers_a_node_other_sites_are_not_using(self):
         taken = candidate("g1", download=900.0)
@@ -230,55 +230,60 @@ class LiveProbePreferredTests(unittest.TestCase):
         return ProbeResult(spec.key, "maint-000000", True, 200, spec.probe_url,
                            b"site marker", 10.0)
 
-    def test_escape_tag_releases_site_and_drops_preferred(self):
+    def test_guarded_ai_never_released_and_preferred_preserved(self):
+        # claude 属于 pin 守卫独占管理的站点：即使 curl 连续失败、failover 返回 ESCAPE_TAG，
+        # live_probe 也绝不释放到未验证的 grp-any、绝不删 preferred、绝不改 selector。
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "route-state.json").write_text(json.dumps({
                 "schema": 1, "preferred": {"claude": "maint-000000"}}), encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
-            # 这几条只关心 preferred 的写入条件，把复核限频关掉
             with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
                     mock.patch.object(runner, "_probe_live_site",
                                       side_effect=self.failing_probe), \
                     mock.patch.object(runner, "_browser_recheck",
                                       return_value="negative"), \
-                    mock.patch.object(runner.route, "failover", return_value=ESCAPE_TAG), \
+                    mock.patch.object(runner.route, "failover", return_value=ESCAPE_TAG) as failover, \
                     mock.patch.object(runner.route, "release", return_value=True) as release, \
+                    mock.patch.object(runner.route, "switch", return_value=True) as switch, \
                     mock.patch.object(runner.route, "current",
                                       return_value="maint-000000"), \
                     mock.patch.object(runner.pool, "load_snapshot", return_value=()):
-                runner.run_once("live")
-                runner.run_once("live")
-            release.assert_called_once_with("claude")
+                for _ in range(4):
+                    runner.run_once("live")
+            release.assert_not_called()
+            failover.assert_not_called()
+            switch.assert_not_called()
             state = json.loads((root / "route-state.json").read_text(encoding="utf-8"))
-            self.assertNotIn("claude", state.get("preferred") or {})
-            health = json.loads((root / "site-health.json").read_text(encoding="utf-8"))
-            self.assertEqual(health["sites"]["claude"]["reason"], "no_eligible_exit")
-            self.assertEqual(health["sites"]["claude"]["failures"], 0)
+            self.assertEqual((state.get("preferred") or {}).get("claude"), "maint-000000")
 
     def test_unconfirmed_switch_does_not_write_preferred(self):
+        # grok（非 pin 守卫站点）走 live_probe failover 时，只有回读确认真的切过去才写 preferred。
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             (root / "route-state.json").write_text(json.dumps({
                 "schema": 1, "preferred": {}}), encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
-            # 这几条只关心 preferred 的写入条件，把复核限频关掉
+
+            def probe_grok(spec):
+                if spec.key == "grok":
+                    return ProbeResult("grok", "g0", True, 0, spec.probe_url, b"", 0.0,
+                                       error="curl: (7) Failed to connect")
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0)
+
             with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
-                    mock.patch.object(runner, "_probe_live_site",
-                                      side_effect=self.failing_probe), \
-                    mock.patch.object(runner, "_browser_recheck",
-                                      return_value="negative"), \
+                    mock.patch.object(runner, "_probe_live_site", side_effect=probe_grok), \
                     mock.patch.object(runner.route, "failover", return_value="g1"), \
-                    mock.patch.object(runner.route, "current",
-                                      return_value="maint-000000"), \
+                    mock.patch.object(runner.route, "current", return_value="g0"), \
                     mock.patch.object(runner.pool, "load_snapshot",
                                       return_value=(candidate("g1"),)):
                 runner.run_once("live")
                 runner.run_once("live")
             state = json.loads((root / "route-state.json").read_text(encoding="utf-8"))
-            self.assertNotIn("claude", state.get("preferred") or {})
+            self.assertNotIn("grok", state.get("preferred") or {})
             health = json.loads((root / "site-health.json").read_text(encoding="utf-8"))
-            self.assertEqual(health["sites"]["claude"]["switch_unconfirmed"], "g1")
+            self.assertEqual(health["sites"]["grok"]["switch_unconfirmed"], "g1")
 
     def test_confirmed_switch_writes_preferred(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -286,12 +291,16 @@ class LiveProbePreferredTests(unittest.TestCase):
             (root / "route-state.json").write_text(json.dumps({
                 "schema": 1, "preferred": {}}), encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
-            # 这几条只关心 preferred 的写入条件，把复核限频关掉
+
+            def probe_grok(spec):
+                if spec.key == "grok":
+                    return ProbeResult("grok", "g0", True, 0, spec.probe_url, b"", 0.0,
+                                       error="curl: (7) Failed to connect")
+                return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                   b"site marker", 10.0)
+
             with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
-                    mock.patch.object(runner, "_probe_live_site",
-                                      side_effect=self.failing_probe), \
-                    mock.patch.object(runner, "_browser_recheck",
-                                      return_value="negative"), \
+                    mock.patch.object(runner, "_probe_live_site", side_effect=probe_grok), \
                     mock.patch.object(runner.route, "failover", return_value="g1"), \
                     mock.patch.object(runner.route, "current", return_value="g1"), \
                     mock.patch.object(runner.pool, "load_snapshot",
@@ -299,7 +308,7 @@ class LiveProbePreferredTests(unittest.TestCase):
                 runner.run_once("live")
                 runner.run_once("live")
             state = json.loads((root / "route-state.json").read_text(encoding="utf-8"))
-            self.assertEqual((state.get("preferred") or {}).get("claude"), "g1")
+            self.assertEqual((state.get("preferred") or {}).get("grok"), "g1")
 
     def test_failure_counter_is_capped(self):
         # 旧版会一路涨到 100/101，把报表污染成噪音
@@ -594,14 +603,13 @@ class InconclusiveLiveProbeTests(unittest.TestCase):
             self.assertEqual(controller.failover("claude", "g0",
                                                  [degraded, reachable]), "g2")
 
-    def test_inconclusive_candidate_is_still_selectable(self):
-        # 全网都是 Cloudflare 挑战（只有 inconclusive 候选）时，候选池不能是空的
+    def test_inconclusive_candidate_not_switched_without_usable(self):
+        # inconclusive 只是「没测明白」，不是「验证能用」：failover 不再把它切上用户会话。
         degraded = candidate("g1", verdict="inconclusive", site="claude")
         with mock.patch("route_controller.json_request") as request:
-            request.side_effect = [{}, {"name": "site-claude", "type": "Selector",
-                                        "now": "g1"}]
             controller = RouteController("http://127.0.0.1:19092", {})
-            self.assertEqual(controller.failover("claude", "g0", [degraded]), "g1")
+            self.assertEqual(controller.failover("claude", "g0", [degraded]), ESCAPE_TAG)
+            self.assertFalse(any(call.args[0] == "PUT" for call in request.call_args_list))
 
     def test_browser_recheck_is_rate_limited(self):
         """同一站点 10 分钟内只拉一次浏览器，否则 60 秒一轮的 live_probe 会把浏览器拉爆。"""

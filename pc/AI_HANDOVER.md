@@ -4,6 +4,41 @@
 
 ---
 
+## 2026-12-31 v4.2.0 必读：AI 钉选粘性契约（不要退回旧机制）
+
+用户反馈「Gemini 刚用能用，过一会儿突然地区不支持，点 AI 闸门/重扫后好一阵又复发」。根因不是单一 bug，而是多套“好意”的后台优化互相叠加、把正在工作的出口换掉：
+
+1. **路由结构（双端一致）**
+   - 手机：AI 域名（`GOOGLE_AI_DOMAINS` / `AI_CHATGPT_DOMAINS` / `AI_CLAUDE_DOMAINS` / `AI_GROK_DOMAINS`）在自动模式下全部 `outboundTag` 直达**一个具体出站**（`proxy-<内容哈希tag>`），由 `NodeConfigCodec.fullConfig(..., aiPins)` 的 `aiOutbound()` 选定：先看 `AiPins` pin tag → 再看该站白名单第一个 → 最后退到**单个具体兜底节点 `fallbackTag`**。绝不再用 balancerTag、绝不退回 `balancer`/`grp-any`、绝不复制 `gg-*`/`cg-*` 出站、绝不生成 `ai-block`。
+   - PC：所有 Google AI 域统一走 **`site-gemini-aistudio`** 一个 selector（`site_routing.domain_rules()` 已并入 `policy.GOOGLE_AI_DOMAINS`，`tun_mode` 的 `GOOGLE_APP`/`GOOGLE_FAMILY` 规则不再指向 `grp-google`/`grp-general` 抢流量，剩余非 AI Google 视频流量走 `grp-main`）。`grp-google` 只保留作诊断兼容。
+2. **改 `site-gemini-aistudio` 的唯一合法写入者是 `ai_exit_guard`（ChatGPT/Claude 同理归 `SitePinGuard`）**
+   - `maintenance.live_probe` 对这些站只做观测写 `site-health.json`，禁止调用 `route.switch`/`failover`/`release`。
+   - `ai_exit_guard.Guard.current()` 优先读 `SITE_GROUP`（不是 `GOOGLE_GROUP`）；`switch()` 只切 `site-gemini-aistudio`（失败自动回滚原出口），绝不碰 `grp-main`，`grp-google` 只尽力同步且失败不推翻主切换。
+   - `Guard.run_once()` 必须从 state 恢复 `cur_fails` 和 `failed`（冷却表）——短进程维护每轮新建 `Guard` 实例，任何只存实例属性的计数器都会失忆。当前出口每轮都真验（不走冷却豁免）；`bad` 权重 2、`err` 权重 1、满 3 分才找替代；候选 `verdict != "ok"` 绝不切。
+3. **持久化状态不可被 `err` 覆盖**
+   - PC `google_gate.save`：`err` 不改已有 `ok`，无 `ok` 的 `err` 仅 10 分钟 TTL；`decide` 中 `status != 200` 绝不返回 `ok`（除非地区标记明确给 `bad`）。`VERDICT_METHOD` 改了就要递增。
+   - Android `ConfigBuilder.saveGateVerdict(ctx, key, site, verdict)`：只有 `"ok"` 写白名单、`"bad"` 删白名单并记 2h 冷却，`"err"` 直接 return。旧布尔 `saveGoogleGate(false)` 已改成委托 `"err"`，**不要再让它删白名单**。
+4. **禁止重新引入的“换更快节点/主动拆隧道”**
+   - 禁止在 `build_config` 里因 `node_deep` 更快就改 `google_pick`；禁止把各 `site-*` selector 的 `default` 统一写成 `google_pick`（必须用 `_sel_pins` 各自的 pin）。
+   - 禁止 `_after_pool_refresh` 因新池快 3 倍写 `REBUILD_REQUEST` 或在分流跑 `bestroute --apply`；禁止 `tun_supervisor.maintain` 后台自动调停隧道的 `maintenance_window`；`pool_switch_ok` 只数 `ok`（`bad` 不是可用容量），`REBUILD_REQ` 不允许 `speed_switch_ok` 绕过 Google `ok` 门槛。
+   - 手机端禁止 `speedAndMaybeReload`/`kickPostStart` 测速重建；导入/重扫/测速/网络变化禁止 `requestReload(force)`；`requestReload` 必须保留 `AiPins` 且重载时 `skipPreGateOnce=true`（不再做连接前慢速预验）。`requestReload` 后 `runningAiTags` 与 `effectiveAiTags` 必须一致才避免无谓重建。
+
+## 2027-01-01 v4.2.0 第二轮深度审查加固（同样禁止回退）
+
+1. **手机端换 pin 只能走 `applyPinsInPlace`，禁止再走完整 `startVpn`**：
+   - 保留 `runningMembers` 与 `runningFallbackBase`，只把新 pin 节点 append 进成员表；不重测整池、不重抓公开源、不改普通默认出口；
+   - 重建 TUN 后重载内核，UI 始终保持 `STATE_RUNNING`；新配置失败必须先用 `lastAppliedConfigJson` 回滚，回滚失败才走完整恢复；
+   - 自动重载有 45 秒合并窗口 + 10 分钟最多 3 次上限（`reloadTimes`）；`guardPins` 每轮先做 `AiPins` 与 `runningAiTags` 的收敛对齐；手动点 AI 闸门（`force=true`）可立即应用；
+   - 后台闸门 `maintainOnce` 必须占用 `gating` 标志防止与手动闸门并发起两套探测核；`applyPinsInPlace` 遇 `gating` 非强制请求要 15 秒延迟重试而不是丢弃；应用成功后必须刷新 `runningNode` 并 `setState(STATE_RUNNING, "已连接 · " + runningNode)`。
+2. **手机端启动入口统一走 `startWithVpnConsent()`**：任何新按钮（包括首次空池弹窗「立即启动」）都不得直接 `applyStart()`——全新安装未授权时 `establish()` 必返回 null。`ProxyVpnService` 保持 `android:exported="false"` + `BIND_VPN_SERVICE`（禁止导出给 shell/第三方）。
+3. **手机端流量统计按出站累计字节的相邻增量计算**（速率 + 当前活跃节点），控制器切换时清空基线；禁止再用累计值除以 `dt`。
+4. **PC 探针切换必须回读确认**：`maintenance._switch_probe` PUT 后轮询 `GET /proxies/grp-probe` 的 `now == tag`，4 次不一致直接抛错；`_verify_via_probe` 捕获后返回 `err(probe_switch_failed)` 且**绝不发起页面抓取**。
+5. **PC 守卫候选只取目标 selector 真实成员表中的具体节点**（`_selector_member_nodes` / `_concrete_selector_members` / `site_guard` 过滤），不得把 `grp-*` 组 tag 或不在成员表里的节点拿去验证/切换；`ai_exit_guard` 当前出口落在组 tag 时立即进入已验证具体节点切换流程。
+6. **PC 分流 PAC 与 TUN 规则顺序**：
+   - `pacroute.STEAM` 不得包含 `chatgpt.com/openai.com` 等 OpenAI 域名；`GOOGLE_APP` 链只能是解析后的主栈 `[general, fast]`，不得写死 `2103/2101/2096`，不得优先旧 `2098`，不得追加 `DIRECT`；
+   - `tun_mode` 的 `site_routing.domain_rules()` + `GOOGLE_APP` 必须排在 `STEAM_TUN`/`DIRECT`/`GOOGLE_FAMILY` 之前；`site-gemini-aistudio` 域名集并入 `policy.GOOGLE_AI_DOMAINS`（含 `googleapis.com` 全后缀）。
+7. **selector 断连语义**：`site-*` 站点 selector `interrupt_exist_connections=true`（只在该站 selector 切换时断开本站旧 H2 连接，解决“日志已切、浏览器仍走坏 IP”假切换）；`grp-main`/`grp-any`/`grp-general`/`grp-fast`/`grp-google`/`grp-probe` 必须 `false`。
+
 ## 🔧 2026-12-12 「Gemini / AI Studio 时好时坏，断了再也起不来」（hardening-v4）
 
 用户的原话是「点一次启动代理，后面就得一直能用」。查下来不是节点池的问题，是**自愈链路自己有洞**。

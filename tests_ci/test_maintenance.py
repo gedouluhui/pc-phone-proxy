@@ -19,6 +19,8 @@ from browser_canary import BrowserResult
 from pool_manager import Candidate, PoolManager
 from site_health import SITE_SPECS, ProbeResult
 
+SITE_SPECS_BY_KEY = {spec.key: spec for spec in SITE_SPECS}
+
 
 class MaintenanceTests(unittest.TestCase):
     def config(self):
@@ -46,48 +48,88 @@ class MaintenanceTests(unittest.TestCase):
             runner = MaintenanceRunner(Path(directory), self.config())
             failed = ProbeResult("grok", "g0", False, 0, "https://grok.com/",
                                  b"", 0.0, error="fixture failure")
+            switched = {}
+
             def probe(spec):
                 if spec.key == "grok":
                     return failed
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"ok", 10.0)
 
+            def fake_failover(site, node, candidates, avoid=()):
+                switched[site] = "g1"
+                return "g1"
+
             with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
-                    mock.patch.object(runner.route, "current", return_value="g0"), \
+                    mock.patch.object(runner.route, "current",
+                                      side_effect=lambda s: switched.get(s, "g0")), \
                     mock.patch.object(runner.pool, "load_snapshot",
                                       return_value=(self.candidate(),)), \
-                    mock.patch.object(runner.route, "failover", return_value="g1") as failover:
+                    mock.patch.object(runner.route, "failover",
+                                      side_effect=fake_failover) as failover:
                 first = runner.run_once("live")
                 second = runner.run_once("live")
             self.assertFalse(first.changed)
             self.assertTrue(second.changed)
             failover.assert_called_once()
 
+    def test_live_probe_never_switches_guarded_ai_sites(self):
+        """Gemini/AI Studio/ChatGPT/Claude 由真页面 pin 守卫独占切换，live_probe 永不改它们。"""
+        for guarded in ("gemini", "aistudio", "chatgpt", "claude"):
+            with self.subTest(site=guarded), tempfile.TemporaryDirectory() as directory:
+                runner = MaintenanceRunner(Path(directory), self.config())
+                failed = ProbeResult(guarded, "g0", True, 403,
+                                     SITE_SPECS_BY_KEY[guarded].probe_url,
+                                     b"Just a moment", 100.0, error="")
+
+                def probe(spec):
+                    if spec.key == guarded:
+                        return failed
+                    return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
+                                       b"site marker", 10.0)
+
+                with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
+                        mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                        mock.patch.object(runner, "_browser_recheck", return_value="negative"), \
+                        mock.patch.object(runner.route, "current", return_value="g0"), \
+                        mock.patch.object(runner.route, "switch", return_value=True) as switch, \
+                        mock.patch.object(runner.route, "failover", return_value="other") as failover, \
+                        mock.patch.object(runner.route, "release", return_value=True) as release, \
+                        mock.patch.object(runner.pool, "load_snapshot", return_value=()):
+                    for _ in range(10):
+                        runner.run_once("live")
+                switch.assert_not_called()
+                failover.assert_not_called()
+                release.assert_not_called()
+
     def test_browser_verified_current_gets_longer_failure_grace(self):
         with tempfile.TemporaryDirectory() as directory:
             runner = MaintenanceRunner(Path(directory), self.config())
             candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
-                                  "example/24", {"claude": "usable"},
+                                  "example/24", {"grok": "usable"},
                                   100.0, 20.0, 0.0, browser_verified=True, browser_verified_at=time.time())
-            failed = ProbeResult("claude", "verified", False, 0,
-                                 "https://claude.ai/", b"", 0.0,
+            failed = ProbeResult("grok", "verified", False, 0,
+                                 "https://grok.com/", b"", 0.0,
                                  error="fixture failure")
+            switched = {}
+
             def probe(spec):
-                if spec.key == "claude":
+                if spec.key == "grok":
                     return failed
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"site marker", 10.0)
-            # 这里模拟「站点真的坏了」：浏览器复核也判负面，才允许把这一次计入 failures
-            # （claude 是 needs_browser_confirmation 站点，复核结果为未知时不计失败）
-            # 这两条用例要连跑 5 轮，关掉浏览器复核限频，否则第 2 轮起会判「未知」
-            with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
-                    mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
-                    mock.patch.object(runner, "_browser_recheck",
-                                      return_value="negative"), \
-                    mock.patch.object(runner.route, "current", return_value="verified"), \
+
+            def fake_failover(site, node, candidates, avoid=()):
+                switched[site] = "other"
+                return "other"
+
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current",
+                                      side_effect=lambda s: switched.get(s, "verified")), \
                     mock.patch.object(runner.pool, "load_snapshot",
                                       return_value=(candidate,)), \
-                    mock.patch.object(runner.route, "failover", return_value="other") as failover:
+                    mock.patch.object(runner.route, "failover",
+                                      side_effect=fake_failover) as failover:
                 for _ in range(4):
                     runner.run_once("live")
                 failover.assert_not_called()
@@ -101,27 +143,30 @@ class MaintenanceTests(unittest.TestCase):
                 "browser_verified": {"verified": time.time()}}), encoding="utf-8")
             runner = MaintenanceRunner(root, self.config())
             candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
-                                  "example/24", {"claude": "usable"},
+                                  "example/24", {"grok": "usable"},
                                   100.0, 20.0, 0.0)
-            failed = ProbeResult("claude", "verified", False, 0,
-                                 "https://claude.ai/", b"", 0.0,
+            failed = ProbeResult("grok", "verified", False, 0,
+                                 "https://grok.com/", b"", 0.0,
                                  error="fixture failure")
+            switched = {}
+
             def probe(spec):
-                if spec.key == "claude":
+                if spec.key == "grok":
                     return failed
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"site marker", 10.0)
-            # 这里模拟「站点真的坏了」：浏览器复核也判负面，才允许把这一次计入 failures
-            # （claude 是 needs_browser_confirmation 站点，复核结果为未知时不计失败）
-            # 这两条用例要连跑 5 轮，关掉浏览器复核限频，否则第 2 轮起会判「未知」
-            with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
-                    mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
-                    mock.patch.object(runner, "_browser_recheck",
-                                      return_value="negative"), \
-                    mock.patch.object(runner.route, "current", return_value="verified"), \
+
+            def fake_failover(site, node, candidates, avoid=()):
+                switched[site] = "other"
+                return "other"
+
+            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner.route, "current",
+                                      side_effect=lambda s: switched.get(s, "verified")), \
                     mock.patch.object(runner.pool, "load_snapshot",
                                       return_value=(candidate,)), \
-                    mock.patch.object(runner.route, "failover", return_value="other") as failover:
+                    mock.patch.object(runner.route, "failover",
+                                      side_effect=fake_failover) as failover:
                 for _ in range(4):
                     runner.run_once("live")
                 failover.assert_not_called()
@@ -246,7 +291,9 @@ class MaintenanceTests(unittest.TestCase):
                 runner.candidate_probe()
             self.assertFalse(runner.pool.load_snapshot()[0].browser_verified)
 
-    def test_reachable_claude_switches_to_browser_verified_candidate(self):
+    def test_reachable_claude_does_not_auto_switch_away_from_guarded_pin(self):
+        # 「reachable（403/挑战页）+ 池里有 browser_verified 节点」也不再由 live_probe 升级换点：
+        # 那正是用户明明能用、后台却因探测到挑战页自动换到另一颗节点的根源。
         with tempfile.TemporaryDirectory() as directory:
             runner = MaintenanceRunner(Path(directory), self.config())
             candidate = Candidate("verified", {"tag": "verified", "type": "vless"},
@@ -259,13 +306,15 @@ class MaintenanceTests(unittest.TestCase):
                     return challenged
                 return ProbeResult(spec.key, "g0", True, 200, spec.probe_url,
                                    b"site marker", 10.0)
-            with mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
-                    mock.patch.object(runner.route, "current", return_value="verified"), \
+            with mock.patch("maintenance.RECHECK_MIN_INTERVAL", 0), \
+                    mock.patch.object(runner, "_probe_live_site", side_effect=probe), \
+                    mock.patch.object(runner, "_browser_recheck", return_value="inconclusive"), \
+                    mock.patch.object(runner.route, "current", return_value="g0"), \
                     mock.patch.object(runner.route, "switch", return_value=True) as switch, \
                     mock.patch.object(runner.pool, "load_snapshot", return_value=(candidate,)):
                 result = runner.run_once("live")
-            self.assertTrue(result.changed)
-            switch.assert_called_once_with("claude", "verified")
+            self.assertFalse(result.changed)
+            switch.assert_not_called()
 
     def test_candidate_probe_merges_latest_route_state(self):
         with tempfile.TemporaryDirectory() as directory:

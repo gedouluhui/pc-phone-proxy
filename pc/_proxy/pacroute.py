@@ -54,6 +54,7 @@ DEFAULT_HK = "127.0.0.1:2086"        # 香港免费节点（reddit 只在这条�
 
 # 国内直连清单：由 tools/sync_policy.py 从 shared/routing-policy.json 生成，勿手改。
 # 国内直连清单：由 tools/sync_policy.py 从 shared/routing-policy.json 生成，勿手改。
+# 国内直连清单：由 tools/sync_policy.py 从 shared/routing-policy.json 生成，勿手改。
 DOMESTIC = [
     "12306.cn",
     "126.net",
@@ -228,9 +229,9 @@ GENERAL = [
     "grok.com",
     "gemini.google.com",   # 注意：gemini 走 HK 更好，见下
 ]
-# gemini 实测 Geph 403 / HK 200，所以从 GENERAL 里剔除
+# Gemini 属于地区严格受限 AI，统一由 GOOGLE_APP 规则与 site-gemini-aistudio 钉选出口负责；
+# 不再塞进 FAST（2103 普通快速池）避免旧规则注释误导维护者。
 GENERAL = [d for d in GENERAL if d != "gemini.google.com"]
-FAST.append("gemini.google.com")
 # Kaggle 直连（未被墙，且两个代理都拒）
 # 2026-11-11 WorkBuddy privacy: 敏感域（银行/支付/政务/社保/税务/内网 OA）永不经过免费节点。
 # 这些站点直连即可访问，走第三方免费节点等于把账号密码的 TLS 目标暴露给节点运营者。
@@ -274,11 +275,11 @@ STEAM = [
     # Wallpaper Engine（CEF）创意工坊：预览图/CDN 也要走外网，否则页面空白
     "steamuserimages-a.akamaihd.net", "steamusercontent-a.akamaihd.net",
     "wallpaperengine.io",
-    # 2026-11-15 实测：ChatGPT 在 2096（美国）200、在 2086 是 403；
-    # Claude 反过来（2086 200、2096 403）=> 两家必须分开走不同出口。
-    "chatgpt.com", "openai.com", "chatgpt.livekit.cloud", "sora.chatgpt.com",
-    "platform.openai.com", "oaistatic.com", "oaiusercontent.com",
-    "auth.openai.com", "auth0.openai.com",
+    # 2027-01-01 审计修复：ChatGPT/OpenAI 域名【绝不】放进 STEAM！
+    # 旧版把 chatgpt.com/openai.com 塞在 STEAM 里，PAC 会让 ChatGPT 优先去连
+    # 2096（美国 Steam 专用出口，一个独立 sing-box 实例，没有 AI 钉选守卫），
+    # 2096 在监听时 ChatGPT 永远绕开主栈的 site-chatgpt-codex 钉选节点。
+    # ChatGPT 只归 GENERAL 列表管，统一进主栈 2101 -> site-chatgpt-codex。
 ]
 # 2026-12-09：TUN 的路由规则里 Steam 那条排在最前面（必须在直连判定之前拦下
 # Steam 商店），但它上面把 OpenAI 的域也一起收进了 STEAM —— 那是分流模式时代
@@ -291,6 +292,8 @@ STEAM_TUN = [d for d in STEAM if d not in set(GENERAL)]
 # 2086 会被强制跳到 "Available regions" 文档页，连对话都开不了。
 # 优先级最高（仅次于内网/国内直连），不受任何动态/静态组覆盖。
 GOOGLE_APP = ["aistudio.google.com", "makersuite.google.com", "gemini.google.com",
+              # 登录/令牌端点也必须受保护：绝不能回落到 `; DIRECT` 用国内 IP 登录 Google。
+              "accounts.google.com", "oauth2.googleapis.com",
               "notebooklm.google.com", "labs.google",
               # AI Studio 的 API 调用也走这些域，同样受地区限制；
               # 它们原来被 DYN_GOOGLE 带去香港，会导致页面能开、请求全挂。
@@ -396,12 +399,12 @@ def render_pac(general=DEFAULT_GENERAL, fast=DEFAULT_FAST, stamp=None, hk=None, 
         return "  if (inList(host, %s)) return %s;\n" % (
             name, json.dumps(_chain(eps, direct), ensure_ascii=True))
 
-    # Preserve Google > Steam > HK > dynamic > FAST outlet priority in both paths.
-    # Google AI Studio is region-gated by exit IP: the quickest node can be one
-    # Google refuses (notebooklm answers location=unsupported).  A dedicated
-    # exit that passed the region probe goes first when it is alive.
-    google_chain = ([gai] if gai else []) + \
-        ["127.0.0.1:2103", "127.0.0.1:2101", "127.0.0.1:2096"]
+    # Google AI 流量只进主栈 general/fast 入站（同属 bestrotue/pinned 主实例，且
+    # site_routing.domain_rules() 排在 inbound 规则之前，进入主栈后一律命中
+    # site-gemini-aistudio 钉选 selector）。
+    # 绝不写死 2103/2096 旧端口，也绝不把 2098 旧 GAI 进程排在第一位——
+    # 那些端口后面是没有钉选守卫的独立实例，会把浏览器引到未验证出口。
+    google_chain = [general, fast]
     routes = [("GOOGLE_APP", google_chain)]
     if steam:
         routes.append(("STEAM", [steam, fast, general]))

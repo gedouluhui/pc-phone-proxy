@@ -108,6 +108,12 @@ jobs:
       - name: AI 地区闸门真页面判据 PoC（JDK）
         run: python phone/tests/run_region_gate_poc.py
 
+      - name: AI 粘性钉选决策核 PoC（JDK）
+        run: python phone/tests/run_pin_policy_poc.py
+
+      - name: AI 路由直连具体钉选节点 PoC（JDK）
+        run: python phone/tests/run_ai_balancer_poc.py
+
       - name: 发布前防泄漏自检
         run: python phone/check_release.py
 

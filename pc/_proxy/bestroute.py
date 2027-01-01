@@ -283,20 +283,67 @@ def build_config(gen, fast):
     # 详见 site_routing.AI_SITE_PROBES 的注释。
     site_groups = site_routing.selector_outbounds(anytags, {})
     ai_groups = []
+
+    def _read_json_file(path):
+        try:
+            with open(path, encoding="utf-8") as _f:
+                return json.load(_f) or {}
+        except Exception:
+            return {}
+
+    by_full = {o.get("tag"): o for o in outbounds if o.get("tag")}
+
+    def _resolve_pin(fname):
+        data = _read_json_file(A.data(fname))
+        ptag, pkey = data.get("tag") or "", str(data.get("key") or "").lower()
+        if pkey:
+            for tag, ob in by_full.items():
+                k = "%s:%s" % (str(ob.get("server") or "").lower(), ob.get("server_port"))
+                if k == pkey and tag in anytags:
+                    return tag
+        return ptag if ptag in anytags else ""
+
+    google_pick = _resolve_pin("google_pin.json")
+    try:
+        import google_gate as _GG
+        _gok = {k for k, v in (_GG.load() or {}).items() if v == "ok"}
+        google_ok_tags = [t for t in anytags
+                          if _GG.node_key(by_full.get(t) or {}) in _gok]
+    except Exception:
+        google_ok_tags = []
+    if google_pick and google_pick not in google_ok_tags:
+        google_ok_tags.insert(0, google_pick)
+
     if anytags:
         for _g in site_groups:
             _site = _g.get("tag")
+            # 站点 selector 切换只断开本站旧连接（避免 H2 长连接粘在坏 IP 上），
+            # 不影响其它站点与普通默认流量。
+            _g["interrupt_exist_connections"] = True
+            if _site == "site-gemini-aistudio":
+                # Google 家族统一走一个具体钉选节点（守卫实测通过后会热切换更新）：
+                # 没 pin 时优先用已过 Google 闸门的具体节点，绝不退回未验证的 grp-any。
+                ordered = list(dict.fromkeys(
+                    ([google_pick] if google_pick else []) + google_ok_tags + list(anytags)))
+                _g["outbounds"] = ordered
+                _g["default"] = google_pick or (google_ok_tags[0] if google_ok_tags else ordered[0])
+                continue
             _grp = {"site-chatgpt-codex": "grp-chatgpt",
                     "site-claude": "grp-claude",
                     "site-grok": "grp-grok",
                     "site-x": "grp-x"}.get(_site)
             if _grp:
-                _g["outbounds"] = [_grp] + [
-                    t for t in (_g.get("outbounds") or []) if t != _grp]
-                _g["default"] = _grp
+                _own_pin = {"site-chatgpt-codex": "site_pin_chatgpt.json",
+                            "site-claude": "site_pin_claude.json"}.get(_site)
+                pinned_tag = _resolve_pin(_own_pin) if _own_pin else ""
+                _g["outbounds"] = list(dict.fromkeys(
+                    ([_grp] + ([pinned_tag] if pinned_tag else [])
+                     + [t for t in (_g.get("outbounds") or []) if t != _grp])))
+                _g["default"] = pinned_tag or _grp
         ai_groups = [{"type": "urltest", "tag": _tag,
                       "outbounds": anytags[:8],
-                      "url": _url, "interval": "120s", "tolerance": 300}
+                      "url": _url, "interval": "180s", "tolerance": 500,
+                      "interrupt_exist_connections": False}
                      for _tag, _url in site_routing.AI_SITE_PROBES.items()]
     cfg = {
         "log": {"level": "error"},
@@ -323,13 +370,16 @@ def build_config(gen, fast):
     # 下载/TLS 连接全部断掉（用户看到的就是「用着用着网断了」）。400ms 仍然
     # 能在一颗节点明显变慢时切走，但不会因为抖动来回横跳。
     "outbounds": ([{"type": "urltest", "tag": "grp-general", "outbounds": gtags,
-                        "url": HEALTH_URL, "interval": "60s", "tolerance": 400},
+                        "url": HEALTH_URL, "interval": "60s", "tolerance": 400,
+                        "interrupt_exist_connections": False},
                        {"type": "urltest", "tag": "grp-fast", "outbounds": ftags,
-                        "url": HEALTH_URL, "interval": "60s", "tolerance": 400},
+                        "url": HEALTH_URL, "interval": "60s", "tolerance": 400,
+                        "interrupt_exist_connections": False},
                        # 2026-11-11 WorkBuddy privacy: 合并组兜底——当某一组挑到坏节点时，
                        # 命令行/快速门仍能挑到两组里当前可用的最快成员（避免整路超时）。
                        {"type": "urltest", "tag": "grp-any", "outbounds": anytags,
-                        "url": HEALTH_URL, "interval": "60s", "tolerance": 400}]
+                        "url": HEALTH_URL, "interval": "60s", "tolerance": 400,
+                        "interrupt_exist_connections": False}]
                       + site_groups + ai_groups
                       + outbounds + [{"type": "direct", "tag": "direct"}]),
         "route": {

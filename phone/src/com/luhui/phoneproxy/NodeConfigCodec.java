@@ -706,6 +706,29 @@ public final class NodeConfigCodec {
                                     Map<String, Double> costs, Set<String> ggTags,
                                     Set<String> claudeTags, Set<String> grokTags)
             throws Exception {
+        return fullConfig(proxies, cgTags, selectedTag, fallbackTag, costs, ggTags,
+                claudeTags, grokTags, null);
+    }
+
+    /**
+     * v4.2 粘性钉选配置：
+     * <ul>
+     *   <li>AI 站点（Google AI、ChatGPT、Claude、Grok）在自动模式下各自固定到一个具体出站
+     *       （{@code outboundTag} 直达 proxy-&lt;tag&gt;），绝不用 leastLoad/urltest balancer ——
+     *       杜绝同一页面不同请求跨节点/跨国家跳 IP，也杜绝延迟抖动自动换出口。</li>
+     *   <li>出站对象不复制多份（不再有 gg- / cg- 前缀的副本出站），observatory 只探 proxy- 且 5 分钟一轮，
+     *       避免每 60 秒探测上百个副本把自己节点的 Google/Cloudflare 配额打限流。</li>
+     *   <li>某站暂时没有验证过的 pin 时，退回「单个具体兜底节点」保持会话同 IP（后台守卫验证通过后
+     *       一次更新到已验证 pin），绝不退回多节点随机 balancer。</li>
+     *   <li>手动固定节点模式完全尊重用户选择：所有代理流量走所选节点，绝不 ai-block 黑洞 AI 域名。</li>
+     * </ul>
+     */
+    public static String fullConfig(List<JSONObject> proxies, Set<String> cgTags,
+                                    String selectedTag, String fallbackTag,
+                                    Map<String, Double> costs, Set<String> ggTags,
+                                    Set<String> claudeTags, Set<String> grokTags,
+                                    Map<String, String> aiPins)
+            throws Exception {
         if (proxies == null || proxies.isEmpty()) {
             throw new IllegalStateException("没有可用节点");
         }
@@ -760,7 +783,6 @@ public final class NodeConfigCodec {
         // QUIC(udp/443) 与 Private DNS(853/tcp) 一律丢弃：QUIC 会绕过基于域名的
         // 分流，DoT 会让 DNS 查询逃出 VPN 的 dns-out 规则。
         outbounds.put(new JSONObject().put("tag", "block").put("protocol", "blackhole"));
-        outbounds.put(new JSONObject().put("tag", "ai-block").put("protocol", "blackhole"));
         cfg.put("outbounds", outbounds);
         cfg.put("stats", new JSONObject());
         cfg.put("policy", new JSONObject().put("system", new JSONObject()
@@ -798,134 +820,65 @@ public final class NodeConfigCodec {
         if (!auto && find(proxies, selectedTag) == null) auto = true;
 
         if (auto) {
-            // ChatGPT / Claude 需要地区合格出口：cgTags 里的节点各复制一份到
-            // cg-* 前缀，单独组成 cg-balancer。普通流量用全部节点求最快，
-            // AI 域名只用合格池，两者都由 observatory 探活。
-            // 2026-12-09：每个 AI 站一份自己的合格池。
-            // 合成一份的代价是双向的：节点只要缺一个站的资格就整组进不来（可用节点变少），
-            // 而进来之后又会被派去跑它没验证过的站（Claude 落到只过 ChatGPT 的节点 → 000）。
-            String[][] AI_SITES = {{"cg", "chatgpt"}, {"cc", "claude"}, {"cr", "grok"}};
-            Map<String, Set<String>> siteTags = new HashMap<>();
-            siteTags.put("chatgpt", cgTags);
-            siteTags.put("claude", claudeTags);
-            siteTags.put("grok", grokTags);
-            Map<String, Integer> siteCount = new HashMap<>();
-            Map<String, String> siteFallback = new HashMap<>();
-            for (String[] site : AI_SITES) {
-                String prefix = site[0];
-                Set<String> want = siteTags.get(site[1]);
-                int n = 0;
-                String fb = null;
-                for (JSONObject ob : proxies) {
-                    String tag = ob.optString("tag", "");
-                    if (!tag.startsWith("proxy-")) continue;
-                    String base = tag.substring(6);
-                    if (want == null || !want.contains(base)) continue;
-                    JSONObject copy = new JSONObject(ob.toString());
-                    copy.put("tag", prefix + "-" + base);
-                    outbounds.put(copy);
-                    if (fb == null) fb = prefix + "-" + base;
-                    n++;
-                }
-                siteCount.put(prefix, n);
-                siteFallback.put(prefix, fb);
-            }
-            // v4.0：Google AI 单独一份合格池（Gemini / AI Studio 的地区判定与
-            // Cloudflare 那套完全独立，合成一个开关会让两边互相踢出局）。
-            int ggCount = 0;
-            String ggFallback = null;
-            for (JSONObject ob : proxies) {
-                String tag = ob.optString("tag", "");
-                if (!tag.startsWith("proxy-")) continue;
-                String base = tag.substring(6);
-                if (ggTags == null || !ggTags.contains(base)) continue;
-                JSONObject copy = new JSONObject(ob.toString());
-                copy.put("tag", "gg-" + base);
-                outbounds.put(copy);
-                if (ggFallback == null) ggFallback = "gg-" + base;
-                ggCount++;
-            }
-            JSONArray subjects = new JSONArray().put("proxy-");
+            // 普通流量仍可用 leastLoad 自动选快节点；AI 域名一律走单一具体钉选出站。
             JSONObject mainBalancer = new JSONObject()
                     .put("tag", "balancer")
                     .put("selector", new JSONArray().put("proxy-"))
                     .put("strategy", leastLoad(costs, false));
             if (hasFallback) mainBalancer.put("fallbackTag", fallbackTag);
-            JSONArray balancers = new JSONArray().put(mainBalancer);
-            for (String[] site : AI_SITES) {
-                String prefix = site[0];
-                if (siteCount.get(prefix) == null || siteCount.get(prefix) == 0) continue;
-                subjects.put(prefix + "-");
-                JSONObject siteBalancer = new JSONObject()
-                        .put("tag", prefix + "-balancer")
-                        .put("selector", new JSONArray().put(prefix + "-"))
-                        .put("strategy", leastLoad(costs, true));
-                String fb = siteFallback.get(prefix);
-                if (fb != null) siteBalancer.put("fallbackTag", fb);
-                balancers.put(siteBalancer);
-            }
-            if (ggCount > 0) {
-                subjects.put("gg-");
-                JSONObject ggBalancer = new JSONObject()
-                        .put("tag", "gg-balancer")
-                        .put("selector", new JSONArray().put("gg-"))
-                        .put("strategy", leastLoad(costs, true));
-                if (ggFallback != null) ggBalancer.put("fallbackTag", ggFallback);
-                balancers.put(ggBalancer);
-            }
-            // v3.1：observatory+leastPing → burstObservatory+leastLoad。
-            // burst 每个节点保留最近 3 次探测，leastLoad 比较「平均延迟+抖动」再乘代价系数，
-            // 一次偶发超时不会把稳定节点踢掉，忽快忽慢的节点也不会被选中；expected=1 保证
-            // 出口固定（不随机换 IP，ChatGPT 等站不会因为出口跳动而风控）。
-            // 3 分钟一轮 204 探测，≤30 个出口约 2~3 MB/小时。
+            routing.put("balancers", new JSONArray().put(mainBalancer));
             cfg.put("burstObservatory", new JSONObject()
-                    .put("subjectSelector", subjects)
+                    .put("subjectSelector", new JSONArray().put("proxy-"))
                     .put("pingConfig", new JSONObject()
                             .put("destination", "https://www.gstatic.com/generate_204")
-                            // 60 秒一轮，跟电脑端的 urltest 对齐。免费节点几分钟就死一颗，
-                            // 3 分钟一轮意味着坏节点最多还能被选中 3 分钟 —— 用户感知就是
-                            // 「刚连上还行，过一会儿网页全卡」。sampling 2 把探测量压回来。
-                            .put("interval", "60s")
+                            .put("interval", "5m")
                             .put("sampling", 2)
-                            .put("timeout", "4s")));
-            routing.put("balancers", balancers);
-            // 每个站的域名走自己的合格池；没有合格节点时退回默认 balancer，绝不封死
-            // （2026-12-02 的教训：ai-block 会让「装好就连」直接变成「AI 永远转圈」）。
-            String[][] AI_SITE_DOMAINS = {
-                    {"cg", "chatgpt"}, {"cc", "claude"}, {"cr", "grok"}};
-            for (String[] site : AI_SITE_DOMAINS) {
-                String prefix = site[0];
-                String[] list = "cg".equals(prefix) ? RoutingPolicy.AI_CHATGPT_DOMAINS
-                        : "cc".equals(prefix) ? RoutingPolicy.AI_CLAUDE_DOMAINS
-                        : RoutingPolicy.AI_GROK_DOMAINS;
-                JSONArray doms = new JSONArray();
-                for (String d : list) doms.put("domain:" + d);
-                Integer n = siteCount.get(prefix);
-                rules.put(rule().put("network", "tcp,udp")
-                        .put("domain", doms)
-                        .put("balancerTag", n != null && n > 0 ? prefix + "-balancer" : "balancer"));
-            }
-            // Gemini / AI Studio 走 Google 合格池；一颗合格的都没有时退回默认
-            // balancer 而不是封掉 —— 「闸门没跑过」不应该等于「整片打不开」。
-            JSONArray googleAiDomains = new JSONArray();
-            for (String d : RoutingPolicy.GOOGLE_AI_DOMAINS) googleAiDomains.put("domain:" + d);
-            rules.put(rule().put("network", "tcp,udp")
-                    .put("domain", googleAiDomains)
-                    .put("balancerTag", ggCount > 0 ? "gg-balancer" : "balancer"));
+                            .put("timeout", "5s")));
+
+            String fb = hasFallback ? fallbackTag : ("proxy-" + proxies.get(0).optString("tag"));
+            String googleOut = aiOutbound(proxies, aiPins, "google", ggTags, fb);
+            String cgOut = aiOutbound(proxies, aiPins, "chatgpt", cgTags, fb);
+            String ccOut = aiOutbound(proxies, aiPins, "claude", claudeTags, fb);
+            String crOut = aiOutbound(proxies, aiPins, "grok", grokTags, fb);
+
+            rules.put(domainRule(RoutingPolicy.GOOGLE_AI_DOMAINS, googleOut));
+            rules.put(domainRule(RoutingPolicy.AI_CHATGPT_DOMAINS, cgOut));
+            rules.put(domainRule(RoutingPolicy.AI_CLAUDE_DOMAINS, ccOut));
+            rules.put(domainRule(RoutingPolicy.AI_GROK_DOMAINS, crOut));
             rules.put(rule().put("network", "tcp,udp").put("balancerTag", "balancer"));
         } else {
-            JSONArray aiDomains = new JSONArray();
-            for (String d : RoutingPolicy.AI_DOMAINS) aiDomains.put("domain:" + d);
-            boolean selectedIsAi = cgTags != null && cgTags.contains(selectedTag);
-            rules.put(rule().put("network", "tcp,udp")
-                    .put("domain", aiDomains)
-                    .put("outboundTag", selectedIsAi ? "proxy-" + selectedTag : "ai-block"));
-            rules.put(rule().put("network", "tcp,udp")
-                    .put("outboundTag", "proxy-" + selectedTag));
+            // 用户手动指定了具体节点：所有代理流量都尊重该选择（含所有 AI 站点），
+            // 绝不把没进白名单的站丢给 ai-block 黑洞。
+            rules.put(rule().put("network", "tcp,udp").put("outboundTag", "proxy-" + selectedTag));
         }
         routing.put("rules", rules);
         cfg.put("routing", routing);
         return cfg.toString();
+    }
+
+    /** 在 proxies（顺序即偏好）中解析某 AI 站要钉的具体出站完整 tag（proxy-xxx）。 */
+    private static String aiOutbound(List<JSONObject> proxies, Map<String, String> aiPins,
+                                     String site, Set<String> gateTags, String fallbackFullTag) {
+        if (aiPins != null) {
+            String pin = aiPins.get(site);
+            if (pin != null && !pin.isEmpty()) {
+                String full = pin.startsWith("proxy-") ? pin : "proxy-" + pin;
+                if (findByFullTag(proxies, full) != null) return full;
+            }
+        }
+        if (gateTags != null && !gateTags.isEmpty()) {
+            for (JSONObject ob : proxies) {
+                String tag = ob.optString("tag", "");
+                if (tag.startsWith("proxy-") && gateTags.contains(tag.substring(6))) return tag;
+            }
+        }
+        return fallbackFullTag;
+    }
+
+    private static JSONObject domainRule(String[] domains, String outboundTag) throws Exception {
+        JSONArray doms = new JSONArray();
+        for (String d : domains) doms.put("domain:" + d);
+        return rule().put("domain", doms).put("outboundTag", outboundTag);
     }
 
     /**

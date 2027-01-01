@@ -12,10 +12,10 @@ Verdicts:
   * ``bad`` — explicit region block evidence (wording or redirect URL or GL country)
   * ``err`` — anything else (transport error, 403/429 rate limit, portal page, challenge)
 
-429 is deliberately never ``ok`` here: this module classifies *live pin eligibility*
-(a node that answers 429 cannot serve a user session). ``google_gate.decide`` answers a
-different question — region membership — where a 429 with a clean GL country may still
-belong to the candidate pool. Both roles are intentional and kept separate.
+429 is deliberately never ``ok`` anywhere in live routing: a node that answers 429/403
+cannot serve a user session right now. ``err`` (timeout/429/403/challenge) never erases a
+previously verified ``ok`` either — only explicit region-block evidence (``bad``) revokes
+a node's region qualification.
 """
 
 # Google / OpenAI / Anthropic send users to an "available regions" or "unsupported"
@@ -117,6 +117,8 @@ def classify_site_page(kind, status, final_url, body):
             from urllib.parse import urlsplit
             host = (urlsplit(final_url or "").hostname or "").lower()
             if "google" not in host and host:
+                return "err"
+            if any(m in low for m in CHALLENGE):
                 return "err"
             markers = (b"gemini",) if kind == "google_gemini" else (
                 b"aistudio", b"google ai studio", b"makersuite")

@@ -3,13 +3,12 @@
     "burstObservatory": {
       "pingConfig": {
         "destination": "https://www.gstatic.com/generate_204",
-        "interval": "60s",
+        "interval": "5m",
         "sampling": 2,
-        "timeout": "4s"
+        "timeout": "5s"
       },
       "subjectSelector": [
-        "proxy-",
-        "cg-"
+        "proxy-"
       ]
     },
     "dns": {
@@ -4239,94 +4238,6 @@
       {
         "protocol": "blackhole",
         "tag": "block"
-      },
-      {
-        "protocol": "blackhole",
-        "tag": "ai-block"
-      },
-      {
-        "protocol": "vless",
-        "settings": {
-          "vnext": [
-            {
-              "address": "1.2.3.4",
-              "port": 443,
-              "users": [
-                {
-                  "encryption": "none",
-                  "id": "11111111-1111-1111-1111-111111111111"
-                }
-              ]
-            }
-          ]
-        },
-        "streamSettings": {
-          "network": "raw",
-          "realitySettings": {
-            "fingerprint": "chrome",
-            "publicKey": "YAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "serverName": "www.example.com",
-            "shortId": "",
-            "spiderX": "/"
-          },
-          "security": "reality"
-        },
-        "tag": "cg-p0"
-      },
-      {
-        "protocol": "vless",
-        "settings": {
-          "vnext": [
-            {
-              "address": "1.2.3.4",
-              "port": 443,
-              "users": [
-                {
-                  "encryption": "none",
-                  "id": "11111111-1111-1111-1111-111111111111"
-                }
-              ]
-            }
-          ]
-        },
-        "streamSettings": {
-          "network": "tcp",
-          "security": "tls",
-          "tlsSettings": {
-            "allowInsecure": false,
-            "fingerprint": "chrome"
-          }
-        },
-        "tag": "cg-p115"
-      },
-      {
-        "protocol": "vless",
-        "settings": {
-          "vnext": [
-            {
-              "address": "1.2.3.4",
-              "port": 443,
-              "users": [
-                {
-                  "encryption": "none",
-                  "id": "11111111-1111-1111-1111-111111111111"
-                }
-              ]
-            }
-          ]
-        },
-        "streamSettings": {
-          "httpupgradeSettings": {
-            "path": "/"
-          },
-          "network": "httpupgrade",
-          "security": "tls",
-          "tlsSettings": {
-            "allowInsecure": false,
-            "fingerprint": "chrome"
-          }
-        },
-        "tag": "cg-p161"
       }
     ],
     "policy": {
@@ -4370,38 +4281,6 @@
             "type": "leastLoad"
           },
           "tag": "balancer"
-        },
-        {
-          "fallbackTag": "cg-p0",
-          "selector": [
-            "cg-"
-          ],
-          "strategy": {
-            "settings": {
-              "costs": [
-                {
-                  "match": "^cg-frag$",
-                  "regexp": true,
-                  "value": 1
-                },
-                {
-                  "match": "^cg-p0$",
-                  "regexp": true,
-                  "value": 2.5
-                },
-                {
-                  "match": "^cg-p1$",
-                  "regexp": true,
-                  "value": 7.25
-                }
-              ],
-              "expected": 1,
-              "maxRTT": "5s",
-              "tolerance": 0.34
-            },
-            "type": "leastLoad"
-          },
-          "tag": "cg-balancer"
         }
       ],
       "domainStrategy": "IPIfNonMatch",
@@ -4629,41 +4508,6 @@
           "outboundTag": "direct"
         },
         {
-          "balancerTag": "cg-balancer",
-          "domain": [
-            "domain:chatgpt.com",
-            "domain:openai.com",
-            "domain:oaistatic.com",
-            "domain:oaiusercontent.com",
-            "domain:chatgpt.livekit.cloud",
-            "domain:sora.chatgpt.com",
-            "domain:platform.openai.com"
-          ],
-          "network": "tcp,udp"
-        },
-        {
-          "balancerTag": "balancer",
-          "domain": [
-            "domain:claude.ai",
-            "domain:claude.com",
-            "domain:anthropic.com",
-            "domain:claudeusercontent.com"
-          ],
-          "network": "tcp,udp"
-        },
-        {
-          "balancerTag": "balancer",
-          "domain": [
-            "domain:grok.com",
-            "domain:x.com",
-            "domain:twitter.com",
-            "domain:t.co",
-            "domain:twimg.com"
-          ],
-          "network": "tcp,udp"
-        },
-        {
-          "balancerTag": "balancer",
           "domain": [
             "domain:aida.googleapis.com",
             "domain:aistudio.google.com",
@@ -4674,19 +4518,47 @@
             "domain:daily-cloudcode-pa.googleapis.com",
             "domain:gemini.google.com",
             "domain:generativelanguage.googleapis.com",
-            "domain:ggpht.com",
             "domain:google.com",
             "domain:googleapis.com",
             "domain:googleusercontent.com",
             "domain:gstatic.com",
-            "domain:gvt1.com",
-            "domain:gvt2.com",
             "domain:jetski-webchannel.googleapis.com",
             "domain:labs.google",
             "domain:makersuite.google.com",
             "domain:notebooklm.google.com"
           ],
-          "network": "tcp,udp"
+          "outboundTag": "proxy-p0"
+        },
+        {
+          "domain": [
+            "domain:chatgpt.com",
+            "domain:openai.com",
+            "domain:oaistatic.com",
+            "domain:oaiusercontent.com",
+            "domain:chatgpt.livekit.cloud",
+            "domain:sora.chatgpt.com",
+            "domain:platform.openai.com"
+          ],
+          "outboundTag": "proxy-p0"
+        },
+        {
+          "domain": [
+            "domain:claude.ai",
+            "domain:claude.com",
+            "domain:anthropic.com",
+            "domain:claudeusercontent.com"
+          ],
+          "outboundTag": "proxy-p0"
+        },
+        {
+          "domain": [
+            "domain:grok.com",
+            "domain:x.com",
+            "domain:twitter.com",
+            "domain:t.co",
+            "domain:twimg.com"
+          ],
+          "outboundTag": "proxy-p0"
         },
         {
           "balancerTag": "balancer",
@@ -8924,10 +8796,6 @@
       {
         "protocol": "blackhole",
         "tag": "block"
-      },
-      {
-        "protocol": "blackhole",
-        "tag": "ai-block"
       }
     ],
     "policy": {
@@ -9162,28 +9030,6 @@
             "geoip:cn"
           ],
           "outboundTag": "direct"
-        },
-        {
-          "domain": [
-            "domain:chatgpt.com",
-            "domain:openai.com",
-            "domain:oaistatic.com",
-            "domain:oaiusercontent.com",
-            "domain:chatgpt.livekit.cloud",
-            "domain:sora.chatgpt.com",
-            "domain:platform.openai.com",
-            "domain:claude.ai",
-            "domain:claude.com",
-            "domain:anthropic.com",
-            "domain:claudeusercontent.com",
-            "domain:grok.com",
-            "domain:x.com",
-            "domain:twitter.com",
-            "domain:t.co",
-            "domain:twimg.com"
-          ],
-          "network": "tcp,udp",
-          "outboundTag": "proxy-p0"
         },
         {
           "network": "tcp,udp",
